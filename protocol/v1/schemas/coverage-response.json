@@ -1,0 +1,105 @@
+{
+  "$comment": "SPEC §8.6. Generated from crates/proto by `cargo xtask schemas`; don't edit.",
+  "$defs": {
+    "LastReport": {
+      "properties": {
+        "received_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "scan_id": {
+          "$ref": "#/$defs/ScanId"
+        },
+        "status": {
+          "$ref": "#/$defs/ScanStatus"
+        }
+      },
+      "required": [
+        "scan_id",
+        "status",
+        "received_at"
+      ],
+      "type": "object"
+    },
+    "ScanId": {
+      "pattern": "^[A-Za-z0-9_-]{1,128}$",
+      "type": "string"
+    },
+    "ScanStatus": {
+      "description": "What a scan report asserts (SPEC §11.2).",
+      "oneOf": [
+        {
+          "const": "complete",
+          "description": "Every happening in the window has been delivered.",
+          "type": "string"
+        },
+        {
+          "const": "partial",
+          "description": "Some of the window was examined, not all. The absence of other events proves nothing.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "Nothing reliable was learned.",
+          "type": "string"
+        }
+      ]
+    },
+    "ScopeCoverage": {
+      "properties": {
+        "complete_until": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The `window.to` of the latest `complete` report for the scope."
+        },
+        "last_report": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LastReport"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "scope": {
+          "$ref": "#/$defs/ScopeId"
+        }
+      },
+      "required": [
+        "scope"
+      ],
+      "type": "object"
+    },
+    "ScopeId": {
+      "pattern": "^[A-Za-z0-9:._/@#-]{1,200}$",
+      "type": "string"
+    },
+    "Timestamp": {
+      "description": "RFC 3339 in UTC with Z, e.g. 2026-12-15T10:00:00Z (SPEC §3)",
+      "format": "date-time",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "`GET /v1/coverage`: what the daemon has recorded as covered, per scope (SPEC §8.6).",
+  "properties": {
+    "scopes": {
+      "items": {
+        "$ref": "#/$defs/ScopeCoverage"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "scopes"
+  ],
+  "title": "CoverageResponse",
+  "type": "object"
+}

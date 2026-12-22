@@ -1,0 +1,45 @@
+{
+  "request": {
+    "id": 112,
+    "method": "proposals.restore",
+    "params": {
+      "id": "prop_01JFP000000000000000000010"
+    }
+  },
+  "response": {
+    "id": 112,
+    "result": {
+      "id": "prop_01JFP000000000000000000010",
+      "workstream": {
+        "id": "ws_01JFW0000000000000000RV118",
+        "title": "Review: pay/api!118 retry budget"
+      },
+      "created_at": "2026-12-15T09:36:00Z",
+      "what": {
+        "type": "action",
+        "bridge": "gitlab",
+        "kind": "change.comment",
+        "revision": 1,
+        "gist": {
+          "change": "gitlab:mr:pay/api!118",
+          "text": "Nit: `amt` reads better as `amount`.",
+          "position": {
+            "path": "src/client.rs",
+            "line": 102,
+            "side": "new"
+          }
+        }
+      },
+      "place": {
+        "label": "pay/api!118",
+        "ref": "gitlab:mr:pay/api!118",
+        "url": "https://gitlab.acme.dev/pay/api/-/merge_requests/118"
+      },
+      "why_now": "A naming nitpick, held back",
+      "state": {
+        "state": "pending"
+      },
+      "needs_you": true
+    }
+  }
+}

@@ -323,7 +323,23 @@ impl State {
                                 | Change::Tool(_)
                         ),
                 )?;
-                p.body = text(&body, 16_384)?;
+                let revised = text(&body, 16_384)?;
+                if p.payload["binding"].is_object() {
+                    let mut draft = p.clone();
+                    draft.body = revised.clone();
+                    let binding = self.bridge_binding(&draft)?;
+                    let updated = self
+                        .proposals
+                        .iter_mut()
+                        .find(|p| p.id == id)
+                        .ok_or("Missing proposal")?;
+                    updated.payload["binding"] = binding;
+                    updated.body = revised;
+                    updated.revision += 1;
+                    updated.status = Status::Pending;
+                    return Ok(());
+                }
+                p.body = revised;
                 p.revision += 1;
                 p.status = Status::Pending;
             }

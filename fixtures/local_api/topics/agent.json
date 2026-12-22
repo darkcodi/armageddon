@@ -1,0 +1,300 @@
+{
+  "request": {
+    "id": 217,
+    "method": "subscribe",
+    "params": {
+      "topic": "agent:ses_01JFN0000000000INVESTIGAT1"
+    }
+  },
+  "response": {
+    "id": 217,
+    "result": {
+      "topic": "agent:ses_01JFN0000000000INVESTIGAT1",
+      "seq": 9,
+      "snapshot": {
+        "head": {
+          "id": "ses_01JFN0000000000INVESTIGAT1",
+          "workstream": {
+            "id": "ws_01JFW000000000000000CHK231",
+            "title": "Checkout latency after v2.31.0"
+          },
+          "model": "claude-opus-5-5",
+          "state": {
+            "state": "needs_you",
+            "ask": {
+              "id": "ask_01JFQ00000000000000SPLUNK1",
+              "what": {
+                "ask": "permission",
+                "tool": {
+                  "text": "mcp__armageddon__bridge_request",
+                  "chars": 31
+                },
+                "call": {
+                  "call": "bridge",
+                  "bridge": "splunk",
+                  "kind": "search",
+                  "params": "{\"limit\":50,\"query\":\"index=checkout earliest=-1h | stats p95(duration) by endpoint\",\"scope\":null}",
+                  "why": {
+                    "text": "To confirm, I need p95 by endpoint for the last hour.",
+                    "chars": 53
+                  }
+                }
+              }
+            }
+          },
+          "started_at": "2026-12-15T11:12:00Z",
+          "ran_ms": 0,
+          "running_since": "2026-12-15T11:12:00Z",
+          "cost_micros": 380000,
+          "kind": "subagent"
+        },
+        "entries": [
+          {
+            "n": 8,
+            "at": "2026-12-15T11:20:55Z",
+            "what": {
+              "entry": "words",
+              "text": "To confirm, I need p95 by endpoint for the last hour. That search isn't pre-allowed."
+            }
+          },
+          {
+            "n": 7,
+            "at": "2026-12-15T11:14:30Z",
+            "what": {
+              "entry": "tool",
+              "call": {
+                "tool": "propose_action",
+                "proposal": "prop_01JFP000000000000000000004"
+              },
+              "outcome": {
+                "status": "ok"
+              },
+              "took_ms": 300
+            }
+          },
+          {
+            "n": 6,
+            "at": "2026-12-15T11:13:21Z",
+            "what": {
+              "entry": "diff",
+              "path": "src/db/pool.rs",
+              "source": {
+                "source": "change",
+                "label": "pay/api!121"
+              },
+              "hunks": [
+                {
+                  "lines": [
+                    {
+                      "old": 14,
+                      "new": 14,
+                      "text": "PoolConfig {"
+                    },
+                    {
+                      "old": 15,
+                      "text": "    max_connections: 50,"
+                    },
+                    {
+                      "new": 15,
+                      "text": "    max_connections: 20,"
+                    },
+                    {
+                      "old": 16,
+                      "new": 16,
+                      "text": "    acquire_timeout: Duration::from_millis(800),"
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          {
+            "n": 5,
+            "at": "2026-12-15T11:13:20Z",
+            "what": {
+              "entry": "words",
+              "text": "The deploy lowered the database pool from 50 to 20 connections. That fits the jump on /payments/authorize, which holds a connection for the whole call."
+            }
+          },
+          {
+            "n": 4,
+            "at": "2026-12-15T11:13:02Z",
+            "what": {
+              "entry": "tool",
+              "call": {
+                "tool": "read",
+                "path": "src/db/pool.rs"
+              },
+              "outcome": {
+                "status": "ok"
+              },
+              "took_ms": 100
+            }
+          },
+          {
+            "n": 3,
+            "at": "2026-12-15T11:12:40Z",
+            "what": {
+              "entry": "tool",
+              "call": {
+                "tool": "bridge",
+                "bridge": "gitlab",
+                "kind": "change.diff",
+                "params": {
+                  "ref": "gitlab:mr:pay/api!121"
+                }
+              },
+              "outcome": {
+                "status": "ok",
+                "count": 3
+              },
+              "took_ms": 600
+            }
+          },
+          {
+            "n": 2,
+            "at": "2026-12-15T11:12:09Z",
+            "what": {
+              "entry": "tool",
+              "call": {
+                "tool": "bridge",
+                "bridge": "splunk",
+                "kind": "search",
+                "params": {
+                  "limit": 50,
+                  "query": "*",
+                  "scope": "saved:checkout-p95"
+                }
+              },
+              "outcome": {
+                "status": "ok",
+                "count": 1204
+              },
+              "took_ms": 2100
+            }
+          },
+          {
+            "n": 1,
+            "at": "2026-12-15T11:12:04Z",
+            "what": {
+              "entry": "words",
+              "text": "The alert fired at 11:02, four minutes after v2.31.0 reached production. I'll compare p95 by endpoint before and after the deploy."
+            }
+          }
+        ]
+      }
+    }
+  },
+  "pushes": [
+    {
+      "topic": "agent:ses_01JFN0000000000INVESTIGAT1",
+      "seq": 10,
+      "data": {
+        "change": "entry",
+        "entry": {
+          "n": 9,
+          "at": "2026-12-15T11:21:00Z",
+          "what": {
+            "entry": "ask",
+            "ask": {
+              "id": "ask_01JFQ00000000000000SPLUNK1",
+              "session": "ses_01JFN0000000000INVESTIGAT1",
+              "workstream": {
+                "id": "ws_01JFW000000000000000CHK231",
+                "title": "Checkout latency after v2.31.0"
+              },
+              "asked_at": "2026-12-15T11:21:00Z",
+              "what": {
+                "ask": "permission",
+                "tool": {
+                  "text": "mcp__armageddon__bridge_request",
+                  "chars": 31
+                },
+                "call": {
+                  "call": "bridge",
+                  "bridge": "splunk",
+                  "kind": "search",
+                  "params": "{\"limit\":50,\"query\":\"index=checkout earliest=-1h | stats p95(duration) by endpoint\",\"scope\":null}",
+                  "why": {
+                    "text": "To confirm, I need p95 by endpoint for the last hour.",
+                    "chars": 53
+                  }
+                },
+                "always_allow": {
+                  "rule": "bridge_request",
+                  "bridge": "splunk",
+                  "kind": "search"
+                }
+              },
+              "state": {
+                "state": "answered",
+                "answer": {
+                  "choice": "always_allow"
+                },
+                "at": "2026-12-15T11:24:00Z"
+              },
+              "kind": "subagent"
+            }
+          }
+        }
+      }
+    },
+    {
+      "topic": "agent:ses_01JFN0000000000INVESTIGAT1",
+      "seq": 11,
+      "data": {
+        "change": "head",
+        "session": {
+          "id": "ses_01JFN0000000000INVESTIGAT1",
+          "workstream": {
+            "id": "ws_01JFW000000000000000CHK231",
+            "title": "Checkout latency after v2.31.0"
+          },
+          "model": "claude-opus-5-5",
+          "state": {
+            "state": "working",
+            "doing": {
+              "tool": "bridge",
+              "bridge": "splunk",
+              "kind": "search",
+              "params": {
+                "limit": 50,
+                "query": "index=checkout earliest=-1h | stats p95(duration) by endpoint",
+                "scope": null
+              }
+            }
+          },
+          "started_at": "2026-12-15T11:12:00Z",
+          "ran_ms": 0,
+          "running_since": "2026-12-15T11:12:00Z",
+          "cost_micros": 380000,
+          "kind": "subagent"
+        }
+      }
+    },
+    {
+      "topic": "agent:ses_01JFN0000000000INVESTIGAT1",
+      "seq": 12,
+      "data": {
+        "change": "entry",
+        "entry": {
+          "n": 10,
+          "at": "2026-12-15T11:24:01Z",
+          "what": {
+            "entry": "tool",
+            "call": {
+              "tool": "bridge",
+              "bridge": "splunk",
+              "kind": "search",
+              "params": {
+                "limit": 50,
+                "query": "index=checkout earliest=-1h | stats p95(duration) by endpoint",
+                "scope": null
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}

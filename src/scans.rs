@@ -296,7 +296,25 @@ impl Connection {
             .retain(|r| self.watches.contains_key(&r.scope));
     }
 
+    pub fn watch_health(&self, scope: &str, watch: &Watch, at: Time) -> Health {
+        if let Some(decl) = self
+            .wire
+            .as_ref()
+            .and_then(|w| w.hello.as_ref())
+            .and_then(|h| h.scopes.iter().find(|d| d.id.as_str() == scope))
+        {
+            let Some(seconds) = decl.interval_seconds else {
+                return Health::Fresh;
+            };
+            return watch.health(seconds.div_ceil(60).max(1), at);
+        }
+        watch.health(self.interval, at)
+    }
+
     pub fn scan_due(&self, at: Time) -> bool {
+        if self.wire.is_some() {
+            return false;
+        }
         self.enabled
             && (self.last_scan == 0
                 || self.watches.values().any(|w| w.next_due <= at)

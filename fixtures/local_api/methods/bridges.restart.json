@@ -1,0 +1,13 @@
+{
+  "request": {
+    "id": 13,
+    "method": "bridges.restart",
+    "params": {
+      "id": "gitlab"
+    }
+  },
+  "response": {
+    "id": 13,
+    "result": {}
+  }
+}

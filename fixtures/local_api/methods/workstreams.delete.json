@@ -1,0 +1,13 @@
+{
+  "request": {
+    "id": 302,
+    "method": "workstreams.delete",
+    "params": {
+      "id": "ws_01JFW0000000000000000PAY42"
+    }
+  },
+  "response": {
+    "id": 302,
+    "result": {}
+  }
+}

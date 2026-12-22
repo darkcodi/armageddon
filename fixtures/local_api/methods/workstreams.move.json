@@ -1,0 +1,22 @@
+{
+  "request": {
+    "id": 248,
+    "method": "workstreams.move",
+    "params": {
+      "id": "ws_01JFW0000000000000000PAY57",
+      "from": "next",
+      "to": "doing",
+      "updated_at": "2026-12-15T11:24:00Z"
+    }
+  },
+  "response": {
+    "id": 248,
+    "result": {
+      "id": "ws_01JFW0000000000000000PAY57",
+      "title": "PAY-57 Refund webhook retries",
+      "state": "doing",
+      "updated_at": "2026-12-15T11:24:30Z",
+      "priority": "normal"
+    }
+  }
+}

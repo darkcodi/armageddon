@@ -1,0 +1,19 @@
+{
+  "request": {
+    "id": 215,
+    "method": "agents.answer_permission",
+    "params": {
+      "ask": "ask_01JFQ00000000000000SPLUNK1",
+      "choice": {
+        "choice": "allow_once"
+      }
+    }
+  },
+  "response": {
+    "id": 215,
+    "error": {
+      "code": "conflict",
+      "message": "the ask was answered at 11:24"
+    }
+  }
+}

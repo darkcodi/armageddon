@@ -1,0 +1,76 @@
+{
+  "$comment": "SPEC §8.1. Generated from crates/proto by `cargo xtask schemas`; don't edit.",
+  "$defs": {
+    "BridgeId": {
+      "pattern": "^[a-z0-9][a-z0-9-]{0,39}$",
+      "type": "string"
+    },
+    "DaemonInfo": {
+      "properties": {
+        "version": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "version"
+      ],
+      "type": "object"
+    },
+    "ProtocolVersion": {
+      "pattern": "^1\\.(0|[1-9][0-9]{0,8})$",
+      "type": "string"
+    },
+    "Warning": {
+      "description": "Something the daemon accepted but wants the bridge to know.",
+      "properties": {
+        "code": {
+          "$ref": "#/$defs/WarningCode"
+        },
+        "message": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "message"
+      ],
+      "type": "object"
+    },
+    "WarningCode": {
+      "examples": [
+        "unknown_event_kind"
+      ],
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "The daemon's answer to a hello (SPEC §8.1).",
+  "properties": {
+    "bridge_id": {
+      "$ref": "#/$defs/BridgeId"
+    },
+    "daemon": {
+      "$ref": "#/$defs/DaemonInfo"
+    },
+    "protocol": {
+      "$ref": "#/$defs/ProtocolVersion",
+      "description": "The version the daemon speaks. A bridge relies on nothing newer."
+    },
+    "warnings": {
+      "items": {
+        "$ref": "#/$defs/Warning"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "protocol",
+    "daemon",
+    "bridge_id"
+  ],
+  "title": "HelloResponse",
+  "type": "object"
+}

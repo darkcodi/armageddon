@@ -1,0 +1,29 @@
+{
+  "$comment": "SPEC §9.3. Generated from crates/proto by `cargo xtask schemas`; don't edit.",
+  "$defs": {
+    "Revision": {
+      "maxLength": 128,
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "The answer to `PUT /v1/settings`. The bridge then sends hello again (SPEC §7.5).",
+  "properties": {
+    "restart_required": {
+      "default": false,
+      "description": "The new values take effect only after the bridge restarts, which the user starts.",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "revision": {
+      "$ref": "#/$defs/Revision"
+    }
+  },
+  "required": [
+    "revision"
+  ],
+  "title": "SettingsPutReply",
+  "type": "object"
+}

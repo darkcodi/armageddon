@@ -1,0 +1,13 @@
+{
+  "request": {
+    "id": 9,
+    "method": "bridges.remove",
+    "params": {
+      "id": "gitlab"
+    }
+  },
+  "response": {
+    "id": 9,
+    "result": {}
+  }
+}

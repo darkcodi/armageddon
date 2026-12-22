@@ -1,4 +1,5 @@
 use super::*;
+mod protocol;
 use crate::scans::{Health, Window};
 use zeroize::Zeroizing;
 
@@ -21,6 +22,10 @@ pub(super) struct BridgeEdit {
     permission: Option<(String, Policy)>,
     seconds: String,
     disconnect: bool,
+    base: Option<armageddon_proto::Revision>,
+    values: BTreeMap<String, String>,
+    pub(super) secrets: BTreeMap<String, Zeroizing<String>>,
+    copied: bool,
 }
 
 impl BridgeEdit {
@@ -126,7 +131,7 @@ impl BridgeEdit {
                 "checkout=index=app service=checkout",
                 "Use name=query for each search. Only supported SPL commands can run.",
             ),
-            Source::Archived => return None,
+            Source::Protocol | Source::Archived => return None,
         };
         a.field("Name", &mut c.name, c.source.name(), 46.);
         if c.source == Source::Slack {
@@ -290,6 +295,33 @@ impl Desktop<'_> {
             "Manage the sources that supply events and receive approved actions.",
         );
         let t = a.t;
+        if !self.s.demo {
+            for c in self.s.connections.iter().filter(|c| c.wire.is_some()) {
+                let (status, color) = connection_status(c, t);
+                if a.row(
+                    &format!("connection-{}", c.id),
+                    "Bridges",
+                    &c.name,
+                    &format!("v1 · {}", c.address),
+                    status,
+                    color,
+                ) {
+                    self.v.bridge = BridgeEdit::from_connection(c);
+                    self.v.go(Bridge(c.id));
+                }
+            }
+            if a.row(
+                "register-v1",
+                "plus",
+                "Bridge Protocol v1",
+                "Bundled providers, local commands and loopback URLs",
+                "Register",
+                t.muted,
+            ) {
+                self.v.bridge = BridgeEdit::protocol();
+                self.v.go(Bridge(0));
+            }
+        }
         for source in Source::BUILT_INS {
             let mut saved = self
                 .s
@@ -320,7 +352,7 @@ impl Desktop<'_> {
                 Source::Jira => "Assigned and watched issues, projects",
                 Source::Sentry => "Assigned issues and project errors",
                 Source::Splunk => "Named searches and log records",
-                Source::Archived => continue,
+                Source::Protocol | Source::Archived => continue,
             };
             if a.row(
                 source.name(),
@@ -406,7 +438,17 @@ impl Desktop<'_> {
             a.note("Bridge disconnected.");
             return;
         }
-        if let Some(command) = self.v.bridge.edit(a, self.v.pending.is_some(), self.s.demo) {
+        let command = if let Some(c) = saved.filter(|c| c.wire.is_some()) {
+            if let Some(command) = self.v.bridge.settings(a, c) {
+                (self.send)(command);
+            }
+            None
+        } else if id == 0 && self.v.bridge.connection.source == Source::Protocol {
+            self.v.bridge.register(a, self.v.pending.is_some())
+        } else {
+            self.v.bridge.edit(a, self.v.pending.is_some(), self.s.demo)
+        };
+        if let Some(command) = command {
             self.v.pending = Some(Pending::Connect(
                 id,
                 saved.map_or(self.s.next, |c| c.revision),
@@ -444,7 +486,7 @@ impl Desktop<'_> {
         if a.action(
             "Scan now",
             "scan",
-            if c.enabled && c.status != "Scanning…" {
+            if c.enabled && c.status != "Scanning…" && c.wire.as_ref().is_none_or(|w| w.online) {
                 "outline"
             } else {
                 "off"
@@ -453,6 +495,10 @@ impl Desktop<'_> {
             (self.send)(Command::Scan(c.id));
         }
         a.subhead("Scan coverage");
+        if c.wire.is_some() {
+            a.note("Bridge Protocol v1  ·  Open Settings to configure this bridge.");
+            a.y += 12.;
+        }
         let scan = if c.last_scan == 0 {
             "No recent scan".into()
         } else {
@@ -468,7 +514,7 @@ impl Desktop<'_> {
         a.y += 22.;
         let now = domain::now();
         for (scope, watch) in &c.watches {
-            let health = watch.health(c.interval, now);
+            let health = c.watch_health(scope, watch, now);
             let (status, color) = match health {
                 _ if !c.enabled => ("Paused", t.muted),
                 Health::Broken => ("Three consecutive failures", t.orange),
@@ -652,9 +698,15 @@ fn scan_range(window: Window) -> String {
 
 fn connection_status(c: &Connection, t: &Theme) -> (&'static str, Color32) {
     let now = domain::now();
-    let health = |h| c.watches.values().any(|w| w.health(c.interval, now) == h);
+    let health = |h| {
+        c.watches
+            .iter()
+            .any(|(scope, w)| c.watch_health(scope, w, now) == h)
+    };
     if !c.enabled {
         ("Paused", t.subtle)
+    } else if c.wire.as_ref().is_some_and(|w| !w.online) {
+        ("Offline", t.orange)
     } else if health(Health::Broken) {
         ("Failed", t.orange)
     } else if health(Health::Stale) {

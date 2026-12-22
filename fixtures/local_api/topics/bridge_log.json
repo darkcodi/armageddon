@@ -1,0 +1,55 @@
+{
+  "request": {
+    "id": 19,
+    "method": "subscribe",
+    "params": {
+      "topic": "bridge_log:slack"
+    }
+  },
+  "response": {
+    "id": 19,
+    "result": {
+      "topic": "bridge_log:slack",
+      "seq": 9120,
+      "snapshot": {
+        "lines": [
+          {
+            "seq": 9118,
+            "at": "2026-12-15T11:18:02.114Z",
+            "stream": "stdout",
+            "level": "info",
+            "text": "scan s-8818 channel:C0123 complete, 3 events"
+          },
+          {
+            "seq": 9119,
+            "at": "2026-12-15T11:20:40.502Z",
+            "stream": "stderr",
+            "level": "warn",
+            "text": "conversations.history 429 too many requests, retry in 2 s"
+          },
+          {
+            "seq": 9120,
+            "at": "2026-12-15T11:20:42.611Z",
+            "stream": "stdout",
+            "level": "info",
+            "text": "scan s-8819 channel:C0456 complete, 0 events"
+          }
+        ],
+        "more": true
+      }
+    }
+  },
+  "pushes": [
+    {
+      "topic": "bridge_log:slack",
+      "seq": 9121,
+      "data": {
+        "seq": 9121,
+        "at": "2026-12-15T11:24:02.3Z",
+        "stream": "stdout",
+        "level": "info",
+        "text": "scan s-8820 mentions complete, 2 events"
+      }
+    }
+  ]
+}

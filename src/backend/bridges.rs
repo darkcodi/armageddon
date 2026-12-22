@@ -4,13 +4,13 @@ use std::collections::HashSet;
 use workspace::{stale, text};
 use zeroize::Zeroizing;
 
-const SERVICE: &str = "dev.armageddon.bridge";
+pub(super) const SERVICE: &str = "dev.armageddon.bridge";
 const OLD_SERVICE: &str = "dev.armageddon-new.bridge";
 const LOCKED: &str = "Unlock your OS credential store or replace this token in Settings.";
 // Do not let an in-flight migration recreate a token after disconnect.
 static TOKEN_MOVE: Mutex<()> = Mutex::new(());
 
-fn entry(service: &str, key: &str) -> Result<keyring::Entry, String> {
+pub(super) fn entry(service: &str, key: &str) -> Result<keyring::Entry, String> {
     keyring::Entry::new(service, key).map_err(|_| "Unable to open the OS credential store.".into())
 }
 
@@ -20,7 +20,7 @@ pub(super) fn forget(key: &str) -> Result<(), String> {
     }
     let _guard = TOKEN_MOVE.lock().map_err(|_| LOCKED)?;
     let mut failed = false;
-    for service in [OLD_SERVICE, SERVICE] {
+    for service in [OLD_SERVICE, SERVICE, super::protocol::PROVIDER_SERVICE] {
         if !matches!(
             entry(service, key)?.delete_credential(),
             Ok(()) | Err(keyring::Error::NoEntry)
@@ -132,6 +132,10 @@ impl State {
             Command::Connect { connection, secret } => {
                 let mut c = *connection;
                 let secret = Zeroizing::new(secret);
+                if c.source == Source::Protocol {
+                    return self.register(c, secret);
+                }
+                c.wire = None;
                 if c.source == Source::Slack {
                     c.address = providers::SLACK_MCP.into();
                     c.username.clear();
@@ -210,6 +214,10 @@ impl State {
                 }
                 c.prepare_scans(now(), on && !c.enabled);
                 c.enabled = on;
+                if let Some(w) = &mut c.wire {
+                    w.online = false;
+                    w.settings = None;
+                }
                 c.revision += 1;
                 c.last_scan = 0;
                 c.status = if on { "Ready" } else { "Paused" }.into();
@@ -297,7 +305,9 @@ impl State {
             }
         };
         c.account = scan.account;
-        c.record_scans(scan.coverage, at);
+        if c.wire.is_none() || !scan.coverage.is_empty() {
+            c.record_scans(scan.coverage, at);
+        }
         let mut keys: HashMap<_, _> = self
             .events
             .iter()
@@ -312,9 +322,15 @@ impl State {
                 continue;
             }
             if let Some(&idx) = keys.get(&data.key) {
-                if stale::replacement(&self.events[idx], &data) {
+                if c.wire.is_some() && self.events[idx].data.target["state"] == data.target["state"]
+                {
+                    self.events[idx].data = data;
+                } else if c.wire.is_some() || stale::replacement(&self.events[idx], &data) {
                     self.next += 1;
                     let event = &mut self.events[idx];
+                    if c.wire.is_some() && data.target["deleted"] == true {
+                        event.pending = false;
+                    }
                     event.data = data;
                     event.revision += 1;
                     event.changed = self.next;
@@ -327,7 +343,9 @@ impl State {
             self.next += 1;
             let pending = self.next > self.intake_cursor.unwrap_or_default()
                 && !c.is_history(&data)
-                && data.target["own"] != true;
+                && data.target["own"] != true
+                && data.target["deleted"] != true
+                && data.target["requested"] != true;
             self.events.push(Event {
                 id: self.next,
                 source: c.source,
@@ -351,7 +369,9 @@ impl State {
         } else {
             "Partial"
         };
-        c.status = format!("{state} · {added} new");
+        if c.wire.is_none() {
+            c.status = format!("{state} · {added} new");
+        }
         if !arrivals.is_empty() {
             self.intake_cursor = Some(self.next);
             self.review_changes(Some(&arrivals));
@@ -432,6 +452,11 @@ impl State {
             .connection(e.connection)
             .filter(|c| c.enabled && c.revision == p.base && !c.account.is_empty())
             .ok_or("Check the bridge settings and rescan")?;
+        if c.wire.is_some() && p.payload["binding"] != self.bridge_binding(p)? {
+            return Err(providers::outdated(
+                "The approved destination or evidence changed",
+            ));
+        }
         if c.policies.get(kind) == Some(&Policy::Never)
             || !(if read { &c.reads } else { &c.actions }).contains(kind)
         {
@@ -483,7 +508,13 @@ impl State {
             "{} · {} · {}\n{}\n{}",
             c.name, c.address, c.account, e.data.title, e.data.url
         );
-        for detail in [&e.data.target["object"], &e.data.target["state"]["sha"]] {
+        for detail in [
+            &e.data.target["object"],
+            &e.data.target["state"]["sha"],
+            &e.data.target["v1"]["location"]["ref"],
+            &e.data.target["v1"]["fields"]["head_sha"],
+            &e.data.target["v1"]["fields"]["status"],
+        ] {
             if let Some(value) = detail.as_str() {
                 target.push('\n');
                 target.push_str(value);
@@ -509,6 +540,10 @@ impl State {
             status,
             ..Default::default()
         };
+        if c.wire.is_some() {
+            let binding = self.bridge_binding(&draft)?;
+            draft.payload = serde_json::json!({"binding":binding});
+        }
         let observed = action.observed.unwrap_or(self.next);
         if let Some((event, why)) = self.outdated(&draft, observed, None) {
             draft.changed_by = Some(event);

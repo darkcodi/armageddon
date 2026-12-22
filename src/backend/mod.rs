@@ -5,6 +5,7 @@ mod bridges;
 mod code;
 pub(crate) mod demo;
 mod mcp;
+pub(crate) mod protocol;
 mod routing;
 mod shell;
 mod splunk;
@@ -32,6 +33,7 @@ use store::Store;
 use workspace::terminal;
 
 enum Update {
+    Wire(Box<protocol::Message>),
     Turn(Id, Records<Connection>, Box<Result<agents::Turn, String>>),
     Progress(Id, String),
     Scan(Id, u64, Time, Result<Scan, String>),
@@ -71,6 +73,10 @@ impl Backend {
             .spawn(move || {
                 let (out, results) = bounded(64);
                 let mut engine = Engine {
+                    protocol: protocol::Manager::new(
+                        sessions.with_file_name("bridges"),
+                        out.clone(),
+                    ),
                     sessions,
                     closing: shutdown,
                     store,
@@ -149,12 +155,21 @@ impl State {
             }
         }
         // Drop retired connections before scheduling work. Keep their events and links.
-        self.connections
-            .retain(|c| Source::BUILT_INS.contains(&c.source));
+        self.connections.retain(|c| {
+            Source::BUILT_INS.contains(&c.source)
+                || c.source == Source::Protocol && c.wire.is_some()
+        });
         // Token-based Slack connections used a different team/account identity.
         // Keep history and the old key reference until explicit disconnect.
         let mut retired = vec![];
         for c in &mut self.connections {
+            if let Some(reg) = &mut c.wire {
+                reg.online = false;
+                reg.settings = None;
+                if c.enabled {
+                    c.status = "Waiting for hello".into();
+                }
+            }
             if c.source == Source::Slack && !c.credential.is_empty() {
                 if c.enabled {
                     c.enabled = false;
@@ -202,6 +217,7 @@ impl State {
 }
 
 struct Engine {
+    protocol: protocol::Manager,
     sessions: std::path::PathBuf,
     closing: Arc<AtomicBool>,
     store: Store,
@@ -219,6 +235,8 @@ impl Engine {
         loop {
             crossbeam_channel::select! {
                 recv(rx)->cmd=>match cmd {
+                    Ok(Command::BridgeSettings(id,rev,put))=>self.configure(id,rev,*put),
+                    Ok(Command::Scan(id)) if self.state.connection(id).is_some_and(|c| c.wire.is_some())=>self.scan_bridge(id),
                     Ok(c)=>{self.change(|s|s.command(c));}
                     Err(_)=>break
                 },
@@ -292,6 +310,8 @@ impl Engine {
             self.publish(old);
             return false;
         }
+        // Stop child processes before deleting their keyring entries.
+        self.protocol.retire(&next);
         let failed = removed_keys(&self.state, &next)
             .filter_map(|key| bridges::forget(key).err())
             .last();
@@ -302,7 +322,12 @@ impl Engine {
         true
     }
     fn handle(&mut self, u: Update) {
+        if let Update::Wire(m) = u {
+            self.receive_wire(*m);
+            return;
+        }
         let id = match &u {
+            Update::Wire(_) => return,
             Update::Progress(id, msg) => {
                 let mut next = (*self.state).clone();
                 if let Some(t) = next
@@ -340,7 +365,9 @@ impl Engine {
                 }
                 Update::Scan(id, rev, at, r) => s.scanned(id, rev, at, r),
                 Update::Action(id, r) => s.dispatched(id, r),
-                Update::Progress(..) => return Err("Unexpected progress update".into()),
+                Update::Wire(_) | Update::Progress(..) => {
+                    return Err("Unexpected progress update".into());
+                }
             }
             Ok(())
         });
@@ -383,6 +410,7 @@ impl Engine {
         );
     }
     fn tick(&mut self) {
+        self.tick_bridges();
         let at = now();
         let elapsed = at - self.last_tick;
         self.last_tick = at;
@@ -456,9 +484,28 @@ impl Engine {
             .state
             .proposals
             .iter()
-            .find(|p| p.status == Status::Sending && !self.jobs.contains_key(&p.id))
+            .find(|p| {
+                p.status == Status::Sending
+                    && !p.payload["wire"].is_object()
+                    && !self.jobs.contains_key(&p.id)
+            })
             .cloned()
         {
+            if matches!(p.change, Change::Action(_) | Change::Read(_))
+                && p.events
+                    .first()
+                    .and_then(|id| self.state.event(*id))
+                    .and_then(|e| self.state.connection(e.connection))
+                    .is_some_and(|c| c.wire.is_some())
+            {
+                if let Err(err) = self.start_bridge_call(&p) {
+                    self.change(|s| {
+                        s.dispatched(p.id, Err(err));
+                        Ok(())
+                    });
+                }
+                return;
+            }
             let s = self.state.clone();
             self.start(
                 p.id,

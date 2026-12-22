@@ -1,0 +1,135 @@
+{
+  "request": {
+    "id": 108,
+    "method": "bridges.recent",
+    "params": {
+      "bridge": "gitlab",
+      "limit": 20
+    }
+  },
+  "response": {
+    "id": 108,
+    "result": {
+      "items": [
+        {
+          "at": "2026-12-15T09:47:00Z",
+          "by": {
+            "by": "you"
+          },
+          "call": {
+            "type": "action",
+            "idempotency_key": "act_01JFK000000000000000000044",
+            "proposal": "prop_01JFP000000000000000000011",
+            "kind": "change.approve",
+            "gist": {
+              "change": "gitlab:mr:pay/web!44"
+            },
+            "place": {
+              "label": "pay/web!44",
+              "ref": "gitlab:mr:pay/web!44",
+              "url": "https://gitlab.acme.dev/pay/web/-/merge_requests/44"
+            },
+            "status": "unknown"
+          }
+        },
+        {
+          "at": "2026-12-15T11:20:00Z",
+          "by": {
+            "by": "agent",
+            "kind": "subagent"
+          },
+          "call": {
+            "type": "request",
+            "id": "req_01JFQ000000000000000000001",
+            "kind": "gitlab.file",
+            "params": {
+              "project": "pay/api",
+              "path": "src/client.rs",
+              "ref": "a41c9e2"
+            },
+            "status": "completed",
+            "latency_ms": 180
+          }
+        },
+        {
+          "at": "2026-12-15T11:02:00Z",
+          "by": {
+            "by": "agent",
+            "kind": "subagent"
+          },
+          "call": {
+            "type": "request",
+            "id": "req_01JFQ000000000000000000002",
+            "kind": "object",
+            "params": {
+              "ref": "gitlab:pipeline:pay/api#5520"
+            },
+            "status": "failed",
+            "error": {
+              "code": "rate_limited",
+              "message": "GitLab answered 429: retry after 2026-12-15T11:40:00Z",
+              "retryable": true
+            },
+            "latency_ms": 95
+          }
+        },
+        {
+          "at": "2026-12-15T10:12:00Z",
+          "by": {
+            "by": "you"
+          },
+          "call": {
+            "type": "action",
+            "idempotency_key": "act_01JFK000000000000000000121",
+            "proposal": "prop_01JFP000000000000000000023",
+            "kind": "change.comment",
+            "gist": {
+              "change": "gitlab:mr:pay/api!121",
+              "text": "64 matches the primary's limit per service, so this is safe to land."
+            },
+            "place": {
+              "label": "pay/api!121",
+              "ref": "gitlab:mr:pay/api!121",
+              "url": "https://gitlab.acme.dev/pay/api/-/merge_requests/121"
+            },
+            "status": "succeeded",
+            "receipt": {
+              "external_id": "88142",
+              "ref": "gitlab:note:pay/api!121:88142",
+              "url": "https://gitlab.acme.dev/pay/api/-/merge_requests/121#note_88142"
+            },
+            "latency_ms": 640
+          }
+        },
+        {
+          "at": "2026-12-14T16:48:00Z",
+          "by": {
+            "by": "you"
+          },
+          "call": {
+            "type": "action",
+            "idempotency_key": "act_01JFK000000000000000000118",
+            "proposal": "prop_01JFP000000000000000000024",
+            "kind": "change.comment",
+            "gist": {
+              "change": "gitlab:mr:pay/api!118",
+              "text": "Looks good once the cap is in.",
+              "in_reply_to": "gitlab:note:pay/api!118:88090"
+            },
+            "place": {
+              "label": "pay/api!118",
+              "ref": "gitlab:mr:pay/api!118",
+              "url": "https://gitlab.acme.dev/pay/api/-/merge_requests/118"
+            },
+            "status": "failed",
+            "error": {
+              "code": "not_found",
+              "message": "The discussion was resolved and locked"
+            },
+            "latency_ms": 310
+          }
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,25 @@
+{
+  "request": {
+    "id": 303,
+    "method": "workstreams.set_folders",
+    "params": {
+      "id": "ws_01JFW0000000000000000PAY42",
+      "folders": [
+        "/home/ana/src/pay/api"
+      ]
+    }
+  },
+  "response": {
+    "id": 303,
+    "result": {
+      "id": "ws_01JFW0000000000000000PAY42",
+      "title": "PAY-42 Refund rounding",
+      "state": "doing",
+      "priority": "high",
+      "updated_at": "2026-12-15T11:25:00Z",
+      "folders": [
+        "/home/ana/src/pay/api"
+      ]
+    }
+  }
+}

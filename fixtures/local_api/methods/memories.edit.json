@@ -1,0 +1,24 @@
+{
+  "request": {
+    "id": 266,
+    "method": "memories.edit",
+    "params": {
+      "id": "mem_01JFM0000000000000000PMSAM",
+      "version": 1,
+      "text": "Dana is the PM for PAY; Sam and Marco review pay/api"
+    }
+  },
+  "response": {
+    "id": 266,
+    "result": {
+      "id": "mem_01JFM0000000000000000PMSAM",
+      "text": "Dana is the PM for PAY; Sam and Marco review pay/api",
+      "origin": {
+        "origin": "you_said",
+        "at": "2026-12-03T15:20:00Z"
+      },
+      "version": 2,
+      "updated_at": "2026-12-15T11:24:00Z"
+    }
+  }
+}

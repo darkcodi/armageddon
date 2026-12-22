@@ -1,0 +1,23 @@
+{
+  "request": {
+    "id": 301,
+    "method": "workstreams.update",
+    "params": {
+      "id": "ws_01JFW0000000000000000PAY42",
+      "title": "PAY-42 Refund rounding fix",
+      "goal": null,
+      "state": "doing",
+      "priority": "urgent"
+    }
+  },
+  "response": {
+    "id": 301,
+    "result": {
+      "id": "ws_01JFW0000000000000000PAY42",
+      "title": "PAY-42 Refund rounding fix",
+      "state": "doing",
+      "priority": "urgent",
+      "updated_at": "2026-12-15T11:25:00Z"
+    }
+  }
+}

@@ -1,0 +1,111 @@
+{
+  "$comment": "SPEC §15.2. Generated from crates/proto by `cargo xtask schemas`; don't edit.",
+  "$defs": {
+    "BranchName": {
+      "description": "At most 512 bytes of UTF-8, no whitespace or control characters",
+      "maxLength": 512,
+      "pattern": "^[^\\x00-\\x20\\x7f-\\xa0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\ufeff]+$",
+      "type": "string"
+    },
+    "CommitSha": {
+      "pattern": "^[0-9a-fA-F]{7,64}$",
+      "type": "string"
+    },
+    "Ref": {
+      "description": "system:type:key (SPEC §6.1), at most 512 bytes",
+      "maxLength": 512,
+      "pattern": "^[a-z][a-z0-9-]{0,31}:[a-z][a-z0-9_.-]{0,31}:[^\\x00-\\x20\\x7f-\\xa0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\ufeff]+$",
+      "type": "string"
+    },
+    "RemoteUrl": {
+      "description": "ssh:// or https://: no password, query or fragment, and no user or host starting with -",
+      "maxLength": 2048,
+      "pattern": "^(ssh|https)://([^-/@:%\\s][^/@:%\\s]*@)?[^-/@%\\s][^/@%\\s]*/[^\\s#?]+$",
+      "type": "string"
+    },
+    "Signature": {
+      "description": "A commit's author or committer, without the date.",
+      "properties": {
+        "email": {
+          "description": "1 to 254 bytes, no `<`, `>`, whitespace or control character.",
+          "type": "string"
+        },
+        "name": {
+          "description": "1 to 200 characters, no `<`, `>` or control character, nothing to trim.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "email"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "`git.push`: pushes one reviewed commit from a local repository folder to a remote branch, moving it from `base` (or creating it when `base` is absent) to `new`.\n\nThe executor runs `git push --porcelain --atomic --force-with-lease=refs/heads/<branch>:<base> <remote> <new>:refs/heads/<branch>` when `base` is set, or `--force-with-lease=refs/heads/<branch>:` when creating a brand-new branch. The lease makes the precondition atomic at the remote, and the refspec has no `+`, so nothing is ever overwritten. Just before it pushes, the executor checks that `new`'s parent matches `base` and that its author, committer and message are these. A lost answer is settled by reading the remote's ref, never by a second push.\n\n**The person's own git.** It is the person's `git push`: their global config, credential helper, ssh config and agent, and their global hooks, which run (no `--no-verify`). It runs with the daemon's environment, minus every `GIT_*` variable but the transport ones (`GIT_SSH`, `GIT_SSH_COMMAND`, `GIT_SSH_VARIANT`, `GIT_ASKPASS`, `GIT_PROXY_COMMAND`, `GIT_SSL_CAINFO`, `GIT_SSL_CAPATH`), plus `GIT_TERMINAL_PROMPT=0`, with stdin null and no tty. The daemon runs as a user service, so that environment is the session's (the systemd user manager's or launchd's), not a terminal's: with no ssh agent reachable there, the push fails with git's own words. A hook's refusal, or the executor's deadline, fails it too, never with a retry. This is `git.push`'s alone: every other git the product runs has a cleared environment with `PATH` only.\n\nIts approval binds this payload: `new` is the commit, so its tree, parent, identities, dates and message are bound with it. An unknown field is refused.",
+  "properties": {
+    "author": {
+      "$ref": "#/$defs/Signature"
+    },
+    "base": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/CommitSha"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The expected remote head before the push; null when creating a brand-new branch."
+    },
+    "branch": {
+      "$ref": "#/$defs/BranchName",
+      "description": "The branch to push to, at `base` until this push (or absent for a brand-new branch)."
+    },
+    "change": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Ref"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Optional display ref for an associated change (e.g. a PR or MR ref)."
+    },
+    "committer": {
+      "$ref": "#/$defs/Signature"
+    },
+    "folder": {
+      "description": "Absolute path to the local git repository folder to push from.",
+      "maxLength": 4096,
+      "minLength": 1,
+      "type": "string"
+    },
+    "message": {
+      "description": "The commit's message, byte for byte: 1 to 4000 characters, with no control character but a line feed.",
+      "type": "string"
+    },
+    "new": {
+      "$ref": "#/$defs/CommitSha",
+      "description": "The commit published: a full id, 40 or 64 lowercase hex digits."
+    },
+    "remote": {
+      "$ref": "#/$defs/RemoteUrl",
+      "description": "Where it goes, as configured for the repository."
+    }
+  },
+  "required": [
+    "folder",
+    "remote",
+    "branch",
+    "new",
+    "author",
+    "committer",
+    "message"
+  ],
+  "title": "GitPush",
+  "type": "object"
+}

@@ -62,30 +62,26 @@ pub(super) fn secret(c: &Connection) -> Result<Zeroizing<String>, String> {
 }
 
 pub(super) const SCANNING: &str = "Scanning…";
-fn check(c: &Connection, demo: bool) -> Result<(), String> {
+fn check(c: &Connection) -> Result<(), String> {
     text(&c.name, 128)?;
     text(&c.address, 2048)?;
     if !(1..=60).contains(&c.interval) {
         return Err("Scan interval must be 1–60 minutes".into());
     }
-    if c.source == Source::Custom {
-        let file = std::path::Path::new(&c.address);
-        if !file.is_absolute() || (!demo && !file.is_file()) {
-            return Err("Choose a local executable by absolute path".into());
-        }
-    } else {
-        let address = url::Url::parse(&c.address).map_err(|_| "Enter an HTTPS URL")?;
-        if address.scheme() != "https"
-            || !address.username().is_empty()
-            || address.password().is_some()
-            || address.host().is_none()
-            || address.query().is_some()
-            || address.fragment().is_some()
-        {
-            return Err(
-                "Use an HTTPS address without embedded credentials, queries or fragments.".into(),
-            );
-        }
+    if !Source::BUILT_INS.contains(&c.source) {
+        return Err("Unsupported bridge".into());
+    }
+    let address = url::Url::parse(&c.address).map_err(|_| "Enter an HTTPS URL")?;
+    if address.scheme() != "https"
+        || !address.username().is_empty()
+        || address.password().is_some()
+        || address.host().is_none()
+        || address.query().is_some()
+        || address.fragment().is_some()
+    {
+        return Err(
+            "Use an HTTPS address without embedded credentials, queries or fragments.".into(),
+        );
     }
     if c.source == Source::Slack {
         if c.scopes.is_empty() && !c.mentions && !c.dms {
@@ -143,7 +139,7 @@ impl State {
                         return Err("Slack uses your Claude Code connection.".into());
                     }
                 }
-                check(&c, self.demo)?;
+                check(&c)?;
                 c.account.clear();
                 c.last_scan = 0;
                 c.coverage.clear();
@@ -168,15 +164,6 @@ impl State {
                     resumed = !old.enabled && c.enabled;
                     c.coverage.clone_from(&old.coverage);
                     c.watches.clone_from(&old.watches);
-                    if c.source == Source::Custom
-                        && old.name != c.name
-                        && let Some(watch) = c.watches.remove(&old.name)
-                    {
-                        c.watches.insert(c.name.clone(), watch);
-                        for report in &mut c.coverage {
-                            report.scope.clone_from(&c.name);
-                        }
-                    }
                 }
                 if !self.demo && c.source.needs_token() {
                     if !secret.is_empty() {

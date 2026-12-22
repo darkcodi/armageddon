@@ -52,55 +52,55 @@ fn coverage_and_gaps_partition_the_range_even_with_out_of_order_windows() {
 #[test]
 fn partial_halves_from_exact_start_failure_waits_and_failed_growth_slows_probes() {
     let mut w = fixture(120).watches.remove("C1").unwrap();
-    w.record(&report(win(0, 120), 120, "partial"), 1, false);
-    assert_eq!(w.window(120, false), win(0, 60));
+    w.record(&report(win(0, 120), 120, "partial"), 1);
+    assert_eq!(w.window(120), win(0, 60));
     assert_eq!(w.next_due, 120);
-    w.record(&report(win(0, 60), 120, "failed"), 1, false);
+    w.record(&report(win(0, 60), 120, "failed"), 1);
     assert_eq!(w.next_due, 180);
-    assert_eq!(w.window(180, false), win(0, 60));
+    assert_eq!(w.window(180), win(0, 60));
     assert!(w.covered.is_empty());
     for start in [0, 60] {
-        let window = w.window(600, false);
+        let window = w.window(600);
         assert_eq!(window, win(start, start + 60));
-        w.record(&report(window, 600, ""), 1, false);
+        w.record(&report(window, 600, ""), 1);
     }
-    assert_eq!(w.window(600, false), win(120, 240));
-    w.record(&report(win(120, 240), 600, "partial"), 1, false);
+    assert_eq!(w.window(600), win(120, 240));
+    w.record(&report(win(120, 240), 600, "partial"), 1);
     for start in [120, 180, 240, 300] {
-        let window = w.window(600, false);
+        let window = w.window(600);
         assert_eq!(window, win(start, start + 60));
-        w.record(&report(window, 600, ""), 1, false);
+        w.record(&report(window, 600, ""), 1);
     }
-    assert_eq!(w.window(600, false), win(360, 480));
-    w.record(&report(win(360, 480), 600, ""), 1, false);
+    assert_eq!(w.window(600), win(360, 480));
+    w.record(&report(win(360, 480), 600, ""), 1);
     assert_eq!(w.grow_after, 2);
 }
 
 #[test]
 fn one_second_saturation_is_not_a_busy_loop_or_a_checkpoint() {
     let mut w = fixture(3).watches.remove("C1").unwrap();
-    w.record(&report(win(0, 3), 3, "partial"), 1, false);
-    assert_eq!(w.window(3, false), win(0, 1));
-    w.record(&report(win(0, 1), 3, "partial"), 1, false);
+    w.record(&report(win(0, 3), 3, "partial"), 1);
+    assert_eq!(w.window(3), win(0, 1));
+    w.record(&report(win(0, 1), 3, "partial"), 1);
     assert_eq!(w.next_due, 63);
-    assert_eq!(w.window(63, false), win(0, 1));
+    assert_eq!(w.window(63), win(0, 1));
     assert!(w.covered.is_empty());
-    w.record(&report(win(0, 1), 63, ""), 1, false);
-    assert_eq!(w.window(63, false), win(1, 2));
+    w.record(&report(win(0, 1), 63, ""), 1);
+    assert_eq!(w.window(63), win(1, 2));
 }
 
 #[test]
 fn narrowed_overlap_walks_forward_without_moving_a_checkpoint_back() {
     let mut w = fixture(100).watches.remove("C1").unwrap();
-    w.record(&report(win(0, 100), 100, ""), 1, false);
-    assert_eq!(w.window(120, false), win(40, 120));
-    w.record(&report(win(40, 120), 120, "partial"), 1, false);
-    w.record(&report(win(40, 80), 120, ""), 1, false);
+    w.record(&report(win(0, 100), 100, ""), 1);
+    assert_eq!(w.window(120), win(40, 120));
+    w.record(&report(win(40, 120), 120, "partial"), 1);
+    w.record(&report(win(40, 80), 120, ""), 1);
     assert_eq!(w.covered, [win(0, 100)]);
-    assert_eq!(w.window(120, false), win(80, 120));
-    w.record(&report(win(80, 120), 120, ""), 1, false);
+    assert_eq!(w.window(120), win(80, 120));
+    w.record(&report(win(80, 120), 120, ""), 1);
     assert_eq!(w.covered, [win(0, 120)]);
-    assert_eq!(w.window(180, false), win(80, 160));
+    assert_eq!(w.window(180), win(80, 160));
     assert!(!w.incomplete());
 }
 
@@ -151,19 +151,11 @@ fn old_profile_resumes_the_last_success_and_fills_known_interior_gaps_first() {
     .unwrap();
     c.prepare_scans(3 * DAY + 60, false);
     let w = c.watches.get_mut("C1").unwrap();
-    assert_eq!(w.window(3 * DAY + 60, false), win(DAY - 60, 2 * DAY - 60));
-    w.record(
-        &report(win(DAY - 60, 2 * DAY - 60), 3 * DAY + 60, ""),
-        1,
-        false,
-    );
-    assert_eq!(w.window(3 * DAY + 60, false), win(2 * DAY - 60, 2 * DAY));
-    w.record(
-        &report(win(2 * DAY - 60, 2 * DAY), 3 * DAY + 60, ""),
-        1,
-        false,
-    );
-    assert_eq!(w.window(3 * DAY + 60, false), win(3 * DAY, 3 * DAY + 60));
+    assert_eq!(w.window(3 * DAY + 60), win(DAY - 60, 2 * DAY - 60));
+    w.record(&report(win(DAY - 60, 2 * DAY - 60), 3 * DAY + 60, ""), 1);
+    assert_eq!(w.window(3 * DAY + 60), win(2 * DAY - 60, 2 * DAY));
+    w.record(&report(win(2 * DAY - 60, 2 * DAY), 3 * DAY + 60, ""), 1);
+    assert_eq!(w.window(3 * DAY + 60), win(3 * DAY, 3 * DAY + 60));
     assert_eq!(w.covered, [win(DAY - 60, 3 * DAY)]);
 }
 
@@ -174,10 +166,10 @@ fn health_counts_only_hard_failures_and_resume_grants_a_new_grace_period() {
     assert_eq!(w.health(1, 380), Health::Fresh);
     assert_eq!(w.health(1, 381), Health::Stale);
     for at in [400, 460, 520] {
-        w.record(&report(win(0, 200), at, "failed"), 1, false);
+        w.record(&report(win(0, 200), at, "failed"), 1);
     }
     assert_eq!(w.health(1, 520), Health::Broken);
-    w.record(&report(win(0, 200), 580, "partial"), 1, false);
+    w.record(&report(win(0, 200), 580, "partial"), 1);
     assert_eq!(w.health(1, 580), Health::Stale);
     c.prepare_scans(600, true);
     assert_eq!(c.watches["C1"].health(1, 780), Health::Fresh);

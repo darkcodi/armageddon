@@ -1,6 +1,5 @@
 use super::*;
 use crate::scans::{Health, Window};
-use events::source_icon;
 use zeroize::Zeroizing;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -37,18 +36,14 @@ impl BridgeEdit {
     pub(super) fn create(source: Source) -> Self {
         let mut edit = Self::from_connection(&Connection {
             source,
-            name: if source == Source::Custom {
-                String::new()
-            } else {
-                source.name().to_owned()
-            },
+            name: source.name().to_owned(),
             address: match source {
                 Source::GitLab => "https://gitlab.com",
                 Source::Slack => crate::providers::SLACK_MCP,
                 _ => "",
             }
             .into(),
-            enabled: source != Source::Custom,
+            enabled: true,
             mentions: source == Source::Slack,
             interval: 5,
             ..Default::default()
@@ -131,16 +126,9 @@ impl BridgeEdit {
                 "checkout=index=app service=checkout",
                 "Use name=query for each search. Only supported SPL commands can run.",
             ),
-            Source::Custom => (
-                "/absolute/path/to/bridge",
-                "",
-                "Scopes",
-                "Scope name",
-                "A custom executable runs with your full local user permissions. Only enable programs you trust. Adding a bridge leaves it paused.",
-            ),
+            Source::Archived => return None,
         };
         a.field("Name", &mut c.name, c.source.name(), 46.);
-        let custom = c.source == Source::Custom;
         if c.source == Source::Slack {
             if !c.credential.is_empty() {
                 a.note(crate::providers::RECONNECT);
@@ -153,16 +141,7 @@ impl BridgeEdit {
             });
             a.y += 12.;
         } else if fresh {
-            a.field(
-                if custom {
-                    "Local executable"
-                } else {
-                    "Workspace address"
-                },
-                &mut c.address,
-                address,
-                46.,
-            );
+            a.field("Workspace address", &mut c.address, address, 46.);
             if c.source == Source::Jira {
                 a.field("Jira email", &mut c.username, "you@company.com", 46.);
             }
@@ -211,20 +190,14 @@ impl BridgeEdit {
             response.state.clear_undoer();
             a.y += 99.;
         }
-        a.note(if demo && custom {
-            "Use any absolute path. Demo mode simulates scans without running the executable."
-        } else {
-            help
-        });
+        a.note(help);
         a.y += 14.;
-        if !custom {
-            a.field(
-                &format!("{watch}  ·  One per line"),
-                &mut self.scopes,
-                hint,
-                96.,
-            );
-        }
+        a.field(
+            &format!("{watch}  ·  One per line"),
+            &mut self.scopes,
+            hint,
+            96.,
+        );
         if c.source == Source::Slack {
             for (name, value) in [
                 ("Mentions", &mut c.mentions),
@@ -277,9 +250,7 @@ impl BridgeEdit {
             a.note("Saving these settings invalidates pending approvals for this bridge.");
             a.y += 18.;
         }
-        let button = if fresh && custom {
-            "Add paused bridge"
-        } else if fresh {
+        let button = if fresh {
             "Connect and scan"
         } else {
             "Save changes"
@@ -315,44 +286,44 @@ impl Desktop<'_> {
             "Manage the sources that supply events and receive approved actions.",
         );
         let t = a.t;
-        for c in &self.s.connections {
-            let (status, color) = connection_status(c, t);
-            if a.row(
-                &format!("connection-{}", c.id),
-                source_icon(c.source),
-                &c.name,
-                &c.address,
-                status,
-                color,
-            ) {
-                self.v.bridge = BridgeEdit::from_connection(c);
-                self.v.go(Bridge(c.id));
+        for source in Source::BUILT_INS {
+            let mut saved = self
+                .s
+                .connections
+                .iter()
+                .filter(|c| c.source == source)
+                .peekable();
+            if saved.peek().is_some() {
+                for c in saved {
+                    let (status, color) = connection_status(c, t);
+                    if a.row(
+                        &format!("connection-{}", c.id),
+                        source.name(),
+                        &c.name,
+                        &c.address,
+                        status,
+                        color,
+                    ) {
+                        self.v.bridge = BridgeEdit::from_connection(c);
+                        self.v.go(Bridge(c.id));
+                    }
+                }
+                continue;
             }
-        }
-        if !self.s.connections.is_empty() {
-            a.y += 25.;
-            a.subhead("Connect another bridge");
-        }
-        for source in Source::ALL {
             let help = match source {
                 Source::GitLab => "Merge requests, reviews and project activity",
                 Source::Slack => "Channels, mentions and DMs via Claude Code",
                 Source::Jira => "Assigned and watched issues, projects",
                 Source::Sentry => "Assigned issues and project errors",
                 Source::Splunk => "Named searches and log records",
-                Source::Custom => "Local executable  ·  Starts paused",
+                Source::Archived => continue,
             };
-            let custom = source == Source::Custom;
             if a.row(
                 source.name(),
-                source_icon(source),
-                if custom {
-                    "Custom bridge"
-                } else {
-                    source.name()
-                },
+                source.name(),
+                source.name(),
                 help,
-                if custom { "Add" } else { "Connect" },
+                "Connect",
                 t.muted,
             ) {
                 self.v.bridge = BridgeEdit::create(source);
@@ -371,13 +342,7 @@ impl Desktop<'_> {
         let saved = self.s.connection(id);
         if let Some(c) = saved {
             let (status, color) = connection_status(c, t);
-            icon(
-                &p,
-                source_icon(c.source),
-                pos2(a.x + 21., a.y + 26.),
-                40.,
-                t.text,
-            );
+            icon(&p, c.source.name(), pos2(a.x + 21., a.y + 26.), 40., t.text);
             fit(
                 &p,
                 a.x + 59.,
@@ -399,47 +364,22 @@ impl Desktop<'_> {
                 "M",
                 t.muted,
             );
-            let custom = c.source == Source::Custom;
             if a.action(
                 if c.enabled {
                     "Pause bridge"
-                } else if custom {
-                    "Enable executable"
                 } else {
                     "Resume bridge"
                 },
                 "",
                 "outline",
             ) {
-                if custom && !c.enabled {
-                    self.v.confirm = true;
-                } else {
-                    (self.send)(Command::Enable(id, !c.enabled));
-                }
+                (self.send)(Command::Enable(id, !c.enabled));
             }
             if self.v.bridge.connection.revision != c.revision {
                 self.v.bridge.connection.revision = c.revision;
                 self.v.bridge.connection.enabled = c.enabled;
             }
             a.y += 73.;
-            if self.v.confirm && !c.enabled && custom {
-                a.note(&c.address);
-                a.y += 10.;
-                a.note(if self.s.demo {
-                    "Demo mode simulates this bridge without running the executable."
-                } else {
-                    "This executable runs with your full local user permissions and can access your files. Only enable it if you trust it."
-                });
-                a.y += 12.;
-                if a.action("Trust and enable", "", "main") {
-                    (self.send)(Command::Enable(id, true));
-                    self.v.confirm = false;
-                }
-                if t.button(a.ui, rect(a.x, a.y, 90., 37.), "Cancel", "", "") {
-                    self.v.confirm = false;
-                }
-                a.y += 50.;
-            }
             self.v.bridge.tabs(a);
             match self.v.bridge.tab {
                 Tab::Coverage => {
@@ -454,18 +394,8 @@ impl Desktop<'_> {
             }
         } else if id == 0 {
             let source = self.v.bridge.connection.source;
-            let title = if source == Source::Custom {
-                "Custom bridge".to_owned()
-            } else {
-                format!("Connect {}", source.name())
-            };
-            icon(
-                &p,
-                source_icon(source),
-                pos2(a.x + 16., a.y + 16.),
-                29.,
-                t.text,
-            );
+            let title = format!("Connect {}", source.name());
+            icon(&p, source.name(), pos2(a.x + 16., a.y + 16.), 29., t.text);
             label(&p, a.x + 46., a.y + 16., &title, 24., "B", t.text);
             a.y += 62.;
         } else {

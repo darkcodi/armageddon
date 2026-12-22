@@ -74,7 +74,6 @@ pub fn generate() -> Result<(), Box<dyn std::error::Error>> {
             ("bridge-actions", connection(Source::GitLab)?),
             ("bridge-requests", connection(Source::Splunk)?),
             ("new", New),
-            ("custom", Bridge(0)),
             ("guideline-proposal", review(Change::Guideline(0))?),
             ("push", review(Change::Push)?),
             ("suggestion", review(Change::Create)?),
@@ -83,15 +82,11 @@ pub fn generate() -> Result<(), Box<dyn std::error::Error>> {
         ] {
             app.go(screen);
             if let Bridge(id) = screen {
-                app.bridge = if id == 0 {
-                    BridgeEdit::create(Source::Custom)
-                } else {
-                    BridgeEdit::from_connection(
-                        state.connection(id).ok_or("Missing preview connection")?,
-                    )
-                };
+                app.bridge = BridgeEdit::from_connection(
+                    state.connection(id).ok_or("Missing preview connection")?,
+                );
                 app.bridge.tab = match name {
-                    "bridge-settings" | "bridge-projects" | "custom" => Tab::Settings,
+                    "bridge-settings" | "bridge-projects" => Tab::Settings,
                     "bridge-actions" => Tab::Actions,
                     "bridge-requests" => Tab::Requests,
                     _ => Tab::Coverage,

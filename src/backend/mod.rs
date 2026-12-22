@@ -3,7 +3,6 @@
 mod agents;
 mod bridges;
 mod code;
-mod custom;
 pub(crate) mod demo;
 mod mcp;
 mod routing;
@@ -139,6 +138,9 @@ impl State {
                 t.status = "Interrupted".into();
             }
         }
+        // Drop retired connections before scheduling work. Keep their events and links.
+        self.connections
+            .retain(|c| Source::BUILT_INS.contains(&c.source));
         // Token-based Slack connections used a different team/account identity.
         // Keep history and the old key reference until explicit disconnect.
         let mut retired = vec![];
@@ -477,13 +479,9 @@ impl Engine {
                     .status = SCANNING.into();
                 Ok(())
             }) {
-                self.start(id, c.source == Source::Custom, move |cancel, _| {
-                    let result = if c.source == Source::Custom {
-                        custom::scan(&c, at, cancel)
-                    } else {
-                        bridges::secret(&c)
-                            .and_then(|secret| providers::scan(&c, &secret, at, cancel))
-                    };
+                self.start(id, c.source == Source::Slack, move |cancel, _| {
+                    let result = bridges::secret(&c)
+                        .and_then(|secret| providers::scan(&c, &secret, at, cancel));
                     Update::Scan(id, c.revision, at, result)
                 });
             }

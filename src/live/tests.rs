@@ -207,7 +207,7 @@ fn event_reference_writes_draft_then_sends_to_correct_stream() {
 }
 
 #[test]
-fn bridge_setup_masks_token_and_custom_starts_paused() {
+fn bridge_setup_masks_and_clears_the_token() {
     let mut h = Harness::new(State::default());
     h.label("Connect bridge");
     h.label("GitLab");
@@ -222,8 +222,6 @@ fn bridge_setup_masks_token_and_custom_starts_paused() {
     h.frame(vec![]);
     h.label("Bridges");
     assert!(h.live.bridge.secret.is_empty());
-    h.label("Custom bridge");
-    assert_eq!(h.live.screen, Bridge(0));
     assert!(h.commands.len() == 1);
 }
 
@@ -348,15 +346,8 @@ fn delegated_results_display_once_in_the_expanded_task() {
 }
 
 #[test]
-fn custom_bridge_start_and_always_allow_require_distinct_confirmation() {
+fn always_allow_requires_confirmation() {
     let mut s = state();
-    s.connections.push(Connection {
-        id: 6,
-        source: Source::Custom,
-        name: "Example".into(),
-        address: "/path/to/bridge".into(),
-        ..Default::default()
-    });
     s.connections.push(Connection {
         id: 7,
         source: Source::GitLab,
@@ -366,12 +357,6 @@ fn custom_bridge_start_and_always_allow_require_distinct_confirmation() {
     });
     let mut h = Harness::new(s);
     h.label("Settings");
-    h.label("Example");
-    h.label("Enable executable");
-    assert!(h.commands.is_empty());
-    h.label("Trust and enable");
-    assert!(matches!(h.commands.pop(), Some(Command::Enable(6, true))));
-    h.label("Bridges");
     h.label("Reviews");
     h.label("Actions");
     h.label("Always allow");
@@ -706,16 +691,17 @@ fn demo_uses_workspace_controls_and_round_trips_commands() {
 #[test]
 fn demo_bridge_form_connects_without_collecting_a_token() {
     let mut demo = crate::backend::demo::Demo::new().unwrap();
+    let gitlab = demo
+        .state()
+        .connections
+        .iter()
+        .find(|c| c.source == Source::GitLab)
+        .unwrap()
+        .id;
+    demo.submit(Command::Disconnect(gitlab));
     let mut h = Harness::new(demo.state().clone());
     h.label("Settings");
-    let rows = h.frame(vec![]);
-    let add = rows
-        .iter()
-        .rev()
-        .find(|(text, _)| text == "GitLab")
-        .unwrap()
-        .1;
-    h.click(add);
+    h.label("GitLab");
     assert_eq!(h.live.screen, Bridge(0));
     let labels = h.frame(vec![]);
     assert!(labels.iter().any(|(text, _)| text == "No token needed"));
@@ -743,4 +729,32 @@ fn slack_setup_offers_claude_code_without_a_token() {
         matches!(h.commands.last(),Some(Command::Connect{connection,secret})
         if connection.source==Source::Slack && connection.enabled && connection.mentions && secret.is_empty())
     );
+}
+
+#[test]
+fn bridges_shows_only_the_five_builtin_providers_once() {
+    let demo = crate::backend::demo::Demo::new().unwrap();
+    for mut state in [State::default(), demo.state().clone()] {
+        let connected = !state.connections.is_empty();
+        if connected {
+            state.connections.retain(|c| c.source != Source::Jira);
+        }
+        let mut h = Harness::new(state);
+        h.size.y = 1800.;
+        h.label(if connected {
+            "Settings"
+        } else {
+            "Connect bridge"
+        });
+        let rows = h.frame(vec![]);
+        let count = |name: &str| rows.iter().filter(|(text, _)| text == name).count();
+        for name in ["GitLab", "Slack", "Jira", "Sentry", "Splunk"] {
+            assert_eq!(count(name), 1, "{name}");
+        }
+        assert_eq!(count("Connect"), if connected { 1 } else { 5 });
+        assert_eq!(
+            count("Connect another bridge") + count("Custom bridge") + count("Add"),
+            0
+        );
+    }
 }

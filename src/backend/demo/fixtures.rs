@@ -254,7 +254,7 @@ fn deliveries(s: &mut State, start: Time) -> Result<(), &'static str> {
             (Jira, Some(SDK)) => "SDK",
             (Jira, _) => "@watching",
             (Splunk, _) => "checkout-latency",
-            (Custom, _) => return Err("Unsupported demo source"),
+            (Archived, _) => return Err("Unsupported demo source"),
         };
         s.events.push(Event {
             id,

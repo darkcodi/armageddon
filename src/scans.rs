@@ -46,18 +46,17 @@ pub struct Watch {
 
 impl Watch {
     fn new(c: &Connection, scope: &str, at: Time) -> Self {
-        let local = c.source == Source::Custom;
         let mut history = c.coverage.iter().filter(|r| r.scope == scope).peekable();
         let first = history.peek().map_or(at, |r| r.at);
         let mut watch = Self {
-            start: if local { 0 } else { (first - DAY).max(0) },
+            start: (first - DAY).max(0),
             watched_since: first,
             covered: vec![],
             next_due: 0,
             failures: 0,
             backfill_from: None,
             retry: None,
-            step: if local { Time::MAX } else { DAY },
+            step: DAY,
             streak: 0,
             grow_after: 2,
             probing: false,
@@ -68,7 +67,7 @@ impl Watch {
         let mut checkpoint: Option<Time> = None;
         for r in history {
             if r.window.is_some() {
-                watch.record(r, c.interval, local);
+                watch.record(r, c.interval);
                 continue;
             }
             if r.error.is_some() {
@@ -77,21 +76,13 @@ impl Watch {
             }
             watch.failures = 0;
             if let Some(end) = checkpoint {
-                let from = if local {
-                    end
-                } else {
-                    (end - OVERLAP).max(r.at - DAY).max(0)
-                };
+                let from = (end - OVERLAP).max(r.at - DAY).max(0);
                 watch.cover(Window { from, to: r.at });
             } else if r.at == first {
-                watch.start = if local {
-                    first
-                } else {
-                    (first - OVERLAP).max(0)
-                };
+                watch.start = (first - OVERLAP).max(0);
             } else {
                 watch.cover(Window {
-                    from: if local { 0 } else { (r.at - DAY).max(0) },
+                    from: (r.at - DAY).max(0),
                     to: r.at,
                 });
             }
@@ -161,7 +152,7 @@ impl Watch {
         gaps
     }
 
-    fn window(&self, at: Time, local: bool) -> Window {
+    fn window(&self, at: Time) -> Window {
         if let Some(w) = self.retry {
             return w;
         }
@@ -172,8 +163,7 @@ impl Watch {
             .unwrap_or(Window { from: at, to: at });
         // Apply overlap only at the live edge. During recovery the next
         // window starts exactly at the previous end, even at a 1 s step.
-        if !local
-            && gap.to == at
+        if gap.to == at
             && self.covered.last().is_some_and(|w| w.to == gap.from)
             && self.backfill_from.is_none()
         {
@@ -183,7 +173,7 @@ impl Watch {
         gap
     }
 
-    fn record(&mut self, r: &Coverage, interval: u32, local: bool) {
+    fn record(&mut self, r: &Coverage, interval: u32) {
         let Some(w) = r.window else { return };
         self.next_due = r.at + i64::from(interval) * 60;
         if r.partial {
@@ -217,15 +207,14 @@ impl Watch {
             .last()
             .is_some_and(|c| c.from < w.to && w.to < c.to);
         self.cover(w);
-        let max = if local { Time::MAX } else { DAY };
-        if self.step < max {
+        if self.step < DAY {
             if self.probing {
                 self.probing = false;
                 self.grow_after = 2;
             }
             self.streak += 1;
             if self.streak >= self.grow_after {
-                self.step = self.step.saturating_mul(2).min(max);
+                self.step = self.step.saturating_mul(2).min(DAY);
                 self.streak = 0;
                 self.probing = true;
             }
@@ -259,7 +248,6 @@ impl Connection {
             Source::GitLab => vec!["@mine", "@review"],
             Source::Jira => vec!["@assigned", "@watching"],
             Source::Sentry => vec!["@assigned"],
-            Source::Custom => return vec![&self.name],
             _ => vec![],
         };
         if self.source == Source::Slack {
@@ -309,7 +297,7 @@ impl Connection {
             .collect();
         due.sort_by_key(|(_, w)| w.next_due);
         due.into_iter()
-            .map(|(scope, w)| (scope.as_str(), w.window(at, self.source == Source::Custom)))
+            .map(|(scope, w)| (scope.as_str(), w.window(at)))
             .collect()
     }
 
@@ -323,7 +311,7 @@ impl Connection {
         self.last_scan = at;
         for report in reports {
             if let Some(w) = self.watches.get_mut(&report.scope) {
-                w.record(&report, self.interval, self.source == Source::Custom);
+                w.record(&report, self.interval);
             }
             self.coverage.push(report);
         }

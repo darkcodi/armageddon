@@ -466,8 +466,8 @@ fn source_link(a: &Page, x: f32, y: f32, width: f32, url: &str) {
 }
 
 pub(super) fn source_icon(source: Source) -> &'static str {
-    if source == Source::Custom {
-        "terminal"
+    if source == Source::Archived {
+        "events"
     } else {
         source.name()
     }

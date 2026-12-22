@@ -310,40 +310,23 @@ fn wait_for(backend: &Backend, ready: impl Fn(&State) -> bool) -> Arc<State> {
     panic!("timed out waiting for a committed view")
 }
 #[test]
-fn live_coordinator_scans_a_local_process_and_recovers_after_close() {
-    use std::{fs, os::unix::fs::PermissionsExt};
+fn live_coordinator_scans_slack_and_recovers_after_close() {
+    if !in_slack_fixture(
+        "backend::tests::live_coordinator_scans_slack_and_recovers_after_close",
+        "single",
+        "",
+    ) {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("fixture");
-    fs::write(
-        &path,
-        r#"#!/bin/sh
-printf '%s' '[{"key":"123","title":"Build completed","body":"Verified"}]'
-"#,
-    )
-    .unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
     let (backend, initial) = Backend::open(Context::default(), dir.path()).unwrap();
     assert!(initial.streams.is_empty() && !initial.settings.agents);
-    assert!(
-        backend
-            .submit(Command::Connect {
-                connection: Box::new(Connection {
-                    name: "Local fixture".into(),
-                    source: Source::Custom,
-                    address: path.to_str().unwrap().into(),
-                    interval: 5,
-                    enabled: false,
-                    ..Default::default()
-                }),
-                secret: String::new()
-            })
-            .is_ok()
-    );
+    assert!(backend.submit(slack_connection()).is_ok());
     let paused = wait_for(&backend, |s| s.connections.len() == 1);
     assert!(paused.events.is_empty());
     assert!(backend.submit(Command::Enable(1, true)).is_ok());
     let scanned = wait_for(&backend, |s| s.events.len() == 1);
-    assert_eq!(scanned.events[0].data.body, "Verified");
+    assert!(scanned.events[0].data.body.contains("Verified"));
     assert!(
         backend
             .submit(Command::Create {
@@ -372,7 +355,61 @@ printf '%s' '[{"key":"123","title":"Build completed","body":"Verified"}]'
     assert_eq!(view.tasks.len(), 2);
 }
 
-fn in_claude_fixture(test: &str, script: &str) -> bool {
+fn slack_connection() -> Command {
+    Command::Connect {
+        connection: Box::new(Connection {
+            name: "Slack".into(),
+            source: Source::Slack,
+            dms: true,
+            interval: 5,
+            enabled: false,
+            ..Default::default()
+        }),
+        secret: String::new(),
+    }
+}
+
+// Route the built-in Slack connector and optional agent turns through the
+// same isolated Claude Code fixture. Keep replay timestamps stable across runs.
+fn in_slack_fixture(test: &str, scenario: &str, agent: &str) -> bool {
+    let mock = r####"#!/usr/bin/env python3
+import json, os, pathlib, sys, time
+home = pathlib.Path.home()
+if sys.argv[1] != "-p":
+    os.execv(home/"agent", ["agent", *sys.argv[1:]])
+scenario = "SCENARIO"
+if scenario == "slow":
+    (home/"slow.pid").write_text(str(os.getpid()))
+    time.sleep(20)
+cmd = sys.stdin.read()
+assert cmd.startswith("/armageddon-slack ")
+results = []
+for call in json.loads(cmd.split(" ",1)[1])["calls"]:
+    assert call["tool"] == "slack_search_public_and_private"
+    args = call["input"]
+    start, end = int(args["after"])+1, int(args["before"])-1
+    stamp = home/"stamp"
+    first = not stamp.exists()
+    if first:
+        stamp.write_text(str(end-10))
+    ts = int(stamp.read_text())
+    rows = [(ts, "Verified")]
+    page = ""
+    if scenario == "group":
+        rows = [(ts,"Checkout timeout"), (ts+1,"Payment timeout")] if first else [(ts+2,"Checkout still failing")]
+    if scenario == "split":
+        rows = [(start,"Window")]
+        if end-start > 43200:
+            page = "use cursor: `NEXT`"
+    body = "".join(f"### Result {i}\nChannel: DM (ID: D0PAY00001)\nFrom: Dana (ID: U0DANA0001)\nMessage_ts: {at}.000100\n> {title}\n\n"
+                   for i,(at,title) in enumerate(rows,1))
+    results.append(dict(result=dict(content=json.dumps(dict(results=body,pagination_info=page)))))
+print(json.dumps(dict(num_turns=0,modelUsage={},result="armageddon-slack: "+json.dumps(dict(user="U07ZZZ0WARD",results=results)))))
+"####.replace("SCENARIO",scenario);
+    isolated_cli(test, &mock, agent)
+}
+
+fn isolated_cli(test: &str, script: &str, agent: &str) -> bool {
     // Keep changes to PATH and HOME in a new process. No model credentials,
     // MCP configuration or shell startup files from the developer's account.
     use std::{fs, os::unix::fs::PermissionsExt};
@@ -381,6 +418,9 @@ fn in_claude_fixture(test: &str, script: &str) -> bool {
         return true;
     }
     let dir = tempfile::tempdir().unwrap();
+    let agent_path = dir.path().join("agent");
+    fs::write(&agent_path, agent).unwrap();
+    fs::set_permissions(&agent_path, fs::Permissions::from_mode(0o700)).unwrap();
     let fixture = dir.path().join("claude");
     fs::write(&fixture, script).unwrap();
     fs::set_permissions(&fixture, fs::Permissions::from_mode(0o700)).unwrap();
@@ -398,7 +438,7 @@ fn in_claude_fixture(test: &str, script: &str) -> bool {
 
 #[test]
 fn lead_sessions_survive_reopen_and_only_replace_missing_transcripts() {
-    if !in_claude_fixture(
+    if !isolated_cli(
         "backend::tests::lead_sessions_survive_reopen_and_only_replace_missing_transcripts",
         r#"#!/usr/bin/env python3
 import json, os, pathlib, sys, uuid
@@ -436,6 +476,7 @@ print(json.dumps(dict(type="system",subtype="compact_boundary",session_id=sid)))
 out=dict(text="answered "+task,actions=[],reads=[],updates=[],guidelines=[],tasks=[],withdrawals=[],archive=False)
 print(json.dumps(dict(type="result",subtype="success",is_error=False,session_id=sid,structured_output=out)))
 "#,
+        "",
     ) {
         return;
     }
@@ -500,9 +541,9 @@ print(json.dumps(dict(type="result",subtype="success",is_error=False,session_id=
 
 #[test]
 fn end_to_end_with_isolated_executables() {
-    use std::{fs, os::unix::fs::PermissionsExt};
-    if !in_claude_fixture(
+    if !in_slack_fixture(
         "backend::tests::end_to_end_with_isolated_executables",
+        "single",
         r#"#!/bin/sh
 set -eu
 input=$(cat)
@@ -533,15 +574,6 @@ printf '{"type":"result","subtype":"success","is_error":false,"session_id":"%s",
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let exe = dir.path().join("bridge");
-    fs::write(
-        &exe,
-        r#"#!/bin/sh
-echo '[{"key":"release-1","title":"New build","body":"Artifact ready"}]'
-"#,
-    )
-    .unwrap();
-    fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
     let (backend, initial) = Backend::open(Context::default(), dir.path()).unwrap();
     let send = |cmd| assert!(backend.submit(cmd).is_ok());
     send(Command::Create {
@@ -552,17 +584,7 @@ echo '[{"key":"release-1","title":"New build","body":"Artifact ready"}]'
         agents: true,
         ..initial.settings.clone()
     }));
-    send(Command::Connect {
-        connection: Box::new(Connection {
-            source: Source::Custom,
-            name: "Artifact".into(),
-            address: exe.display().to_string(),
-            enabled: false,
-            interval: 5,
-            ..Default::default()
-        }),
-        secret: String::new(),
-    });
+    send(slack_connection());
     send(Command::Enable(2, true));
     wait_for(&backend, |s| s.events.len() == 1);
     send(Command::Sort);
@@ -776,37 +798,21 @@ fn changing_to_automatic_sending_cannot_upgrade_an_earlier_turn() {
 
 #[test]
 fn close_stops_running_bridge_and_flushes_drafts_without_waiting_for_timeout() {
-    use std::{fs, os::unix::fs::PermissionsExt};
+    if !in_slack_fixture(
+        "backend::tests::close_stops_running_bridge_and_flushes_drafts_without_waiting_for_timeout",
+        "slow",
+        "",
+    ) {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("slow-bridge");
-    fs::write(
-        &path,
-        r#"#!/bin/sh
-printf '%s' "$$" > "$0.pid"
-exec /bin/sleep 20
-"#,
-    )
-    .unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join("slow.pid");
     let (backend, _) = Backend::open(Context::default(), dir.path()).unwrap();
-    assert!(
-        backend
-            .submit(Command::Connect {
-                connection: Box::new(Connection {
-                    name: "Slow fixture".into(),
-                    source: Source::Custom,
-                    address: path.display().to_string(),
-                    interval: 5,
-                    ..Default::default()
-                }),
-                secret: String::new()
-            })
-            .is_ok()
-    );
+    assert!(backend.submit(slack_connection()).is_ok());
     assert!(backend.submit(Command::Enable(1, true)).is_ok());
     let start = Instant::now();
     let pid = loop {
-        if let Ok(value) = fs::read_to_string(path.with_extension("pid"))
+        if let Ok(value) = std::fs::read_to_string(&path)
             && let Ok(pid) = value.parse::<libc::pid_t>()
         {
             break pid;
@@ -1075,15 +1081,11 @@ fn revised_proposal_invalidates_inflight_attachment_atomically() {
 }
 
 #[test]
-fn sorting_hat_workflow_with_a_local_bridge() {
-    use std::{fs, os::unix::fs::PermissionsExt};
-    const MARKER: &str = "ARMAGEDDON_HAT_TEST_CHILD";
-    let dir = tempfile::tempdir().unwrap();
-    if std::env::var_os(MARKER).is_none() {
-        let fixture = dir.path().join("claude");
-        fs::write(
-            &fixture,
-            r#"#!/usr/bin/env python3
+fn sorting_hat_workflow_with_slack() {
+    if !in_slack_fixture(
+        "backend::tests::sorting_hat_workflow_with_slack",
+        "group",
+        r#"#!/usr/bin/env python3
 import json, sys
 data = json.load(sys.stdin)
 assert data["role"] == "Sort"
@@ -1101,37 +1103,10 @@ if not pending:
 print(json.dumps(dict(type="result", subtype="success", is_error=False,
                       structured_output=dict(text="", routing=rows))))
 "#,
-        )
-        .unwrap();
-        fs::set_permissions(&fixture, fs::Permissions::from_mode(0o700)).unwrap();
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .env_clear()
-            .env("HOME", dir.path())
-            .env(MARKER, "1")
-            .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
-            .args([
-                "--exact",
-                "backend::tests::sorting_hat_workflow_with_a_local_bridge",
-                "--nocapture",
-            ])
-            .status()
-            .unwrap();
-        assert!(status.success());
+    ) {
         return;
     }
-    let exe = dir.path().join("bridge");
-    fs::write(
-        &exe,
-        r#"#!/bin/sh
-if [ "$ARMAGEDDON_SINCE" = 0 ]; then
-    echo '[{"key":"1","title":"Checkout timeout"},{"key":"2","title":"Payment timeout"}]'
-else
-    echo '[{"key":"3","title":"Checkout still failing"}]'
-fi
-"#,
-    )
-    .unwrap();
-    fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+    let dir = tempfile::tempdir().unwrap();
     let (backend, initial) = Backend::open(Context::default(), dir.path()).unwrap();
     let send = |cmd| assert!(backend.submit(cmd).is_ok());
     send(Command::Create {
@@ -1142,16 +1117,7 @@ fi
         agents: true,
         ..initial.settings.clone()
     }));
-    send(Command::Connect {
-        connection: Box::new(Connection {
-            source: Source::Custom,
-            name: "Failures".into(),
-            address: exe.display().to_string(),
-            interval: 5,
-            ..Default::default()
-        }),
-        secret: String::new(),
-    });
+    send(slack_connection());
     send(Command::Enable(2, true));
     wait_for(&backend, |s| s.events.len() == 2);
     send(Command::Sort);
@@ -1259,40 +1225,18 @@ fn large_proposal_preserves_all_links_and_bounds_the_single_lead_turn() {
 }
 
 #[test]
-fn custom_bridge_retries_split_windows_through_the_coordinator_and_persists_coverage() {
-    use std::{fs, os::unix::fs::PermissionsExt};
+fn slack_retries_split_windows_and_persists_coverage() {
+    if !in_slack_fixture(
+        "backend::tests::slack_retries_split_windows_and_persists_coverage",
+        "split",
+        "",
+    ) {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
-    let exe = dir.path().join("bounded-scan");
-    fs::write(
-        &exe,
-        r#"#!/bin/sh
-set -eu
-if [ "$ARMAGEDDON_SINCE" = 0 ] && [ ! -e "$0.limited" ]; then
-    touch "$0.limited"
-    head -c 2097153 /dev/zero
-else
-    printf '[{"key":"%s","title":"window"}]' "$ARMAGEDDON_SINCE"
-fi
-"#,
-    )
-    .unwrap();
-    fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
     let (backend, _) = Backend::open(Context::default(), dir.path()).unwrap();
-    assert!(
-        backend
-            .submit(Command::Connect {
-                connection: Box::new(Connection {
-                    source: Source::Custom,
-                    address: exe.display().to_string(),
-                    name: "Local".into(),
-                    interval: 10,
-                    enabled: true,
-                    ..Default::default()
-                }),
-                secret: String::new(),
-            })
-            .is_ok()
-    );
+    assert!(backend.submit(slack_connection()).is_ok());
+    assert!(backend.submit(Command::Enable(1, true)).is_ok());
     let s = wait_for(&backend, |s| {
         s.connections
             .iter()
@@ -1302,14 +1246,14 @@ fi
     assert!(c.coverage[0].partial);
     let first = c.coverage[0].window.unwrap();
     let retry = c.coverage[1].window.unwrap();
-    assert_eq!(retry.from, 0);
-    assert_eq!(retry.to, first.to / 2);
+    assert_eq!(retry.from, first.from);
+    assert_eq!(retry.to, first.from + (first.to - first.from) / 2);
     assert_eq!(c.coverage[2].window.unwrap().from, retry.to);
-    assert_eq!(s.events[1].data.key, retry.to.to_string());
+    assert_eq!(s.events[1].data.at, retry.to);
     assert_eq!(
-        c.watches["Local"].covered,
+        c.watches["@dms"].covered,
         [crate::scans::Window {
-            from: 0,
+            from: first.from,
             to: c.last_scan
         }]
     );

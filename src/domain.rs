@@ -15,19 +15,20 @@ pub enum Source {
     Jira,
     Sentry,
     Splunk,
-    Custom,
+    // Historical events and routing corrections can outlive a retired bridge.
+    #[serde(alias = "Custom")]
+    Archived,
 }
 impl Source {
-    pub const ALL: [Self; 6] = [
+    pub const BUILT_INS: [Self; 5] = [
         Self::GitLab,
         Self::Slack,
         Self::Jira,
         Self::Sentry,
         Self::Splunk,
-        Self::Custom,
     ];
     pub fn needs_token(self) -> bool {
-        !matches!(self, Self::Slack | Self::Custom)
+        !matches!(self, Self::Slack | Self::Archived)
     }
 
     pub fn name(self) -> &'static str {
@@ -37,7 +38,7 @@ impl Source {
             Self::Jira => "Jira",
             Self::Sentry => "Sentry",
             Self::Splunk => "Splunk",
-            Self::Custom => "Custom",
+            Self::Archived => "Archived",
         }
     }
 }

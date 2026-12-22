@@ -217,36 +217,32 @@ fn discovery_folder_connections_and_scans_use_offline_substitutes() {
         demo.state.stream(CHECKOUT).unwrap().folder,
         "/nonexistent/demo/repo"
     );
-    for (source, address) in [
-        (Source::Custom, "/nonexistent/demo/bridge"),
-        (Source::GitLab, "https://demo.invalid"),
-    ] {
-        demo.submit(Command::Connect {
-            connection: Box::new(Connection {
-                name: "Test".into(),
-                source,
-                address: address.into(),
-                interval: 1,
-                enabled: true,
-                ..Default::default()
-            }),
-            secret: "discard this".into(),
-        });
-        assert!(demo.state.notice.is_empty(), "{}", demo.state.notice);
-        let c = demo.state.connections.last().unwrap();
-        assert_eq!(c.address, address);
-        assert!(c.credential.is_empty());
-        assert!(!c.coverage.is_empty());
-        let id = c.id;
-        let count = c.coverage.len();
-        demo.submit(Command::Scan(id));
-        assert!(demo.state.connection(id).unwrap().coverage.len() > count);
-        demo.submit(Command::Enable(id, false));
-        demo.submit(Command::Scan(id));
-        assert!(demo.state.notice.contains("Resume"));
-        demo.submit(Command::Disconnect(id));
-        assert!(demo.state.connection(id).is_none());
-    }
+    let address = "https://demo.invalid";
+    demo.submit(Command::Connect {
+        connection: Box::new(Connection {
+            name: "Test".into(),
+            source: Source::GitLab,
+            address: address.into(),
+            interval: 1,
+            enabled: true,
+            ..Default::default()
+        }),
+        secret: "discard this".into(),
+    });
+    assert!(demo.state.notice.is_empty(), "{}", demo.state.notice);
+    let c = demo.state.connections.last().unwrap();
+    assert_eq!(c.address, address);
+    assert!(c.credential.is_empty());
+    assert!(!c.coverage.is_empty());
+    let id = c.id;
+    let count = c.coverage.len();
+    demo.submit(Command::Scan(id));
+    assert!(demo.state.connection(id).unwrap().coverage.len() > count);
+    demo.submit(Command::Enable(id, false));
+    demo.submit(Command::Scan(id));
+    assert!(demo.state.notice.contains("Resume"));
+    demo.submit(Command::Disconnect(id));
+    assert!(demo.state.connection(id).is_none());
 }
 
 #[test]

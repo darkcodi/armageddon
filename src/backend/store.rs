@@ -266,6 +266,70 @@ mod tests {
     use super::*;
 
     #[test]
+    fn retired_bridges_are_removed_before_scanning_but_event_links_survive() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, empty) = Store::open(dir.path()).unwrap();
+        let mut state = empty.clone();
+        state.next = 3;
+        state.streams.push(Workspace {
+            id: 2,
+            name: "Release".into(),
+            ..Default::default()
+        });
+        store.commit(&empty, &state).unwrap();
+        for (kind, id, row) in [
+            (
+                "connections",
+                1,
+                serde_json::json!({
+                    "id":1, "source":"Custom", "name":"Old", "address":"/unused/bridge",
+                    "enabled":true, "interval":5
+                }),
+            ),
+            (
+                "events",
+                3,
+                serde_json::json!({
+                    "id":3, "connection":1, "source":"Custom", "data":{"title":"Build completed"},
+                    "received":100, "links":[2], "pending":false, "revision":1
+                }),
+            ),
+        ] {
+            store
+                .db
+                .execute(
+                    "INSERT INTO records(kind,id,data) VALUES(?,?,?)",
+                    params![kind, id, serde_json::to_vec(&row).unwrap()],
+                )
+                .unwrap();
+        }
+        drop(store);
+        let (backend, state) = Backend::open(Context::default(), dir.path()).unwrap();
+        assert!(state.connections.is_empty());
+        assert_eq!(state.events[0].source, Source::Archived);
+        assert_eq!(state.events[0].data.title, "Build completed");
+        drop(backend);
+        let (_, mut saved) = Store::open(dir.path()).unwrap();
+        assert!(saved.connections.is_empty());
+        assert_eq!(saved.events[0].links, [2]);
+        assert_eq!(saved.stream(2).unwrap().name, "Release");
+        assert!(
+            saved
+                .command(Command::Connect {
+                    connection: Box::new(Connection {
+                        source: Source::Archived,
+                        name: "Old".into(),
+                        address: "https://example.test".into(),
+                        interval: 5,
+                        ..Default::default()
+                    }),
+                    secret: String::new(),
+                })
+                .is_err()
+        );
+    }
+
+    #[test]
     fn default_profile_moves_the_closed_workspace_once() {
         let root = tempfile::tempdir().unwrap();
         let current = root.path().join(PROFILE);

@@ -419,12 +419,9 @@ pub fn run(
     cancel: &AtomicBool,
     progress: impl Fn(String),
 ) -> Result<AgentOutput, String> {
-    if !input.settings.agents {
-        return Err("Enable Claude Code before starting an agent turn.".into());
-    }
     let budget = input.settings.budget_usd;
     if !(0.01..=50.0).contains(&budget) {
-        return Err("Set a Claude Code budget between $0.01 and $50 per turn.".into());
+        return Err("Invalid stored spending limit for Claude Code.".into());
     }
     let mut session = if input.role == "Lead" {
         let stream = input

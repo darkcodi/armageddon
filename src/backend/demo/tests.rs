@@ -246,13 +246,8 @@ fn discovery_folder_connections_and_scans_use_offline_substitutes() {
 }
 
 #[test]
-fn agents_switch_controls_local_replies_and_draft_references() {
+fn demo_replies_locally_to_referenced_drafts_without_setup() {
     let mut demo = Demo::new().unwrap();
-    let settings = demo.state.settings.clone();
-    demo.submit(Command::Configure(Settings {
-        agents: false,
-        ..settings.clone()
-    }));
     let event = demo
         .state
         .events
@@ -267,9 +262,7 @@ fn agents_switch_controls_local_replies_and_draft_references() {
         events: vec![event],
     });
     assert!(!demo.state.drafts.contains_key(&CHECKOUT));
-    assert_eq!(demo.state.messages.last().unwrap().author, "You");
-    assert_eq!(demo.state.tasks.last().unwrap().status, "Queued");
-    demo.submit(Command::Configure(settings));
+    assert_eq!(demo.state.tasks.last().unwrap().events, [event]);
     assert_eq!(demo.state.tasks.last().unwrap().status, "Completed");
     assert_eq!(demo.state.messages.last().unwrap().author, "Lead");
 }

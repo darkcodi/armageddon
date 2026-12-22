@@ -3,7 +3,7 @@ use crate::domain::{Event, Message, Workspace};
 use std::{fs, os::unix::fs::PermissionsExt, sync::atomic::Ordering};
 
 fn fixture(role: &str) -> AgentInput {
-    let mut input = AgentInput {
+    AgentInput {
         role: role.into(),
         streams: vec![Workspace {
             id: 2,
@@ -15,10 +15,7 @@ fn fixture(role: &str) -> AgentInput {
             ..Default::default()
         }],
         ..Default::default()
-    };
-    input.settings.agents = true;
-    input.settings.budget_usd = 1.0;
-    input
+    }
 }
 
 fn parse(input: &AgentInput, answer: Value) -> Result<AgentOutput, String> {

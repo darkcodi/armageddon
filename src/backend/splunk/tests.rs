@@ -3,7 +3,6 @@ use serde_json::json;
 
 fn workspace() -> State {
     let mut s = State::default();
-    s.settings.agents = true;
     for name in ["Checkout", "Support"] {
         s.command(Command::Create {
             name: name.into(),
@@ -283,16 +282,13 @@ fn cooldown_breaks_for_spike_new_pattern_and_human_message() {
 }
 
 #[test]
-fn expired_archived_or_disabled_destinations_never_fast_link() {
+fn expired_or_archived_destinations_never_fast_link() {
     let mut s = workspace();
     add(&mut s, 3);
     sorted(&mut s, &[1], false);
     add(&mut s, 1);
     let expiry = s.log_rules[0].last_hit + RULE_TTL;
     assert!(!s.cached_logs(expiry).unwrap());
-    s.settings.agents = false;
-    assert!(!s.cached_logs(now()).unwrap());
-    s.settings.agents = true;
     s.command(Command::Archive(1)).unwrap();
     assert!(!s.cached_logs(now()).unwrap());
     assert!(s.events.last().unwrap().pending);
@@ -312,6 +308,7 @@ fn clustered_cli_round_trip() {
 import json,sys
 raw=sys.stdin.buffer.read()
 assert len(raw)<16000
+assert float(sys.argv[sys.argv.index("--max-budget-usd")+1])==0.25
 data=json.loads(raw)
 group,=data["splunk_groups"]
 assert "pattern" not in group and "members" not in group
@@ -343,13 +340,16 @@ print(json.dumps(dict(type="result",subtype="success",is_error=False,session_id=
         return;
     }
     let mut s = workspace();
-    s.settings.budget_usd = 1.;
+    // Pending events from a previously disabled workspace are due on open.
+    s.settings = serde_json::from_value(json!({"agents": false, "budget_usd": 0.25})).unwrap();
     add(&mut s, 1000);
+    for event in &mut s.events {
+        event.received -= 60;
+    }
     let (mut db, empty) = Store::open(dir.path()).unwrap();
     db.commit(&empty, &s).unwrap();
     drop(db);
     let (backend, _) = Backend::open(Context::default(), dir.path()).unwrap();
-    assert!(backend.submit(Command::Sort).is_ok());
     let start = std::time::Instant::now();
     loop {
         assert!(start.elapsed() < Duration::from_secs(10));

@@ -246,6 +246,10 @@ impl BridgeEdit {
             && !c.name.trim().is_empty()
             && (demo || !fresh || !c.source.needs_token() || !self.secret.trim().is_empty())
             && (c.source != Source::Jira || !c.username.trim().is_empty());
+        if fresh && !demo {
+            a.note("Claude analyzes incoming events automatically, including private messages and logs.");
+            a.y += 18.;
+        }
         if !fresh {
             a.note("Saving these settings invalidates pending approvals for this bridge.");
             a.y += 18.;

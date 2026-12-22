@@ -39,19 +39,17 @@ impl Demo {
     pub fn tick(&mut self, at: Time) {
         let s = &mut self.state;
         connections::scan(s, at);
-        if s.settings.agents {
-            s.flush_logs(at);
-            if !s.sorting
-                && s.sort_at.is_some_and(|due| due <= at)
-                && let Err(e) = s.begin_sort()
-            {
-                s.notice = e;
-            }
-            while let Some(t) = s.tasks.iter().find(|t| t.status == "Queued") {
-                let turn = simulate(s, t);
-                s.complete(t.id, Ok(turn));
-                s.refresh_deadline();
-            }
+        s.flush_logs(at);
+        if !s.sorting
+            && s.sort_at.is_some_and(|due| due <= at)
+            && let Err(e) = s.begin_sort()
+        {
+            s.notice = e;
+        }
+        while let Some(t) = s.tasks.iter().find(|t| t.status == "Queued") {
+            let turn = simulate(s, t);
+            s.complete(t.id, Ok(turn));
+            s.refresh_deadline();
         }
         while let Some(p) = s.proposals.iter().find(|p| p.status == Status::Sending) {
             s.dispatched(p.id, Ok("Simulated in demo mode. Nothing was sent.".into()));

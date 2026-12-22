@@ -78,10 +78,6 @@ impl Harness {
 fn state() -> State {
     State {
         next: 7,
-        settings: Settings {
-            budget_usd: 1.,
-            ..Default::default()
-        },
         streams: vec![Workspace {
             id: 5,
             name: "Investigate".into(),
@@ -226,11 +222,36 @@ fn bridge_setup_masks_and_clears_the_token() {
 }
 
 #[test]
+fn agents_need_no_setup_and_sort_now_runs_directly() {
+    let mut h = Harness::new(State::default());
+    for screen in [Home, New, Tools, Chat(0)] {
+        h.live.go(screen);
+        let labels = h.frame(vec![]);
+        for (text, _) in labels {
+            assert!(!matches!(
+                text.as_str(),
+                "Set up Claude Code"
+                    | "Claude Code"
+                    | "Automatic analysis and replies"
+                    | "Claude is off"
+            ));
+            assert!(!text.contains("Budget per turn") && !text.contains("Claude Code is off"));
+        }
+    }
+    h.state.events.push(domain::Event {
+        pending: true,
+        ..Default::default()
+    });
+    h.label("Sort now");
+    assert!(matches!(h.commands.last(), Some(Command::Sort)));
+}
+
+#[test]
 fn tool_changes_survive_metadata_refresh() {
     let mut h = Harness::new(state());
     h.label("Settings");
     h.label("MCP & Tools");
-    h.label("On");
+    h.label("Ask");
     h.label("Refresh");
     assert!(matches!(h.commands.last(), Some(Command::Discover)));
     h.state
@@ -239,7 +260,7 @@ fn tool_changes_survive_metadata_refresh() {
         .insert("mcp:sample".into(), Policy::Never);
     h.label("Save changes");
     assert!(
-        matches!(h.commands.last(),Some(Command::Configure(s)) if s.agents&&s.tools.get("mcp:sample")==Some(&Policy::Never))
+        matches!(h.commands.last(),Some(Command::Configure(s)) if s.tools.get("Edit")==Some(&Policy::Ask) && s.tools.get("mcp:sample")==Some(&Policy::Never))
     );
 }
 

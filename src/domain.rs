@@ -294,13 +294,21 @@ pub struct Task {
     pub events: Vec<Id>,
     pub at: Time,
 }
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
-    pub agents: bool,
     pub tools: BTreeMap<String, Policy>,
     pub dark: bool,
     pub budget_usd: f64,
+}
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            tools: BTreeMap::new(),
+            dark: false,
+            budget_usd: 1.,
+        }
+    }
 }
 // A new UI snapshot shares unchanged collections. In particular, typing a
 // draft and receiving agent progress never recopy the event archive.

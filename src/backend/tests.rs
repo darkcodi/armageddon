@@ -78,7 +78,6 @@ fn action(s: &mut State) -> Id {
 fn delivery_replays_manual_override_and_one_wake_per_batch() {
     let mut s = seeded();
     assert_eq!(s.events.len(), 3);
-    s.settings.agents = true;
     s.begin_sort().unwrap();
     let task = s.tasks[0].id;
     assert!(s.begin_sort().is_err());
@@ -130,7 +129,6 @@ fn delivery_replays_manual_override_and_one_wake_per_batch() {
 #[test]
 fn invalid_agent_result_rolls_back_all_partial_changes() {
     let mut s = seeded();
-    s.settings.agents = true;
     s.begin_sort().unwrap();
     let output = AgentOutput {
         routing: vec![route(4, &[1]), route(5, &[999])],
@@ -314,13 +312,19 @@ fn live_coordinator_scans_slack_and_recovers_after_close() {
     if !in_slack_fixture(
         "backend::tests::live_coordinator_scans_slack_and_recovers_after_close",
         "single",
-        "",
+        r#"#!/usr/bin/env python3
+import json, sys
+assert json.load(sys.stdin)["role"] == "Lead"
+sid = sys.argv[sys.argv.index("--resume" if "--resume" in sys.argv else "--session-id")+1]
+out = dict(text="Verified",actions=[],reads=[],updates=[],guidelines=[],tasks=[],withdrawals=[],archive=False)
+print(json.dumps(dict(type="result",subtype="success",is_error=False,session_id=sid,structured_output=out)))
+"#,
     ) {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
     let (backend, initial) = Backend::open(Context::default(), dir.path()).unwrap();
-    assert!(initial.streams.is_empty() && !initial.settings.agents);
+    assert!(initial.streams.is_empty());
     assert!(backend.submit(slack_connection()).is_ok());
     let paused = wait_for(&backend, |s| s.connections.len() == 1);
     assert!(paused.events.is_empty());
@@ -447,6 +451,7 @@ data=json.load(sys.stdin)
 task=data["task"]
 assert data["role"]=="Lead" and "--no-session-persistence" not in args
 assert args[args.index("--autocompact")+1]=="auto"
+assert float(args[args.index("--max-budget-usd")+1])==1
 assert "--safe-mode" in args and "--restricted" in args
 cwd=pathlib.Path.cwd()
 assert cwd.name==str(data["stream"]) and str(cwd)!=os.environ["TMPDIR"]
@@ -482,7 +487,7 @@ print(json.dumps(dict(type="result",subtype="success",is_error=False,session_id=
     }
     let dir = tempfile::tempdir().unwrap();
     let open = || Backend::open(Context::default(), dir.path()).unwrap();
-    let (backend, initial) = open();
+    let (backend, _) = open();
     for first in ["first", "other"] {
         assert!(
             backend
@@ -493,14 +498,6 @@ print(json.dumps(dict(type="result",subtype="success",is_error=False,session_id=
                 .is_ok()
         );
     }
-    assert!(
-        backend
-            .submit(Command::Configure(Settings {
-                agents: true,
-                ..initial.settings.clone()
-            }))
-            .is_ok()
-    );
     let view = wait_for(&backend, |s| {
         s.tasks.len() == 2 && s.tasks.iter().all(|t| terminal(&t.status))
     });
@@ -574,16 +571,12 @@ printf '{"type":"result","subtype":"success","is_error":false,"session_id":"%s",
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let (backend, initial) = Backend::open(Context::default(), dir.path()).unwrap();
+    let (backend, _) = Backend::open(Context::default(), dir.path()).unwrap();
     let send = |cmd| assert!(backend.submit(cmd).is_ok());
     send(Command::Create {
         name: "Release".into(),
         first: String::new(),
     });
-    send(Command::Configure(Settings {
-        agents: true,
-        ..initial.settings.clone()
-    }));
     send(slack_connection());
     send(Command::Enable(2, true));
     wait_for(&backend, |s| s.events.len() == 1);
@@ -854,7 +847,6 @@ fn group(event: Id, key: &str) -> Routing {
 }
 
 fn finish_sort(s: &mut State, routing: Vec<Routing>) {
-    s.settings.agents = true;
     s.begin_sort().unwrap();
     let id = s.tasks.last().unwrap().id;
     s.complete(
@@ -1088,6 +1080,11 @@ fn sorting_hat_workflow_with_slack() {
         r#"#!/usr/bin/env python3
 import json, sys
 data = json.load(sys.stdin)
+if data["role"] == "Lead":
+    sid = sys.argv[sys.argv.index("--session-id")+1]
+    out = dict(text="Merged",actions=[],reads=[],updates=[],guidelines=[],tasks=[],withdrawals=[],archive=False)
+    print(json.dumps(dict(type="result",subtype="success",is_error=False,session_id=sid,structured_output=out)))
+    sys.exit()
 assert data["role"] == "Sort"
 pending = data["pending_streams"]
 if pending:
@@ -1107,16 +1104,12 @@ print(json.dumps(dict(type="result", subtype="success", is_error=False,
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let (backend, initial) = Backend::open(Context::default(), dir.path()).unwrap();
+    let (backend, _) = Backend::open(Context::default(), dir.path()).unwrap();
     let send = |cmd| assert!(backend.submit(cmd).is_ok());
     send(Command::Create {
         name: "Store".into(),
         first: String::new(),
     });
-    send(Command::Configure(Settings {
-        agents: true,
-        ..initial.settings.clone()
-    }));
     send(slack_connection());
     send(Command::Enable(2, true));
     wait_for(&backend, |s| s.events.len() == 2);
@@ -1137,7 +1130,6 @@ print(json.dumps(dict(type="result", subtype="success", is_error=False,
     });
     let changed = wait_for(&backend, |s| !s.notice.is_empty());
     assert!(changed.events.iter().all(|e| e.links.is_empty()));
-    send(Command::Configure(initial.settings.clone()));
     send(Command::Merge {
         id,
         revision: after.proposals[0].revision,

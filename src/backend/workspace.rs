@@ -365,7 +365,7 @@ impl State {
             }
             Configure(settings) => {
                 current((0.01..=50.).contains(&settings.budget_usd))?;
-                if !settings.agents || settings.tools != self.settings.tools {
+                if settings.tools != self.settings.tools {
                     for t in &mut self.tasks {
                         if !terminal(&t.status)
                             && t.status != "Queued"
@@ -535,11 +535,6 @@ impl State {
     }
     pub(super) fn begin_sort(&mut self) -> Result<(), String> {
         self.refresh_deadline();
-        if !self.settings.agents {
-            return Err(
-                "Enable Claude Code in Settings to sort events, or link them manually.".into(),
-            );
-        }
         current(!self.sorting && self.sort_at.is_some())?;
         if self.cached_logs(now())? {
             self.refresh_deadline();

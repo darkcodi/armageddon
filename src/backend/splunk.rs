@@ -117,8 +117,7 @@ impl State {
     }
 
     pub(super) fn cached_logs(&mut self, at: Time) -> Result<bool, String> {
-        if !self.settings.agents
-            || self.log_rules.is_empty()
+        if self.log_rules.is_empty()
             || self
                 .tasks
                 .iter()

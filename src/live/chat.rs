@@ -87,17 +87,6 @@ impl Desktop<'_> {
         if references {
             self.v.go(Attach(id));
         }
-        if !self.s.settings.agents
-            && t.button(
-                a.ui,
-                rect(x + w - 186., y + 51., 130., 34.),
-                "Claude is off",
-                "code",
-                "",
-            )
-        {
-            self.v.go(Tools);
-        }
     }
 
     pub(super) fn attach(&mut self, a: &mut Page, id: Id) {
@@ -162,8 +151,6 @@ impl Desktop<'_> {
             "Sorting…".to_owned()
         } else if count == 0 {
             "No events waiting".to_owned()
-        } else if !self.s.settings.agents {
-            format!("{count} waiting   ·   Claude is off")
         } else if let Some(at) = self.s.sort_at {
             let sec = (at - domain::now()).max(0);
             ui.ctx().request_repaint_after(Duration::from_secs(1));
@@ -187,11 +174,7 @@ impl Desktop<'_> {
                 "off"
             },
         ) {
-            if self.s.settings.agents {
-                (self.send)(Command::Sort);
-            } else {
-                self.v.go(Tools);
-            }
+            (self.send)(Command::Sort);
         }
     }
 
@@ -547,16 +530,11 @@ impl Desktop<'_> {
             if done { t.green } else { t.muted },
         );
         fit(&p, x + 41., y + 20., &task.role, 130., 15., "M", t.text);
-        let status = if task.status == "Queued" && !self.s.settings.agents {
-            "Queued  ·  Claude is off"
-        } else {
-            &task.status
-        };
         fit(
             &p,
             x + 177.,
             y + 20.,
-            status,
+            &task.status,
             width - 214.,
             14.,
             "R",

@@ -2,8 +2,6 @@ use super::*;
 
 #[derive(Clone, PartialEq)]
 pub(super) struct ToolEdit {
-    agents: bool,
-    budget: String,
     edit: Policy,
     permissions: BTreeMap<String, Policy>,
 }
@@ -49,8 +47,6 @@ impl ToolEdit {
         permissions.remove("Edit");
         Self {
             permissions,
-            agents: s.agents,
-            budget: s.budget_usd.to_string(),
             edit: s.tools.get("Edit").copied().unwrap_or(Policy::Never),
         }
     }
@@ -155,65 +151,6 @@ impl Desktop<'_> {
             "MCP & Tools",
             "Set defaults for the Sorting Hat, Leads and delegated tasks.",
         );
-        a.subhead("Claude Code");
-        if self.s.demo {
-            a.note("Demo mode simulates sorting and replies locally. It never starts Claude Code, uses tools or spends the budget.");
-        } else {
-            a.note("Requires a signed-in Claude Code CLI on your PATH. Enabling it starts queued turns and automatic sorting while this window is open. Each turn can run for up to five minutes.");
-            a.y += 14.;
-            a.note("Claude receives workstream names, recent messages, event details and links, guidelines and permitted tool results. Events can include private messages and logs. Claude Code saves and resumes a separate Lead transcript for each workstream. Review watched sources before enabling.");
-        }
-        a.y += 24.;
-        label(
-            &p,
-            a.x,
-            a.y + 18.,
-            "Automatic analysis and replies",
-            16.,
-            "M",
-            t.text,
-        );
-        if let Some(value) = t.segments(
-            a.ui,
-            "agents",
-            a.end(),
-            a.y,
-            draft.agents,
-            [(false, "Off", 65.), (true, "On", 65.)].into_iter(),
-        ) {
-            draft.agents = value;
-        }
-        a.y += 56.;
-        label(
-            &p,
-            a.x,
-            a.y + 23.,
-            "Budget per turn  ·  USD",
-            16.,
-            "M",
-            t.text,
-        );
-        t.input(
-            a.ui,
-            rect(a.end() - 136., a.y, 136., 46.),
-            "budget",
-            &mut draft.budget,
-            "1.00",
-            false,
-        );
-        a.y += 59.;
-        let budget = draft
-            .budget
-            .trim()
-            .parse::<f64>()
-            .ok()
-            .filter(|b| (0.01..=50.).contains(b));
-        if budget.is_none() {
-            a.note("Enter a budget between $0.01 and $50.");
-            a.y += 12.;
-        }
-        a.rule();
-        a.y += 22.;
         label(&p, a.x, a.y + 18., "Edit", 16., "M", t.text);
         if let Some(value) = t.segments(
             a.ui,
@@ -285,30 +222,20 @@ impl Desktop<'_> {
 
     pub(super) fn tool_actions(&mut self, bar: &Ui, t: &Theme, right: f32) {
         let dirty = self.v.tools.is_some();
-        let budget = self
-            .v
-            .tools
-            .as_ref()
-            .and_then(|e| e.budget.trim().parse::<f64>().ok())
-            .filter(|b| (0.01..=50.).contains(b));
         let save = t.button(
             bar,
             rect(right - 142., 16., 142., 37.),
             "Save changes",
             "",
-            primary(dirty && budget.is_some()),
+            primary(dirty),
         );
         let shortcut = bar.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::S));
         if (save || shortcut)
-            && let Some(budget_usd) = budget
-            && let Some(draft) = &mut self.v.tools
+            && let Some(draft) = &self.v.tools
         {
             let mut settings = self.s.settings.clone();
-            settings.agents = draft.agents;
-            settings.budget_usd = budget_usd;
             settings.tools.insert("Edit".into(), draft.edit);
             settings.tools.extend(draft.permissions.clone());
-            draft.budget = budget_usd.to_string();
             (self.send)(Command::Configure(settings));
         }
         let discard = dirty && t.button(bar, rect(right - 235., 16., 88., 37.), "Discard", "", "");

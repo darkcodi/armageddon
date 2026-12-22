@@ -37,8 +37,6 @@ pub(super) fn seed(start: Time) -> Result<State, &'static str> {
     let mut s = State {
         demo: true,
         settings: Settings {
-            agents: true,
-            budget_usd: 1.,
             tools: [
                 ("Edit", Policy::Ask),
                 ("Write", Policy::Never),

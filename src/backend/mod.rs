@@ -257,7 +257,6 @@ impl Engine {
             return false;
         }
         if (!next.events.unchanged(&self.state.events)
-            || !self.state.settings.agents && next.settings.agents
             || self.state.sorting && !next.tasks.unchanged(&self.state.tasks))
             && let Err(e) = next.cached_logs(now())
         {
@@ -396,20 +395,18 @@ impl Engine {
                 j.cancel.store(true, Ordering::Release);
             }
         }
-        if self.state.settings.agents
-            && self
-                .state
-                .log_wakes
-                .iter()
-                .any(|w| w.due.is_some_and(|due| due <= at))
+        if self
+            .state
+            .log_wakes
+            .iter()
+            .any(|w| w.due.is_some_and(|due| due <= at))
         {
             self.change(|s| {
                 s.flush_logs(at);
                 Ok(())
             });
         }
-        if self.state.settings.agents
-            && !self.state.sorting
+        if !self.state.sorting
             && at >= self.sort_retry
             && self.state.sort_at.is_some_and(|due| due <= at)
         {
@@ -486,7 +483,7 @@ impl Engine {
                 });
             }
         }
-        if self.halted || !self.state.settings.agents || self.jobs.len() >= 6 {
+        if self.halted || self.jobs.len() >= 6 {
             return;
         }
         let tasks = &self.state.tasks;

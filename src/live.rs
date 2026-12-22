@@ -729,18 +729,6 @@ impl Desktop<'_> {
             self.v.go(Bridges);
         }
         a.y += 65.;
-        if !self.s.settings.agents
-            && t.button(
-                a.ui,
-                rect(mid - 112., a.y, 224., 34.),
-                "Set up Claude Code",
-                "code",
-                "",
-            )
-        {
-            self.v.go(Tools);
-        }
-        a.y += 44.;
     }
 
     fn create(&mut self, a: &mut Page) {
@@ -775,9 +763,6 @@ impl Desktop<'_> {
             });
         }
         a.y += 55.;
-        if !self.s.settings.agents {
-            a.note("Claude Code is off. You can enable it in Settings → MCP & Tools.");
-        }
     }
 
     fn archive(&mut self, a: &mut Page) {

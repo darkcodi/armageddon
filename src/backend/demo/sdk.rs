@@ -236,6 +236,6 @@ pub(super) const HISTORY: &[Turn] = &[
     User("Check direct imports too. We have scripts that rely on them."),
     Lead(
         "09:36",
-        "I’ve asked the reviewer to compare public imports and signatures in both wheels.",
+        "I’ve asked a subagent to compare public imports and signatures in both wheels.",
     ),
 ];

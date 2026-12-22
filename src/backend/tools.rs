@@ -10,15 +10,25 @@ impl State {
             .iter_mut()
             .find(|t| t.id == id)
             .ok_or("Task missing")?;
+        let key = crate::runtime::file_grant(&t.role, t.capability)
+            .ok_or("No file tools for this role")?;
+        let access = match (t.role.as_str(), key) {
+            ("Lead", _) => "Lead inspection",
+            (_, "Edit") => "subagent edits to temporary copies",
+            _ => "read-only subagent inspection",
+        };
         t.status = "Awaiting approval".into();
         let (stream, events, prompt) = (t.stream, t.events.clone(), t.prompt.clone());
         let w = self.stream(stream).ok_or("No repository selected")?;
         self.propose(Proposal {
             stream,
             events,
-            change: Change::Tool("Edit".into()),
+            change: Change::Tool(key.into()),
             base: id,
-            target: format!("Share selected Git files with Claude Code\n{}", w.folder),
+            target: format!(
+                "Share selected Git files with Claude Code for {access} on this turn\n{}",
+                w.folder
+            ),
             body: format!(
                 "{prompt}\n\nRead the committed versions of these files for this turn\n{}",
                 w.files.join("\n")
@@ -29,12 +39,14 @@ impl State {
         Ok(())
     }
     pub(super) fn needs_consent(&self, t: &Task) -> bool {
-        t.role == "Coder"
-            && self.settings.tools.get("Edit") == Some(&Policy::Ask)
+        let Some(key) = crate::runtime::file_grant(&t.role, t.capability) else {
+            return false;
+        };
+        self.settings.tools.get(key) == Some(&Policy::Ask)
             && self.stream(t.stream).is_some_and(|w| {
                 !w.files.is_empty()
                     && !self.proposals.iter().any(|p| {
-                        p.change == Change::Tool("Edit".into())
+                        p.change == Change::Tool(key.into())
                             && p.status == Status::Approved
                             && p.base == t.id
                             && p.payload == json!([w.folder, w.files])
@@ -48,7 +60,7 @@ impl State {
         let w = self.stream(stream).ok_or("Workstream missing")?;
         let (target, payload) = match a.kind.as_str() {
             "Bash" => {
-                shell::validate(&a.body)?;
+                native::validate_bash(&a.body)?;
                 (
                     format!(
                         "Run in Claude Code’s Bash sandbox on read-only copies. No network. Output goes to Claude Code.\nRepository: {}\nSelected committed files: {}",
@@ -61,13 +73,13 @@ impl State {
             "WebFetch" | "WebSearch" => {
                 web::validate(&a.kind, &a.body)?;
                 let description = if a.kind == "WebSearch" {
-                    "Send this search query to Brave"
+                    "Search the web with Claude Code"
                 } else {
-                    "Fetch this public URL"
+                    "Fetch and summarize this public URL with Claude Code"
                 };
                 (
-                    format!("{description}. Results go to Claude Code."),
-                    Value::Null,
+                    format!("{description}. This may use your Claude account’s model allowance."),
+                    json!(web::PROVIDER),
                 )
             }
             _ => return Err("Unsupported tool".into()),
@@ -121,15 +133,12 @@ pub(super) fn execute(
     p: &Proposal,
     cancel: &AtomicBool,
 ) -> Result<String, String> {
-    if key == "Bash" {
+    if matches!(key, "Bash" | "WebSearch" | "WebFetch") {
         let w = s.stream(p.stream).ok_or("Missing workstream")?;
-        if p.payload != json!([w.folder, w.files]) {
+        if key == "Bash" && p.payload != json!([w.folder, w.files]) {
             return Err("File selection has changed".into());
         }
-        return shell::run(w, &p.body, cancel);
-    }
-    if matches!(key, "WebSearch" | "WebFetch") {
-        return web::run(key, &p.body, cancel);
+        return native::run(key, w, &p.body, s.settings.budget_usd, cancel);
     }
     let name = key.strip_prefix("mcp:").ok_or("Unsupported tool")?;
     let params = &p.payload["params"];

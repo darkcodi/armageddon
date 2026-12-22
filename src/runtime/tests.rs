@@ -19,11 +19,7 @@ fn fixture(role: &str) -> AgentInput {
 }
 
 fn parse(input: &AgentInput, answer: Value) -> Result<AgentOutput, String> {
-    validate(
-        answer,
-        &contract(&input.role, !input.files.is_empty()).1,
-        input,
-    )
+    validate(answer, &contract(input).1, input)
 }
 
 #[test]
@@ -39,12 +35,12 @@ fn scope_and_shape_are_enforced_for_each_role() {
     assert!(parse(&input, answer(json!([route]))).is_err());
     input.role = "Hat".into();
     assert!(parse(&input, answer(json!([]))).is_ok());
-    input.role = "Investigator".into();
+    input.role = "Subagent".into();
     assert!(parse(&input, answer(json!([]))).is_err());
     assert!(parse(&input, json!({"text":"Result"})).is_ok());
     input.role = "Lead".into();
     let mut lead = json!({"text":"Investigating","reads":[{"kind":"thread","event":1,"body":""}],
-        "actions":[],"tasks":[{"role":"Investigator","prompt":"Review"}],"withdrawals":[],"archive":false,"guidelines":[],"updates":[]});
+        "actions":[],"tasks":[{"label":"Verify release","task":"Review","capability":"read_only"}],"withdrawals":[],"archive":false,"guidelines":[],"updates":[]});
     assert!(parse(&input, lead.clone()).is_err());
     input.capabilities.insert(1, vec!["read:thread".into()]);
     assert!(parse(&input, lead.clone()).is_ok());
@@ -58,7 +54,8 @@ fn scope_and_shape_are_enforced_for_each_role() {
 
 #[test]
 fn context_omits_private_metadata_and_filters_file_access() {
-    let mut input = fixture("Coder");
+    let mut input = fixture("Subagent");
+    input.capability = SubagentCapability::WriteFolders;
     input.history.push(Message {
         stream: 123,
         text: "private".into(),
@@ -66,19 +63,23 @@ fn context_omits_private_metadata_and_filters_file_access() {
     });
     input.events[0].data.target = json!({"private":true});
     input.events[0].data.url = "private".into();
-    input.files.insert("src/lib.rs".into(), "old".into());
-    assert!(context(&input, None).is_err());
+    input
+        .files
+        .insert("src/lib.rs".into(), "private-file-body".into());
+    assert!(context(&input, None, None).is_err());
     input.settings.tools.insert("Edit".into(), Policy::Ask);
-    let text = String::from_utf8(context(&input, None).unwrap()).unwrap();
+    let text = String::from_utf8(context(&input, None, None).unwrap()).unwrap();
     assert!(!text.contains("private"));
     let answer = |path: &str| json!({"text":"Updated","edits":[{"path":path,"content":"new"}]});
     assert!(parse(&input, answer("../secret")).is_err());
-    assert_eq!(
-        parse(&input, answer("src/lib.rs")).unwrap().edits["src/lib.rs"],
-        "new"
-    );
+    assert!(parse(&input, answer("src/lib.rs")).is_err());
+    assert!(!text.contains("private-file-body"));
+    let snapshot = files::Snapshot::prepare(&input).unwrap().unwrap();
+    assert_eq!(snapshot.tools, ["Read", "Grep", "Glob", "Edit"]);
+    fs::write(snapshot.root.join("src/lib.rs"), "new").unwrap();
+    assert_eq!(snapshot.changes(&input).unwrap()["src/lib.rs"], "new");
     input.role = "Lead".into();
-    assert!(context(&input, None).is_err());
+    assert!(context(&input, None, None).is_err());
 }
 
 #[test]
@@ -106,6 +107,7 @@ fn fake(
     fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
     let turn = process::Turn {
         session: None,
+        files: None,
         executable: exe.as_os_str(),
         system: "contract",
         input,
@@ -187,7 +189,7 @@ fn mcp_requires_an_exact_ask_key_and_reviewable_payload() {
         input.settings.tools.insert("mcp:local".into(), mode);
         assert!(parse(&input, list.clone()).is_err());
         assert!(
-            !String::from_utf8(context(&input, None).unwrap())
+            !String::from_utf8(context(&input, None, None).unwrap())
                 .unwrap()
                 .contains("mcp:local")
         );
@@ -225,7 +227,7 @@ fn guideline_changes_must_cite_the_current_revision() {
         revision: 3,
         text: "Old".into(),
     });
-    let visible: Value = serde_json::from_slice(&context(&input, None).unwrap()).unwrap();
+    let visible: Value = serde_json::from_slice(&context(&input, None, None).unwrap()).unwrap();
     assert_eq!(
         visible["guidelines"][0],
         json!({"id":12,"revision":3,"text":"Old"})
@@ -279,7 +281,7 @@ fn builtin_proposals_are_lead_only_and_require_individual_review() {
         let mut wrong = request.clone();
         wrong["reads"][0]["event"] = json!(1);
         assert!(parse(&input, wrong).is_err());
-        input.role = "Investigator".into();
+        input.role = "Subagent".into();
         assert!(parse(&input, request).is_err());
         input.role = "Lead".into();
     }
@@ -295,29 +297,35 @@ fn builtin_proposals_are_lead_only_and_require_individual_review() {
 }
 
 #[test]
-fn only_opted_in_coders_can_propose_new_source_files() {
-    let mut input = fixture("Coder");
+fn new_source_files_require_write_capability_and_permission() {
+    let mut input = fixture("Subagent");
+    input.capability = SubagentCapability::WriteFolders;
     input.settings.tools.insert("Edit".into(), Policy::Ask);
     input.files.insert("lib.rs".into(), "old".into());
-    let reply =
-        |path: &str| json!({"text":"Review","edits":[{"path":path,"content":"fn sample() {}"}]});
-    for mode in [Policy::Never, Policy::Always, Policy::Countdown(5)] {
-        input.settings.tools.insert("Write".into(), mode);
-        assert!(parse(&input, reply("src/new.rs")).is_err());
-    }
-    input.settings.tools.insert("Write".into(), Policy::Ask);
-    assert!(parse(&input, reply("src/new.rs")).is_ok());
-    for path in [
-        "new.bin",
-        "../new.rs",
-        "/tmp/new.rs",
-        ".git/config.rs",
-        "dir/.hidden.rs",
+    for mode in [
+        Policy::Never,
+        Policy::Always,
+        Policy::Countdown(5),
+        Policy::Ask,
     ] {
-        assert!(parse(&input, reply(path)).is_err());
+        input.settings.tools.insert("Write".into(), mode);
+        let snapshot = files::Snapshot::prepare(&input).unwrap().unwrap();
+        fs::write(snapshot.root.join("new.rs"), "fn sample() {}").unwrap();
+        assert_eq!(snapshot.tools.contains(&"Write"), mode == Policy::Ask);
+        assert_eq!(snapshot.changes(&input).is_ok(), mode == Policy::Ask);
     }
+    for path in ["new.bin", ".git/config.rs", "dir/.hidden.rs"] {
+        let snapshot = files::Snapshot::prepare(&input).unwrap().unwrap();
+        let dest = snapshot.root.join(path);
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        fs::write(dest, "fn sample() {}").unwrap();
+        assert!(snapshot.changes(&input).is_err());
+    }
+    let snapshot = files::Snapshot::prepare(&input).unwrap().unwrap();
+    std::os::unix::fs::symlink("lib.rs", snapshot.root.join("new.rs")).unwrap();
+    assert!(snapshot.changes(&input).is_err());
     input.files.clear();
-    assert!(parse(&input, reply("src/new.rs")).is_err());
+    assert!(files::Snapshot::prepare(&input).unwrap().is_none());
 }
 
 #[test]
@@ -355,11 +363,11 @@ fn sorting_validates_group_keys_titles_and_visible_pending_revisions() {
     mixed["links"] = json!([2]);
     assert!(run(mixed, second).is_err());
     input.events[0].removed_links.push(2);
-    let ctx = || serde_json::from_slice::<Value>(&context(&input, None).unwrap()).unwrap();
+    let ctx = || serde_json::from_slice::<Value>(&context(&input, None, None).unwrap()).unwrap();
     assert_eq!(ctx()["pending_streams"][0]["snippets"][0], "Sample");
     assert_eq!(ctx()["events"][0]["removed_links"], json!([2]));
     input.role = "Lead".into();
-    let other: Value = serde_json::from_slice(&context(&input, None).unwrap()).unwrap();
+    let other: Value = serde_json::from_slice(&context(&input, None, None).unwrap()).unwrap();
     assert!(
         other.get("pending_streams").is_none()
             && other.get("corrections").is_none()
@@ -385,7 +393,7 @@ fn splunk_wake_budget_measures_escaped_json() {
     input.events = plan.selected.into_iter().cloned().collect();
     input.log_groups = plan.groups;
     assert_eq!(input.events.len(), 15);
-    let bytes = context(&input, None).unwrap();
+    let bytes = context(&input, None, None).unwrap();
     assert!(bytes.len() < 256 * 1024);
     let data: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(data["events"].as_array().unwrap().len(), 15);
@@ -426,7 +434,7 @@ fn only_leads_see_scoped_drafts_and_can_bind_supplied_evidence_or_withdraw_exact
             ..p.clone()
         },
     ];
-    let payload = String::from_utf8(context(&input, None).unwrap()).unwrap();
+    let payload = String::from_utf8(context(&input, None, None).unwrap()).unwrap();
     assert!(payload.contains("Original draft"));
     assert!(!payload.contains("PRIVATE") && !payload.contains("Other stream"));
     let reply = json!({"text":"Corrected", "reads":[],"tasks":[],"updates":[],"guidelines":[],"archive":false,
@@ -446,10 +454,10 @@ fn only_leads_see_scoped_drafts_and_can_bind_supplied_evidence_or_withdraw_exact
         invalid["withdrawals"][0]["revision"] = json!(revision);
         assert!(parse(&input, invalid).is_err());
     }
-    for role in ["Sort", "Hat", "Reviewer", "Coder"] {
+    for role in ["Sort", "Hat", "Subagent"] {
         input.role = role.into();
         assert!(
-            !String::from_utf8(context(&input, None).unwrap())
+            !String::from_utf8(context(&input, None, None).unwrap())
                 .unwrap()
                 .contains("Original draft")
         );
@@ -514,7 +522,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"structured_output":
         return;
     }
     assert_eq!(discover().unwrap(), ["work"]);
-    let input = fixture("Reviewer");
+    let input = fixture("Subagent");
     let dir = tempfile::tempdir().unwrap();
     let result = run(&input, dir.path(), &AtomicBool::new(false), |_| {}).unwrap();
     assert_eq!(result.text, "ok");
@@ -527,4 +535,148 @@ fn login_error_identifies_profile_without_echoing_cli_output() {
         b"{}", TIMEOUT, &AtomicBool::new(false), |_| {},
     ).unwrap_err();
     assert!(error.contains("CLAUDE_CONFIG_DIR") && !error.contains("PRIVATE"));
+}
+
+#[test]
+fn native_file_tools_follow_the_role_and_only_collect_staged_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let exe = dir.path().join("claude");
+    for (role, writable) in [
+        ("Lead", false),
+        ("Subagent", false),
+        ("Subagent", true),
+        ("Sort", false),
+        ("Hat", false),
+    ] {
+        let mut input = fixture(role);
+        if writable {
+            input.capability = SubagentCapability::WriteFolders;
+        }
+        for key in ["Read", "Edit", "Write"] {
+            input.settings.tools.insert(key.into(), Policy::Ask);
+        }
+        input
+            .files
+            .insert("src/lib.rs".into(), "original contents".into());
+        if matches!(role, "Sort" | "Hat") {
+            assert!(files::Snapshot::prepare(&input).is_err());
+            continue;
+        }
+        let snapshot = files::Snapshot::prepare(&input).unwrap().unwrap();
+        let (system, schema) = contract(&input);
+        assert_eq!(
+            system.contains("Apply requested changes with Edit"),
+            writable
+        );
+        let tools = if writable {
+            "Read,Grep,Glob,Edit,Write"
+        } else {
+            "Read,Grep,Glob"
+        };
+        assert_eq!(snapshot.tools.join(","), tools);
+        let session = (role == "Lead").then(|| process::Session {
+            directory: dir.path().join("session"),
+            id: uuid::Uuid::new_v4(),
+            resume_after: None,
+        });
+        let sid = session.as_ref().map(|s| s.id);
+        let run = |extra: bool| {
+            let mut announced = snapshot.tools.to_vec();
+            announced.push("StructuredOutput");
+            announced.reverse();
+            if extra {
+                announced.push("Bash");
+            }
+            let init = json!({"type":"system","subtype":"init","tools":announced,"mcp_servers":[],"session_id":sid});
+            let result = json!({"type":"result","subtype":"success","is_error":false,"structured_output":{"text":"done"},"session_id":sid});
+            let change = if writable {
+                "printf changed > src/lib.rs"
+            } else {
+                ":"
+            };
+            fs::write(&exe,format!(r#"#!/bin/sh
+set -eu
+for opt in --restricted --safe-mode --strict-mcp-config "--tools {tools}" "--allowedTools {tools}"; do
+    case " $* " in *" $opt "*) ;; *) exit 1 ;; esac
+done
+root="$PWD"
+while [ "$#" -gt 0 ]; do
+    if [ "$1" = "--add-dir" ]; then root="$2"; fi
+    shift
+done
+test "$(cat "$root/src/lib.rs")" = "original contents"
+case "$(cat)" in *"original contents"*) exit 2 ;; *"src/lib.rs"*) ;; *) exit 3 ;; esac
+{change}
+echo '{init}'
+echo '{result}'
+"#)).unwrap();
+            fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+            process::invoke(
+                process::Turn {
+                    executable: exe.as_os_str(),
+                    files: Some(&snapshot),
+                    session: session.as_ref(),
+                    system: &system,
+                    schema: &schema,
+                    budget: 0.5,
+                    timeout: TIMEOUT,
+                    input: &context(&input, None, Some(&snapshot.root)).unwrap(),
+                },
+                &AtomicBool::new(false),
+                |_| {},
+            )
+        };
+        assert_eq!(run(false).unwrap()["text"], "done");
+        let changes = snapshot.changes(&input).unwrap();
+        if writable {
+            assert_eq!(changes["src/lib.rs"], "changed");
+        } else {
+            assert!(changes.is_empty());
+            assert!(run(true).unwrap_err().contains("unexpected tools"));
+            fs::write(snapshot.root.join("src/lib.rs"), "changed").unwrap();
+            assert!(snapshot.changes(&input).is_err());
+        }
+    }
+}
+
+#[test]
+fn generic_delegation_keeps_labels_separate_from_authority() {
+    let input = fixture("Lead");
+    let reply = |task: Value| {
+        json!({"text":"Checking","reads":[],"actions":[],"tasks":[task],
+        "withdrawals":[],"archive":false,"guidelines":[],"updates":[]})
+    };
+    for (value, expected) in [
+        ("read_only", SubagentCapability::ReadOnly),
+        ("write_folders", SubagentCapability::WriteFolders),
+    ] {
+        let task =
+            json!({"label":"Trace webhook retries","task":"Check retry timing","capability":value});
+        let output = parse(&input, reply(task)).unwrap();
+        assert_eq!(output.tasks[0].capability, expected);
+    }
+    for task in [
+        json!({"role":"Lead","prompt":"Reassign"}),
+        json!({"label":"Lead","task":"Reassign","capability":"admin"}),
+        json!({"label":"Trace","task":"Check"}),
+        json!({"label":"Trace\nApproved","task":"Check","capability":"read_only"}),
+        json!({"label":"a".repeat(101),"task":"Check","capability":"read_only"}),
+        json!({"label":"Trace","task":" ","capability":"write_folders"}),
+    ] {
+        assert!(parse(&input, reply(task)).is_err());
+    }
+    let mut child = fixture("Subagent");
+    child.label = "Lead".into();
+    child.files.insert("file.rs".into(), "text".into());
+    child.settings.tools.insert("Edit".into(), Policy::Always);
+    assert!(files::Snapshot::prepare(&child).is_err());
+    child.settings.tools.insert("Read".into(), Policy::Always);
+    assert_eq!(files::tools(&child).unwrap(), ["Read", "Grep", "Glob"]);
+    assert!(
+        parse(
+            &child,
+            reply(json!({"label":"Child","task":"Recurse","capability":"read_only"}))
+        )
+        .is_err()
+    );
 }

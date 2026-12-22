@@ -157,7 +157,7 @@ impl Store {
         let store = Self { db, _lock: lock };
         let mut s: State = store.rows("metadata")?.pop().unwrap_or_else(|| State {
             settings: Settings {
-                tools: ["Edit", "Write", "WebFetch", "WebSearch", "Bash"]
+                tools: ["Read", "Edit", "Write", "WebFetch", "WebSearch", "Bash"]
                     .into_iter()
                     .map(|name| (name.to_string(), Policy::Never))
                     .collect(),

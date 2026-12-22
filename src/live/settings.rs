@@ -2,26 +2,21 @@ use super::*;
 
 #[derive(Clone, PartialEq)]
 pub(super) struct ToolEdit {
-    edit: Policy,
     permissions: BTreeMap<String, Policy>,
 }
 
-const BUILTINS: [(&str, &str); 4] = [
-    (
-        "Write",
-        "Add new files to a proposed Git commit. Requires Edit and file selection.",
-    ),
+const BUILTINS: [(&str, &str); 3] = [
     (
         "Bash",
         "Run an approved command on selected files in Claude Code’s Bash sandbox without network access.",
     ),
     (
         "WebFetch",
-        "Fetch a reviewed HTTPS address and share the result with Claude Code.",
+        "Use Claude Code to fetch and summarize an approved public HTTPS page.",
     ),
     (
         "WebSearch",
-        "Send a reviewed query to Brave Search. Requires BRAVE_SEARCH_API_KEY.",
+        "Search the web through Claude Code using an approved query.",
     ),
 ];
 
@@ -44,11 +39,10 @@ impl ToolEdit {
         for (name, _) in BUILTINS {
             permissions.entry(name.into()).or_insert(Policy::Never);
         }
-        permissions.remove("Edit");
-        Self {
-            permissions,
-            edit: s.tools.get("Edit").copied().unwrap_or(Policy::Never),
+        for name in ["Edit", "Read", "Write"] {
+            permissions.entry(name.into()).or_insert(Policy::Never);
         }
+        Self { permissions }
     }
 }
 
@@ -103,10 +97,10 @@ impl Desktop<'_> {
             a.note(if self.s.demo {
                 "Use up to 32 paths relative to the repository, one per line."
             } else {
-                "When Edit is enabled, Coder can send the contents of these files to Claude Code. Use up to 32 tracked paths relative to the repository, one per line. Exclude secrets."
+                "Claude Code can inspect temporary copies of the selected files with your permission. Use up to 32 tracked paths relative to the repository, one per line. Exclude secrets."
             });
             a.y += 18.;
-            a.field("Files for Coder", &mut self.v.files, "src/main.rs", 105.);
+            a.field("Selected Git files", &mut self.v.files, "src/main.rs", 105.);
             let paths: Vec<String> = self
                 .v
                 .files
@@ -149,27 +143,60 @@ impl Desktop<'_> {
         }
         a.heading(
             "MCP & Tools",
-            "Set defaults for the Sorting Hat, Leads and delegated tasks.",
+            "Set permissions for Leads and delegated tasks.",
         );
-        label(&p, a.x, a.y + 18., "Edit", 16., "M", t.text);
-        if let Some(value) = t.segments(
-            a.ui,
-            "edit",
-            a.end(),
-            a.y,
-            draft.edit,
-            [
-                (Policy::Never, "Off", 65.),
-                (Policy::Ask, "Ask", 65.),
-                (Policy::Always, "Allow", 80.),
-            ]
-            .into_iter(),
-        ) {
-            draft.edit = value;
+        a.subhead("Claude Code file tools");
+        for (key, name, help) in [
+            (
+                "Read",
+                "Read, Grep, Glob",
+                "Leads and read-only subagents can inspect copies of the selected Git files.",
+            ),
+            (
+                "Edit",
+                "Edit",
+                "Subagents assigned to make changes can read, search and edit temporary copies. Every push requires review.",
+            ),
+        ] {
+            let policy = draft.permissions.entry(key.into()).or_insert(Policy::Never);
+            label(&p, a.x, a.y + 18., name, 16., "M", t.text);
+            if let Some(value) = t.segments(
+                a.ui,
+                key,
+                a.end(),
+                a.y,
+                *policy,
+                [
+                    (Policy::Never, "Off", 65.),
+                    (Policy::Ask, "Ask", 65.),
+                    (Policy::Always, "Allow", 80.),
+                ]
+                .into_iter(),
+            ) {
+                *policy = value;
+            }
+            a.y += 46.;
+            a.note(help);
+            a.y += 20.;
         }
-        a.y += 51.;
-        a.note("Ask requires approval before sharing selected files with Claude Code. Allow shares them on each Coder turn. Every push requires a separate review of the diff and destination.");
-        a.y += 28.;
+        a.note(
+            "Ask requires approval for each turn. Allow shares the selected files automatically.",
+        );
+        a.y += 15.;
+        label(&p, a.x, a.y + 24., "Write", 16., "M", t.text);
+        ask_switch(
+            a,
+            "Write",
+            draft
+                .permissions
+                .entry("Write".into())
+                .or_insert(Policy::Never),
+        );
+        a.y += 54.;
+        a.note(
+            "With Edit enabled, subagents can create new source files for review before pushing.",
+        );
+        a.y += 24.;
         a.rule();
         a.y += 22.;
         if a.action("Refresh", "scan", "outline") {
@@ -202,7 +229,7 @@ impl Desktop<'_> {
             a.y += 56.;
         }
         a.y += 20.;
-        a.subhead("Other tools");
+        a.subhead("Other Claude Code tools");
         a.note("Ask requires approval for each operation. Agents receive the results of approved calls.");
         a.y += 17.;
         for (name, detail) in BUILTINS {
@@ -230,7 +257,6 @@ impl Desktop<'_> {
             && let Some(draft) = &self.v.tools
         {
             let mut settings = self.s.settings.clone();
-            settings.tools.insert("Edit".into(), draft.edit);
             settings.tools.extend(draft.permissions.clone());
             (self.send)(Command::Configure(settings));
         }

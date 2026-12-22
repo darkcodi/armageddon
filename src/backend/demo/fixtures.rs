@@ -38,6 +38,7 @@ pub(super) fn seed(start: Time) -> Result<State, &'static str> {
         demo: true,
         settings: Settings {
             tools: [
+                ("Read", Policy::Ask),
                 ("Edit", Policy::Ask),
                 ("Write", Policy::Never),
                 ("Bash", Policy::Ask),
@@ -335,84 +336,87 @@ fn conversations(s: &mut State, start: Time) -> Result<(), &'static str> {
             .ok_or("Missing demo wake event")?
             .received;
         message(s, stream, at, "Wake", "", events);
-        let (request, tasks, answer): (&str, &[(&str, &str, &str)], &str) = match stream {
-            CHECKOUT => (
-                "Can you trace the spike and draft an update for #payments?",
-                &[
-                    (
-                        "Investigator",
-                        "Traced 47 failed requests",
-                        "All 47 failures used the same retry path. Splunk shows the first attempt took 4.6 seconds on average, leaving only 400 ms for the retry.",
-                    ),
-                    (
-                        "Coder",
-                        "Patched the retry logic",
-                        "Moved the timeout inside the retry loop in checkout/retry.rs and added a slow-first-attempt regression test. Local only. No commits pushed.",
-                    ),
-                ],
-                "I traced the spike to a retry change in the latest deploy. Two retries now share a single 5-second timeout. I have a fix locally, and all 28 checkout tests pass.",
-            ),
-            HOOKS => (
-                "",
-                &[
-                    (
-                        "Coder",
-                        "Guarded against duplicate delivery",
-                        "The worker now checks the delivery log before retrying.",
-                    ),
-                    (
-                        "Reviewer",
-                        "Verified the restart case",
-                        "The new test failed before the patch and passed after it. No schema changes.",
-                    ),
-                ],
-                "The worker retried successful deliveries after a restart. I added a check for the delivery ID and a regression test. Both changes are local.",
-            ),
-            SDK => (
-                "Give me a go or no-go with a reason. Hold the release until I confirm.",
-                &[(
-                    "Reviewer",
-                    "Checking the public API",
-                    "Comparing exported signatures in 2.3 and 2.4. The new pagination helper is backward compatible so far.",
-                )],
-                "The release is on hold. I’m checking the notes against the public API while the reviewer looks for breaking changes.",
-            ),
-            CI => (
-                "",
-                &[(
-                    "Investigator",
-                    "Compared pipeline logs",
-                    "Each retry produced another warning for the same cache key.",
-                )],
-                "Six cache warnings came from the same pipeline. I grouped them here and drafted a guideline for future runs.",
-            ),
-            SEARCH => (
-                "",
-                &[],
-                "I compared the new ranking weights with last week’s results. Exact matches now appear first in all 12 examples.",
-            ),
-            BILLING => (
-                "",
-                &[],
-                "The totals match the ledger, but a local time conversion moved two sales to the next day. I’d check the time zone on future exports too.",
-            ),
-            AUTH => (
-                "",
-                &[],
-                "The migration passed staging. I’ll watch for the production rollout event.",
-            ),
-            _ => return Err("Unknown demo workstream"),
-        };
+        let (request, tasks, answer): (&str, &[(SubagentCapability, &str, &str)], &str) =
+            match stream {
+                CHECKOUT => (
+                    "Can you trace the spike and draft an update for #payments?",
+                    &[
+                        (
+                            SubagentCapability::ReadOnly,
+                            "Traced 47 failed requests",
+                            "All 47 failures used the same retry path. Splunk shows the first attempt took 4.6 seconds on average, leaving only 400 ms for the retry.",
+                        ),
+                        (
+                            SubagentCapability::WriteFolders,
+                            "Patched the retry logic",
+                            "Moved the timeout inside the retry loop in checkout/retry.rs and added a slow-first-attempt regression test. Local only. No commits pushed.",
+                        ),
+                    ],
+                    "I traced the spike to a retry change in the latest deploy. Two retries now share a single 5-second timeout. I have a fix locally, and all 28 checkout tests pass.",
+                ),
+                HOOKS => (
+                    "",
+                    &[
+                        (
+                            SubagentCapability::WriteFolders,
+                            "Guarded against duplicate delivery",
+                            "The worker now checks the delivery log before retrying.",
+                        ),
+                        (
+                            SubagentCapability::ReadOnly,
+                            "Verified the restart case",
+                            "The new test failed before the patch and passed after it. No schema changes.",
+                        ),
+                    ],
+                    "The worker retried successful deliveries after a restart. I added a check for the delivery ID and a regression test. Both changes are local.",
+                ),
+                SDK => (
+                    "Give me a go or no-go with a reason. Hold the release until I confirm.",
+                    &[(
+                        SubagentCapability::ReadOnly,
+                        "Checking the public API",
+                        "Comparing exported signatures in 2.3 and 2.4. The new pagination helper is backward compatible so far.",
+                    )],
+                    "The release is on hold. I’m checking the notes against the public API while a subagent checks for breaking changes.",
+                ),
+                CI => (
+                    "",
+                    &[(
+                        SubagentCapability::ReadOnly,
+                        "Compared pipeline logs",
+                        "Each retry produced another warning for the same cache key.",
+                    )],
+                    "Six cache warnings came from the same pipeline. I grouped them here and drafted a guideline for future runs.",
+                ),
+                SEARCH => (
+                    "",
+                    &[],
+                    "I compared the new ranking weights with last week’s results. Exact matches now appear first in all 12 examples.",
+                ),
+                BILLING => (
+                    "",
+                    &[],
+                    "The totals match the ledger, but a local time conversion moved two sales to the next day. I’d check the time zone on future exports too.",
+                ),
+                AUTH => (
+                    "",
+                    &[],
+                    "The migration passed staging. I’ll watch for the production rollout event.",
+                ),
+                _ => return Err("Unknown demo workstream"),
+            };
         if !request.is_empty() {
             message(s, stream, at, "You", request, vec![]);
         }
         let at = time(start, if stream == CHECKOUT { "09:42" } else { "09:44" })?;
-        for &(role, prompt, result) in tasks {
+        for &(capability, prompt, result) in tasks {
             let id = s.id();
             s.tasks.push(Task {
                 id,
                 stream,
-                role: role.into(),
+                role: "Subagent".into(),
+                capability,
+                label: prompt.into(),
                 prompt: prompt.into(),
                 result: result.into(),
                 at,

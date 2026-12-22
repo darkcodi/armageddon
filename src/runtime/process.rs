@@ -66,6 +66,7 @@ pub(super) struct Session {
 
 pub(super) struct Turn<'a> {
     pub session: Option<&'a Session>,
+    pub files: Option<&'a super::files::Snapshot>,
     pub executable: &'a OsStr,
     pub system: &'a str,
     pub schema: &'a Value,
@@ -81,6 +82,7 @@ pub(super) fn invoke(
 ) -> Result<Value, String> {
     let Turn {
         session,
+        files,
         executable,
         system,
         schema,
@@ -97,30 +99,44 @@ pub(super) fn invoke(
     let work =
         tempfile::tempdir().map_err(|_| "Could not create an isolated working directory.")?;
     let mut command = super::cli::signed_in(executable, work.path())?;
-    command.current_dir(work.path()).args([
-        "--print",
-        "--restricted",
-        "--safe-mode",
-        "--strict-mcp-config",
-        "--disable-slash-commands",
-        "--no-chrome",
-        "--permission-mode",
-        "dontAsk",
-        "--permission-prompts",
-        "none",
-        "--tools",
-        "",
-        "--max-budget-usd",
-        &budget.to_string(),
-        "--output-format",
-        "stream-json",
-        "--verbose",
-        "--include-partial-messages",
-        "--system-prompt",
-        system,
-        "--json-schema",
-        &schema.to_string(),
-    ]);
+    let tools = files.map_or(&[][..], |f| f.tools);
+    let tool_list = tools.join(",");
+    command
+        .env("CLAUDE_CODE_DISABLE_FILE_MENTIONS", "1")
+        .current_dir(work.path())
+        .args([
+            "--print",
+            "--restricted",
+            "--safe-mode",
+            "--strict-mcp-config",
+            "--disable-slash-commands",
+            "--no-chrome",
+            "--permission-mode",
+            "dontAsk",
+            "--permission-prompts",
+            "none",
+            "--tools",
+            &tool_list,
+            "--max-budget-usd",
+            &budget.to_string(),
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--include-partial-messages",
+            "--system-prompt",
+            system,
+            "--json-schema",
+            &schema.to_string(),
+        ]);
+    if let Some(files) = files {
+        command.args(["--allowedTools", &tool_list]);
+        if session.is_some() {
+            // A Lead must retain its stable transcript directory across turns.
+            command.arg("--add-dir").arg(&files.root);
+        } else {
+            command.current_dir(&files.root);
+        }
+    }
     let session_id = if let Some(s) = session {
         let id = s.id.to_string();
         // Claude indexes transcripts by project directory. Keep a private,
@@ -161,14 +177,26 @@ pub(super) fn invoke(
             for bytes in chunk.split_inclusive(|b| *b == b'\n') {
                 line.extend_from_slice(bytes);
                 if bytes.ends_with(b"\n") {
-                    record(&line, session_id.as_deref(), &mut result, &mut progress)?;
+                    record(
+                        &line,
+                        session_id.as_deref(),
+                        tools,
+                        &mut result,
+                        &mut progress,
+                    )?;
                     line.clear();
                 }
             }
             Ok(())
         },
     )?;
-    record(&line, session_id.as_deref(), &mut result, &mut progress)?;
+    record(
+        &line,
+        session_id.as_deref(),
+        tools,
+        &mut result,
+        &mut progress,
+    )?;
     result.ok_or_else(|| INVALID.into())
 }
 
@@ -247,6 +275,7 @@ pub(crate) fn pump(
 fn record(
     line: &[u8],
     session_id: Option<&str>,
+    tools: &[&str],
     result: &mut Option<Value>,
     progress: &mut impl FnMut(&str),
 ) -> Result<(), String> {
@@ -259,7 +288,12 @@ fn record(
             if session_id.is_some_and(|id| event["session_id"] != id) {
                 return Err(INVALID.into());
             }
-            if event["tools"] != serde_json::json!(["StructuredOutput"])
+            let announced = event["tools"].as_array().ok_or(INVALID)?;
+            if announced.len() != tools.len() + 1
+                || !tools
+                    .iter()
+                    .chain(&["StructuredOutput"])
+                    .all(|name| announced.iter().any(|item| item == name))
                 || event["mcp_servers"] != serde_json::json!([])
             {
                 return Err(

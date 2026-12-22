@@ -54,6 +54,8 @@ impl State {
             recheck: vec![],
             stream,
             role: role.into(),
+            label: String::new(),
+            capability: SubagentCapability::ReadOnly,
             prompt,
             events,
             at: now(),
@@ -355,10 +357,14 @@ impl State {
                         t.parent,
                     );
                     let log_wake = t.log_wake;
+                    let label = t.label.clone();
+                    let capability = t.capability;
                     let recheck = t.recheck.clone();
                     current(self.active(stream))?;
                     let retry = self.queue(stream, &role, prompt, events);
                     retry.parent = parent;
+                    retry.label = label;
+                    retry.capability = capability;
                     retry.log_wake = log_wake;
                     retry.recheck = recheck;
                 }
@@ -403,7 +409,7 @@ impl State {
                 && p.status == Status::Pending
             {
                 let allowed = self.settings.tools.get(key) == Some(&crate::domain::Policy::Ask);
-                if key == "Edit" {
+                if matches!(key.as_str(), "Read" | "Edit") {
                     let valid = self.streams.iter().any(|w| {
                         w.id == p.stream && p.payload == serde_json::json!([w.folder, w.files])
                     });
@@ -444,7 +450,9 @@ impl State {
             return Ok(());
         }
         current(matches!(p.status, Status::Pending | Status::Countdown(_)))?;
-        if matches!(&p.change, Change::Tool(k) if k=="Edit") {
+        if let Change::Tool(key) = &p.change
+            && matches!(key.as_str(), "Read" | "Edit")
+        {
             let w = self
                 .streams
                 .iter()
@@ -453,13 +461,18 @@ impl State {
             current(
                 !approve
                     || (p.payload == serde_json::json!([w.folder, w.files])
-                        && self.settings.tools.get("Edit") == Some(&Policy::Ask)),
+                        && self.settings.tools.get(key) == Some(&Policy::Ask)),
             )?;
             let task = self
                 .tasks
                 .iter_mut()
                 .find(|t| t.id == p.base && t.status == "Awaiting approval")
                 .ok_or("Task is no longer waiting")?;
+            current(
+                task.stream == p.stream
+                    && crate::runtime::file_grant(&task.role, task.capability)
+                        == Some(key.as_str()),
+            )?;
             task.status = if approve { "Queued" } else { "Stopped" }.into();
             row.status = if approve {
                 Status::Approved

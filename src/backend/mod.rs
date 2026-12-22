@@ -5,8 +5,8 @@ mod bridges;
 mod code;
 pub(crate) mod demo;
 mod mcp;
+mod native;
 mod routing;
-mod shell;
 mod splunk;
 mod stale;
 mod store;
@@ -140,7 +140,22 @@ impl State {
             }
             self.intake_cursor = Some(head);
         }
+        // Upgrade the original 0.4 records without changing task IDs or
+        // granting write access to any previously read-only task.
+        for m in &mut self.messages {
+            if matches!(m.author.as_str(), "Investigator" | "Reviewer" | "Coder") {
+                m.author = "Subagent".into();
+            }
+        }
         for t in &mut self.tasks {
+            if matches!(t.role.as_str(), "Investigator" | "Reviewer" | "Coder") {
+                t.capability = if t.role == "Coder" {
+                    SubagentCapability::WriteFolders
+                } else {
+                    SubagentCapability::ReadOnly
+                };
+                t.role = "Subagent".into();
+            }
             if !terminal(&t.status)
                 && t.status != "Awaiting approval"
                 && (t.status != "Queued" || t.role == "Sort")
@@ -170,6 +185,9 @@ impl State {
             }
         }
         for p in &mut self.proposals {
+            if web::obsolete(p) {
+                workspace::stale(p, web::CHANGED);
+            }
             if p.status == Status::Sending {
                 p.status = if matches!(p.change, Change::Read(_)) {
                     Status::Failed

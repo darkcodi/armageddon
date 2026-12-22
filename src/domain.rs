@@ -267,7 +267,7 @@ impl Proposal {
                 Change::Action(_) | Change::Read(_) | Change::Archive | Change::Guideline(_) => {
                     true
                 }
-                Change::Tool(k) => k != "Edit",
+                Change::Tool(k) => !matches!(k.as_str(), "Edit" | "Read"),
                 _ => false,
             }
     }
@@ -288,6 +288,10 @@ pub struct Task {
     pub recheck: Vec<Id>,
     pub stream: Id,
     pub role: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub capability: SubagentCapability,
     pub prompt: String,
     pub status: String,
     pub result: String,
@@ -472,7 +476,9 @@ pub struct AgentInput {
     #[serde(skip)]
     pub proposals: Vec<Proposal>,
     pub files: BTreeMap<String, String>,
-    pub role: String, // "Sort", "Hat", "Lead", or delegated role
+    pub role: String, // "Sort", "Hat", "Lead", or "Subagent"
+    pub label: String,
+    pub capability: SubagentCapability,
     pub prompt: String,
     pub stream: Id,
     pub streams: Vec<Workspace>,
@@ -494,6 +500,7 @@ pub struct AgentOutput {
     pub lead_session: Option<LeadSession>,
     pub text: String,
     pub routing: Vec<Routing>,
+    #[serde(skip)]
     pub edits: BTreeMap<String, String>,
     pub actions: Vec<Action>,
     pub withdrawals: Vec<Withdrawal>,
@@ -504,9 +511,19 @@ pub struct AgentOutput {
     pub archive: bool,
 }
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Delegation {
-    pub role: String,
-    pub prompt: String,
+    pub label: String,
+    pub task: String,
+    pub capability: SubagentCapability,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubagentCapability {
+    #[default]
+    ReadOnly,
+    WriteFolders,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

@@ -31,7 +31,8 @@ fn title(q: &Proposal) -> &str {
         Change::Push => "Push to origin",
         Change::Route(_) => "Link event",
         Change::Tool(k) => match k.as_str() {
-            "Edit" => "Share files with Coder",
+            "Read" => "Share files for inspection",
+            "Edit" => "Share files for editing",
             "Write" => "Add files to a Git commit",
             "Bash" => "Run a command",
             "WebFetch" => "Fetch a web page",
@@ -301,8 +302,12 @@ impl Desktop<'_> {
             b.note(&q.target);
             b.y += 15.;
         }
-        if matches!(&q.change, Change::Tool(k) if k=="Edit") {
-            b.note("Approving shares the contents of the selected files with Claude Code for this Coder turn.");
+        if matches!(&q.change, Change::Tool(k) if matches!(k.as_str(), "Read" | "Edit")) {
+            b.note(if q.change == Change::Tool("Edit".into()) {
+                "Approving lets the subagent edit temporary copies for this turn. A Git push needs separate approval."
+            } else {
+                "Approving lets Claude Code inspect temporary copies of the selected files for this turn."
+            });
             b.y += 15.;
         }
         if !q.original.is_empty() {

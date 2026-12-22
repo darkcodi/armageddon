@@ -367,12 +367,14 @@ fn lead_drafts_without_dispatch_and_applies_only_confirmed_internal_actions() {
 }
 
 #[test]
-fn coder_permission_is_specific_to_the_active_file_selection() {
+fn edit_permission_is_specific_to_the_active_file_selection() {
     let mut s = seeded();
     s.settings.tools.insert("Edit".into(), Policy::Ask);
     s.command(Command::Files(1, vec!["src/lib.rs".into()]))
         .unwrap();
-    let id = s.queue(1, "Coder", "Check foo".into(), vec![]).id;
+    let task = s.queue(1, "Subagent", "Check foo".into(), vec![]);
+    task.capability = SubagentCapability::WriteFolders;
+    let id = task.id;
     assert!(s.needs_consent(&s.tasks[0]));
     s.file_consent(id).unwrap();
     s.command(Command::Files(1, vec!["src/main.rs".into()]))
@@ -671,9 +673,9 @@ case "$input" in
 esac
 case "$input" in
   *'"role":"Sort"'*) result='{"text":"","routing":[{"event":3,"links":[1],"propose":"","proposal_key":"","reason":"Release candidate"}]}' ;;
-  *'Summarize the delegated findings'*) echo "$input" | grep -q 'Artifact verified.'; result='{"text":"Review complete.","updates":[],"actions":[],"reads":[],"guidelines":[],"withdrawals":[],"archive":false,"tasks":[{"role":"Reviewer","prompt":"Loop."}]}' ;;
-  *'"role":"Lead"'*) result='{"text":"Reviewed build.","updates":[],"actions":[],"reads":[],"guidelines":["Verify artifacts."],"withdrawals":[],"archive":false,"tasks":[{"role":"Reviewer","prompt":"Check artifacts."}]}' ;;
-  *'"role":"Reviewer"'*) result='{"text":"Artifact verified."}' ;;
+  *'Summarize the delegated findings'*) echo "$input" | grep -q 'Artifact verified.'; result='{"text":"Review complete.","updates":[],"actions":[],"reads":[],"guidelines":[],"withdrawals":[],"archive":false,"tasks":[{"label":"Repeat","task":"Loop.","capability":"read_only"}]}' ;;
+  *'"role":"Lead"'*) result='{"text":"Reviewed build.","updates":[],"actions":[],"reads":[],"guidelines":["Verify artifacts."],"withdrawals":[],"archive":false,"tasks":[{"label":"Check build","task":"Check artifacts.","capability":"read_only"}]}' ;;
+  *'"role":"Subagent"'*) echo "$input" | grep -q '"label":"Check build"'; echo "$input" | grep -q '"capability":"read_only"'; result='{"text":"Artifact verified."}' ;;
   *) exit 1 ;;
 esac
 printf '{"type":"result","subtype":"success","is_error":false,"session_id":"%s","structured_output":%s}\n' "$sid" "$result"
@@ -1437,4 +1439,112 @@ fn bash_approval_is_bound_to_the_workstream_selection_and_current_permission() {
         dispatch(&state, &approved, &cancel).unwrap_err(),
         "Tool access revoked"
     );
+}
+
+#[test]
+fn read_tool_approval_covers_one_turn_and_one_selection() {
+    let mut s = seeded();
+    s.settings.tools.insert("Read".into(), Policy::Ask);
+    s.command(Command::Files(1, vec!["src/lib.rs".into()]))
+        .unwrap();
+    let id = s.queue(1, "Lead", "Investigate".into(), vec![]).id;
+    assert!(s.needs_consent(&s.tasks[0]));
+    s.file_consent(id).unwrap();
+    let p = s.proposals[0].clone();
+    assert_eq!(p.change, Change::Tool("Read".into()));
+    assert!(!p.lead_draft(1));
+    s.decide(p.id, p.revision, true).unwrap();
+    assert_eq!(s.tasks[0].status, "Queued");
+    assert!(!s.needs_consent(&s.tasks[0]));
+    let next = s.queue(1, "Subagent", "Check".into(), vec![]).id;
+    assert!(s.needs_consent(&s.tasks[1]));
+    s.file_consent(next).unwrap();
+    s.command(Command::Files(1, vec!["src/main.rs".into()]))
+        .unwrap();
+    assert!(s.needs_consent(&s.tasks[0]));
+    assert_eq!(s.tasks[1].status, "Stopped");
+    assert_eq!(s.proposals[1].status, Status::Superseded);
+}
+
+#[test]
+fn old_web_requests_cannot_approve_a_change_in_provider() {
+    for (kind, body) in [
+        ("WebSearch", "test query"),
+        ("WebFetch", "https://example.org"),
+    ] {
+        let mut s = seeded();
+        s.settings.tools.insert(kind.into(), Policy::Ask);
+        s.suggest_tool(
+            1,
+            Action {
+                kind: kind.into(),
+                body: body.into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        s.check_dispatch(&s.proposals[0]).unwrap();
+        s.proposals[0].payload = serde_json::Value::Null;
+        assert_eq!(s.check_dispatch(&s.proposals[0]).unwrap_err(), web::CHANGED);
+        s.recover();
+        assert_eq!(s.proposals[0].status, Status::Superseded);
+    }
+}
+
+#[test]
+fn upgrading_legacy_delegates_preserves_approvals_and_retry_capabilities() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut db, empty) = Store::open(dir.path()).unwrap();
+    let mut s = seeded();
+    s.settings.tools.insert("Read".into(), Policy::Ask);
+    s.settings.tools.insert("Edit".into(), Policy::Ask);
+    s.command(Command::Files(1, vec!["lib.rs".into()])).unwrap();
+    for role in ["Reviewer", "Investigator", "Coder"] {
+        let t = s.queue(1, role, "Check build".into(), vec![]);
+        t.parent = Some(20);
+        let mut record = serde_json::to_value(&*t).unwrap();
+        record.as_object_mut().unwrap().remove("label");
+        record.as_object_mut().unwrap().remove("capability");
+        *t = serde_json::from_value(record).unwrap();
+    }
+    s.message(1, "Reviewer", "Existing finding".into(), vec![], None);
+    let id = s.tasks[2].id;
+    s.tasks[2].status = "Awaiting approval".into();
+    let grant = s.propose(Proposal {
+        stream: 1,
+        base: id,
+        change: Change::Tool("Edit".into()),
+        payload: serde_json::json!([s.streams[0].folder, s.streams[0].files]),
+        ..Default::default()
+    });
+    s.recover();
+    assert!(s.tasks.iter().all(|t| t.role == "Subagent"));
+    assert!(
+        s.messages
+            .iter()
+            .any(|m| m.author == "Subagent" && m.text == "Existing finding")
+    );
+    s.decide(grant, 1, true).unwrap();
+    assert!(!s.needs_consent(&s.tasks[2]));
+    db.commit(&empty, &s).unwrap();
+    drop(db);
+    let (_, mut s) = Store::open(dir.path()).unwrap();
+    s.recover();
+    for i in 0..3 {
+        let expected = if i == 2 {
+            SubagentCapability::WriteFolders
+        } else {
+            SubagentCapability::ReadOnly
+        };
+        let id = s.tasks[i].id;
+        assert_eq!(s.tasks[i].capability, expected);
+        s.tasks[i].label = "Trace spike".into();
+        s.command(Command::Stop(id)).unwrap();
+        s.command(Command::Retry(id)).unwrap();
+        let retry = s.tasks.last().unwrap();
+        assert_eq!(retry.label, "Trace spike");
+        assert_eq!(retry.parent, Some(20));
+        assert_eq!(s.input(retry).capability, expected);
+        assert!(s.needs_consent(retry));
+    }
 }

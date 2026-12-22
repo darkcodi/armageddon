@@ -260,7 +260,7 @@ fn tool_changes_survive_metadata_refresh() {
         .insert("mcp:sample".into(), Policy::Never);
     h.label("Save changes");
     assert!(
-        matches!(h.commands.last(),Some(Command::Configure(s)) if s.tools.get("Edit")==Some(&Policy::Ask) && s.tools.get("mcp:sample")==Some(&Policy::Never))
+        matches!(h.commands.last(),Some(Command::Configure(s)) if s.tools.get("Read")==Some(&Policy::Ask) && s.tools.get("mcp:sample")==Some(&Policy::Never))
     );
 }
 
@@ -346,7 +346,8 @@ fn delegated_results_display_once_in_the_expanded_task() {
     s.tasks.push(domain::Task {
         id: 6,
         stream: 5,
-        role: "Investigator".into(),
+        role: "Subagent".into(),
+        label: "Trace spike".into(),
         status: "Completed".into(),
         result: "Found it".into(),
         ..Default::default()
@@ -354,14 +355,15 @@ fn delegated_results_display_once_in_the_expanded_task() {
     s.messages.push(Message {
         id: 7,
         stream: 5,
-        author: "Investigator".into(),
+        author: "Subagent".into(),
         text: "Found it".into(),
         ..Default::default()
     });
     let mut h = Harness::new(s);
     let labels = h.frame(vec![]);
     assert!(!labels.iter().any(|(s, _)| s == "Found it"));
-    h.label("Investigator");
+    assert!(labels.iter().any(|(s, _)| s.contains("Trace spike")));
+    h.label("Subagent");
     let labels = h.frame(vec![]);
     assert_eq!(labels.iter().filter(|(s, _)| s == "Found it").count(), 1);
 }
@@ -399,7 +401,7 @@ fn staged_builtin_tool_grants_save_in_one_command() {
         .into_iter()
         .filter_map(|(s, pos)| (s == "Ask").then_some(pos))
         .collect::<Vec<_>>();
-    let expected = ["Edit", "Write", "Bash", "WebFetch", "WebSearch"];
+    let expected = ["Read", "Edit", "Write", "Bash", "WebFetch", "WebSearch"];
     assert_eq!(choices.len(), expected.len());
     for pos in choices {
         h.click(pos);

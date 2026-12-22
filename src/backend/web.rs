@@ -1,11 +1,6 @@
-//! One reviewed public URL or Brave query. No browsing session, credentials
-//! from the browser, automatic navigation, scripts or subresource requests.
-use reqwest::{
-    blocking::{Client, RequestBuilder},
-    header::{CONTENT_TYPE, HeaderValue},
-};
+//! Policy checks on the exact web request before review and dispatch.
+//! Claude Code owns the actual web connection and content processing.
 use std::{
-    io::Read,
     net::{IpAddr, SocketAddr, ToSocketAddrs},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -14,15 +9,16 @@ use std::{
     time::{Duration, Instant},
 };
 use url::{Host, Url};
-use zeroize::Zeroizing;
+pub(super) const PROVIDER: &str = "claude-code";
+pub(super) const CHANGED: &str = "Web provider changed. Request a new review.";
+pub(super) fn obsolete(p: &crate::domain::Proposal) -> bool {
+    matches!(&p.change, crate::domain::Change::Tool(key) if matches!(key.as_str(), "WebFetch" | "WebSearch"))
+        && p.payload != PROVIDER
+}
 
-const SEARCH: &str = "https://api.search.brave.com/res/v1/web/search";
 const PUBLIC: &str =
     "Use a canonical public HTTPS URL on port 443 without credentials or fragments.";
 const NETWORK: &str = "Could not complete the public HTTPS request.";
-const MISSING: &str = "Launch Armageddon with BRAVE_SEARCH_API_KEY set to enable WebSearch.";
-const MAX: usize = 512 * 1024;
-
 // Conservative subset of public unicast. Exclude special-use assignments,
 // transition mechanisms, documentation space and the Azure platform address.
 fn public(ip: IpAddr) -> bool {
@@ -131,13 +127,8 @@ fn invisible(c: char) -> bool {
 }
 
 pub(super) fn validate(kind: &str, body: &str) -> Result<(), String> {
-    if body.chars().any(invisible)
-        || std::env::var("BRAVE_SEARCH_API_KEY")
-            .ok()
-            .map(Zeroizing::new)
-            .is_some_and(|key| !key.is_empty() && body.contains(key.as_str()))
-    {
-        return Err("Remove hidden characters and credentials from the web request.".into());
+    if body.chars().any(invisible) {
+        return Err("Remove hidden characters from the web request.".into());
     }
     match kind {
         "WebFetch" => fetch_url(body).map(|_| ()),
@@ -168,8 +159,8 @@ fn checked(addrs: Vec<SocketAddr>) -> Result<Vec<SocketAddr>, String> {
     Ok(addrs)
 }
 
-// Resolve exactly once, without local search suffixes. A blocked platform DNS
-// lookup can finish independently but has no access to the HTTP client or key.
+// Reject mixed or private DNS answers before handing off the approved URL.
+// Claude Code performs its own resolution when connecting.
 fn addresses(url: &Url, cancel: &AtomicBool) -> Result<Vec<SocketAddr>, String> {
     let hostname = match url.host().ok_or(PUBLIC)? {
         Host::Ipv4(ip) => return checked(vec![SocketAddr::new(ip.into(), 443)]),
@@ -199,136 +190,17 @@ fn addresses(url: &Url, cancel: &AtomicBool) -> Result<Vec<SocketAddr>, String> 
     }
 }
 
-fn request(
-    client: &Client,
-    url: Url,
-    body: &str,
-    key: Option<&str>,
-) -> Result<RequestBuilder, String> {
-    if let Some(k) = key {
-        if url.as_str() != SEARCH || k.trim().is_empty() {
-            return Err(MISSING.into());
-        }
-        let mut token = HeaderValue::from_str(k).map_err(|_| MISSING)?;
-        token.set_sensitive(true);
-        Ok(client
-            .get(url)
-            .query(&[("q", body), ("count", "5"), ("text_decorations", "false")])
-            .header("accept", "application/json")
-            .header("X-Subscription-Token", token))
-    } else {
-        Ok(client.get(url).header(
-            "accept",
-            "text/html, text/plain, text/markdown, application/json",
-        ))
-    }
-}
-
-pub(super) fn run(kind: &str, body: &str, cancel: &AtomicBool) -> Result<String, String> {
+pub(super) fn preflight(kind: &str, body: &str, cancel: &AtomicBool) -> Result<(), String> {
     check(cancel)?;
     validate(kind, body)?;
-    let (url, key) = if kind == "WebSearch" {
-        let key = Zeroizing::new(std::env::var("BRAVE_SEARCH_API_KEY").map_err(|_| MISSING)?);
-        if key.trim().is_empty() {
-            return Err(MISSING.into());
-        }
-        (Url::parse(SEARCH).map_err(|_| NETWORK)?, Some(key))
-    } else {
-        (fetch_url(body)?, None)
-    };
-    let addrs = addresses(&url, cancel)?;
-    let client = Client::builder()
-        .https_only(true)
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never())
-        .resolve_to_addrs(url.host_str().ok_or(PUBLIC)?, &addrs)
-        .connect_timeout(Duration::from_secs(4))
-        .timeout(Duration::from_secs(12))
-        .user_agent(concat!("Armageddon/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(|_| NETWORK)?;
-    let key = key.as_ref().map(|k| k.as_str());
-    let req = request(&client, url, body, key)?;
-    check(cancel)?;
-    let deadline = Instant::now() + Duration::from_secs(12);
-    let mut response = req.send().map_err(|_| NETWORK)?;
-    if response.status().is_redirection() {
-        return Err("Redirect blocked. Review the destination separately.".into());
+    if kind == "WebFetch" {
+        addresses(&fetch_url(body)?, cancel)?;
     }
-    if !response.status().is_success() {
-        return Err(format!(
-            "Web request failed with HTTP {}.",
-            response.status().as_u16()
-        ));
-    }
-    if !response
-        .remote_addr()
-        .is_some_and(|addr| addrs.contains(&addr))
-    {
-        return Err(PUBLIC.into());
-    }
-    let mime = response
-        .headers()
-        .get(CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or_default()
-        .split(';')
-        .next()
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase();
-    let mut bytes = Vec::new();
-    let mut buf = [0; 8192];
-    loop {
-        check(cancel)?;
-        if Instant::now() >= deadline {
-            return Err("Web request timed out.".into());
-        }
-        let count = response.read(&mut buf).map_err(|_| NETWORK)?;
-        if count == 0 {
-            break;
-        }
-        if bytes.len() + count > MAX {
-            return Err("Response exceeds 512 KiB.".into());
-        }
-        bytes.extend_from_slice(&buf[..count]);
-    }
-    check(cancel)?;
-    render(&mime, &bytes, key)
+    Ok(())
 }
 
-fn render(mime: &str, bytes: &[u8], key: Option<&str>) -> Result<String, String> {
-    let raw = std::str::from_utf8(bytes).map_err(|_| "Only UTF-8 text is supported.")?;
-    let mut text = if let Some(secret) = key {
-        let data: serde_json::Value = serde_json::from_str(raw).map_err(|_| NETWORK)?;
-        let results = data["web"]["results"].as_array().ok_or("No web results.")?;
-        let mut lines = Vec::new();
-        for item in results.iter().take(5) {
-            let field = |k: &str| item[k].as_str().unwrap_or_default();
-            let link = field("url");
-            if fetch_url(link).is_ok() {
-                lines.push(format!(
-                    "{} · {} · {}",
-                    plain(field("title")),
-                    link,
-                    plain(field("description"))
-                ));
-            }
-        }
-        lines.join("\n").replace(secret, "[redacted]")
-    } else {
-        match mime {
-            "text/html" | "application/xhtml+xml" => plain(raw),
-            "text/plain" | "text/markdown" | "application/json" => raw.into(),
-            _ => {
-                return Err(
-                    "This content type is unsupported. Use HTML, plain text, Markdown or JSON."
-                        .into(),
-                );
-            }
-        }
-    };
+pub(super) fn content(text: &str) -> Result<String, String> {
+    let mut text = text.to_owned();
     text.retain(|c| !invisible(c) || matches!(c, '\n' | '\t'));
     if text.trim().is_empty() {
         return Err("No readable text returned.".into());
@@ -338,56 +210,6 @@ fn render(mime: &str, bytes: &[u8], key: Option<&str>) -> Result<String, String>
         text.push_str("… [truncated]");
     }
     Ok(format!("Untrusted web content\n{text}"))
-}
-
-// Text extraction only. Never render the result as markup.
-fn plain(html: &str) -> String {
-    let mut remaining = html;
-    let mut output = String::new();
-    let mut skip = String::new();
-    while let Some((text, after)) = remaining.split_once('<') {
-        if skip.is_empty() {
-            output.push_str(text);
-            output.push(' ');
-        }
-        if after.starts_with("!--") {
-            remaining = after.split_once("-->").map_or("", |(_, r)| r);
-            continue;
-        }
-        let Some((tag, rest)) = after.split_once('>') else {
-            remaining = "";
-            break;
-        };
-        let name = tag
-            .split_ascii_whitespace()
-            .next()
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        if skip.is_empty()
-            && matches!(
-                name.as_str(),
-                "script" | "style" | "template" | "svg" | "noscript" | "iframe"
-            )
-        {
-            skip = format!("/{name}");
-        } else if name == skip {
-            skip.clear();
-        }
-        remaining = rest;
-    }
-    if skip.is_empty() {
-        output.push_str(remaining);
-    }
-    output
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .replace("&nbsp;", " ")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&amp;", "&")
 }
 
 #[cfg(test)]
@@ -447,60 +269,20 @@ mod tests {
         assert!(checked(vec![good, "192.168.10.2:443".parse().unwrap()]).is_err());
         assert!(checked(vec![good]).is_ok());
         assert!(
-            run("WebFetch", "https://example.org", &AtomicBool::new(true))
+            preflight("WebFetch", "https://example.org", &AtomicBool::new(true))
                 .unwrap_err()
                 .contains("cancelled")
         );
     }
 
     #[test]
-    fn search_credential_is_scoped_to_brave_and_excluded_from_results() {
-        let token = "synthetic-credential";
-        let client = Client::builder().no_proxy().build().unwrap();
-        let other = Url::parse("https://example.org/").unwrap();
-        assert!(request(&client, other.clone(), "query", Some(token)).is_err());
-        let fetch = request(&client, other, "", None).unwrap().build().unwrap();
-        assert!(!fetch.headers().contains_key("x-subscription-token"));
-        let search = request(
-            &client,
-            Url::parse(SEARCH).unwrap(),
-            "query & words",
-            Some(token),
-        )
-        .unwrap()
-        .build()
-        .unwrap();
-        assert!(search.headers()["x-subscription-token"].is_sensitive());
-        assert!(!search.url().as_str().contains(token));
-        assert!(
-            search
-                .url()
-                .query_pairs()
-                .any(|(k, v)| k == "q" && v == "query & words")
-        );
-        let body = serde_json::json!({"web":{"results":[
-            {"title":"Useful","url":"https://example.org/","description":token},
-            {"title":"Unsafe","url":"https://127.0.0.1/","description":"bad"}
-        ]}});
-        let text = render("application/json", body.to_string().as_bytes(), Some(token)).unwrap();
-        assert!(text.contains("Useful"));
-        assert!(!text.contains(token));
-        assert!(!text.contains("Unsafe"));
-    }
-
-    #[test]
-    fn extracts_static_text_and_bounds_output() {
-        let result=render("text/html",b"<html><style>hidden</style><p>Good &amp; useful</p><!--hidden--><script>hidden()</script><br>End</html>",None).unwrap();
-        assert!(result.contains("Good & useful"));
-        assert!(result.contains("End"));
-        assert!(!result.contains("hidden"));
-        assert!(render("image/png", b"bytes", None).is_err());
-        assert!(render("text/plain", &[0xff], None).is_err());
-        assert!(
-            render("text/plain", "xyz".repeat(12000).as_bytes(), None)
-                .unwrap()
-                .len()
-                < 16100
-        );
+    fn approved_search_uses_plain_text_and_bounds_untrusted_output() {
+        assert!(validate("WebSearch", "Rust tests").is_ok());
+        assert!(validate("WebSearch", "text\u{202e}hidden").is_err());
+        assert!(validate("WebSearch", &"x".repeat(401)).is_err());
+        assert!(content("").is_err());
+        let text = content(&format!("ok\u{202e}{}", "é".repeat(12000))).unwrap();
+        assert!(text.starts_with("Untrusted web content\noké"));
+        assert!(text.ends_with("[truncated]") && text.len() < 16100);
     }
 }

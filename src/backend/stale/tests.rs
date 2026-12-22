@@ -419,8 +419,9 @@ fn delegated_review_cannot_turn_into_an_automatic_write() {
         Ok(agents::Turn {
             output: AgentOutput {
                 tasks: vec![Delegation {
-                    role: "Reviewer".into(),
-                    prompt: "Check facts".into(),
+                    label: "Verify facts".into(),
+                    task: "Check facts".into(),
+                    capability: SubagentCapability::ReadOnly,
                 }],
                 ..Default::default()
             },
@@ -429,7 +430,9 @@ fn delegated_review_cannot_turn_into_an_automatic_write() {
         }),
     );
     let child = s.tasks.last().unwrap();
-    assert_eq!(child.role, "Reviewer");
+    assert_eq!(child.role, "Subagent");
+    assert_eq!(child.label, "Verify facts");
+    assert_eq!(child.capability, SubagentCapability::ReadOnly);
     s.complete(
         child.id,
         Ok(agents::Turn {

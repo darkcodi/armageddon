@@ -530,11 +530,16 @@ impl Desktop<'_> {
             if done { t.green } else { t.muted },
         );
         fit(&p, x + 41., y + 20., &task.role, 130., 15., "M", t.text);
+        let summary = if task.label.is_empty() {
+            task.status.clone()
+        } else {
+            format!("{}  ·  {}", task.status, task.label)
+        };
         fit(
             &p,
             x + 177.,
             y + 20.,
-            &task.status,
+            &summary,
             width - 214.,
             14.,
             "R",
@@ -573,6 +578,17 @@ impl Desktop<'_> {
             a.x += 41.;
             a.w -= 41.;
             a.note(&timestamp(task.at));
+            if task.role == "Subagent" {
+                a.y += 6.;
+                a.note(match task.capability {
+                    domain::SubagentCapability::ReadOnly => "Read-only task",
+                    domain::SubagentCapability::WriteFolders => "File changes requested",
+                });
+                if !task.label.is_empty() && task.label != task.prompt {
+                    a.y += 6.;
+                    a.note(&task.label);
+                }
+            }
             a.y += 6.;
             a.note(&task.prompt);
             self.evidence(a, &task.events);

@@ -131,6 +131,8 @@ impl State {
         let mut input = AgentInput {
             observed: self.next,
             role: t.role.clone(),
+            label: t.label.clone(),
+            capability: t.capability,
             prompt: t.prompt.clone(),
             stream: t.stream,
             streams,
@@ -331,15 +333,15 @@ impl State {
                 .into_iter()
                 .take(if t.parent.is_none() { 3 } else { 0 })
             {
-                if matches!(task.role.as_str(), "Coder" | "Investigator" | "Reviewer")
-                    && !task.prompt.trim().is_empty()
-                {
+                if !task.task.trim().is_empty() {
                     let ids = if t.log_wake {
                         self.input(t).events.iter().map(|e| e.id).collect()
                     } else {
                         t.events.clone()
                     };
-                    let next = self.queue(t.stream, &task.role, task.prompt, ids);
+                    let next = self.queue(t.stream, "Subagent", task.task, ids);
+                    next.label = task.label;
+                    next.capability = task.capability;
                     next.parent = Some(t.id);
                     next.recheck.clone_from(&recheck);
                 }
@@ -436,13 +438,17 @@ pub(super) fn run(
             allowed: BTreeMap::new(),
         });
     }
+    let workspace = input
+        .streams
+        .iter()
+        .find(|w| w.id == input.stream && !w.archived);
     let mut base = String::new();
-    if input.role == "Coder"
+    if let Some(key) = runtime::file_grant(&input.role, input.capability)
         && matches!(
-            input.settings.tools.get("Edit"),
+            input.settings.tools.get(key),
             Some(Policy::Always | Policy::Ask)
         )
-        && let Some(w) = input.streams.first().filter(|w| !w.files.is_empty())
+        && let Some(w) = workspace.filter(|w| !w.files.is_empty())
     {
         (input.files, base) = code::prepare(w, cancel)?;
     }
@@ -450,9 +456,13 @@ pub(super) fn run(
     if input.role == "Sort" {
         crate::splunk::expand(input.log_groups, &mut output.routing);
     }
-    let patch = if !output.edits.is_empty() && input.role == "Coder" && !base.is_empty() {
+    let patch = if !output.edits.is_empty()
+        && input.role == "Subagent"
+        && input.capability == SubagentCapability::WriteFolders
+        && !base.is_empty()
+    {
         Some(code::propose(
-            &input.streams[0],
+            workspace.ok_or("Workstream missing")?,
             &base,
             std::mem::take(&mut output.edits),
             cancel,

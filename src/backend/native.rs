@@ -1,14 +1,14 @@
-//! Run a single approved request with Claude Code's built-in Bash tool.
-//! The bundled local command never needs a model turn or the user's login.
+//! Run exactly one reviewed native tool through a local Claude Code command.
+//! Bash uses a temporary login profile. Web tools need the signed-in account.
 use super::*;
 use serde_json::{Value, json};
 use std::{fs, os::unix::fs::PermissionsExt, path::Path};
 
 const UNAVAILABLE: &str =
     "Claude Code could not run sandboxed Bash. Check your CLI version and sandbox dependencies.";
-const INVALID: &str = "Invalid response from Claude Code's sandboxed Bash tool.";
+const INVALID: &str = "Invalid response from Claude Code’s built-in tool.";
 
-pub(super) fn validate(script: &str) -> Result<(), String> {
+pub(super) fn validate_bash(script: &str) -> Result<(), String> {
     if script.len() > 4096
         || script.trim().is_empty()
         || !script.bytes().all(|b| matches!(b, b' '..=b'~' | b'\n'))
@@ -18,8 +18,19 @@ pub(super) fn validate(script: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) fn run(w: &Workspace, script: &str, cancel: &AtomicBool) -> Result<String, String> {
-    validate(script)?;
+pub(super) fn run(
+    kind: &str,
+    w: &Workspace,
+    body: &str,
+    budget: f64,
+    cancel: &AtomicBool,
+) -> Result<String, String> {
+    let bash = kind == "Bash";
+    if bash {
+        validate_bash(body)?;
+    } else {
+        web::preflight(kind, body, cancel)?;
+    }
     let dir = tempfile::Builder::new()
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir()
@@ -41,7 +52,7 @@ pub(super) fn run(w: &Workspace, script: &str, cancel: &AtomicBool) -> Result<St
     fs::write(root.join("outside"), b"private").map_err(|e| e.to_string())?;
     fs::write(
         plugin.join(".claude-plugin/plugin.json"),
-        r#"{"name":"armageddon-bash","version":"0.1.0"}"#,
+        r#"{"name":"armageddon-tool","version":"0.1.0"}"#,
     )
     .map_err(|e| e.to_string())?;
     fs::write(
@@ -49,9 +60,9 @@ pub(super) fn run(w: &Workspace, script: &str, cancel: &AtomicBool) -> Result<St
         r#"{"modules":["./register.js"]}"#,
     )
     .map_err(|e| e.to_string())?;
-    fs::write(plugin.join("hooks/register.js"), include_str!("shell.js"))
+    fs::write(plugin.join("hooks/register.js"), include_str!("native.js"))
         .map_err(|e| e.to_string())?;
-    if !w.files.is_empty() {
+    if bash && !w.files.is_empty() {
         let (files, _) = code::prepare(w, cancel)?;
         for (path, body) in files {
             let file = work.join(path);
@@ -60,15 +71,27 @@ pub(super) fn run(w: &Workspace, script: &str, cancel: &AtomicBool) -> Result<St
             fs::write(file, body).map_err(|e| e.to_string())?;
         }
     }
-    let settings = settings(&work, &scratch)?;
-    let mut command = crate::runtime::cli::command(std::ffi::OsStr::new("claude"))?;
+    let mut settings = json!({
+        "autoMemoryEnabled": false,
+        // A missing or unsupported local command must never become a prompt.
+        "hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"exit 2","onFailure":"block"}]}]}
+    });
+    let program = std::ffi::OsStr::new("claude");
+    let mut command = if bash {
+        settings["sandbox"] = sandbox(&work, &scratch)?;
+        settings["permissions"] = json!({"blockReadsOutsideWorkingDirectories":true});
+        let mut cmd = crate::runtime::cli::command(program)?;
+        cmd.env("CLAUDE_CONFIG_DIR", home.join(".claude"))
+            .env("HOME", home)
+            .env("TMPDIR", &scratch)
+            .env("CLAUDE_CODE_SHELL", "/bin/bash");
+        cmd
+    } else {
+        crate::runtime::cli::signed_in(program, &scratch)?
+    };
     command
         .current_dir(&work)
-        .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
-        .env("HOME", home)
-        .env("TMPDIR", scratch)
         .env("CLAUDE_CODE_DISABLE_FILE_MENTIONS", "1")
-        .env("CLAUDE_CODE_SHELL", "/bin/bash")
         .args([
             "-p",
             "--no-session-persistence",
@@ -88,36 +111,39 @@ pub(super) fn run(w: &Workspace, script: &str, cancel: &AtomicBool) -> Result<St
         .arg(plugin)
         .args([
             "--tools",
-            "Bash",
+            kind,
+            "--allowedTools",
+            kind,
             "--output-format",
             "json",
             "--max-turns",
             "1",
             "--max-budget-usd",
-            "0.01",
+            &(if bash { 0.01 } else { budget }).to_string(),
         ]);
-    // Keep the exact reviewed bytes out of argv and slash-command parsing.
-    let input = format!("/armageddon-bash {}", json!(script.as_bytes()));
+    // Code points keep user content out of argv and slash-command parsing.
+    let chars: Vec<u32> = body.chars().map(u32::from).collect();
+    let input = format!("/armageddon-tool {}", json!([kind, chars]));
     let mut output = Vec::new();
     let response = crate::runtime::pump(
         &mut command,
         input.as_bytes(),
         cancel,
-        Duration::from_secs(20),
+        Duration::from_secs(if bash { 20 } else { 90 }),
         128 * 1024,
         |chunk| {
             output.extend_from_slice(chunk);
             Ok(())
         },
     );
-    if response.is_err() && !cancel.load(Ordering::Acquire) {
+    if bash && response.is_err() && !cancel.load(Ordering::Acquire) {
         return Err(UNAVAILABLE.into());
     }
     response?;
-    report(&output)
+    report(kind, &output)
 }
 
-fn settings(work: &Path, scratch: &Path) -> Result<Value, String> {
+fn sandbox(work: &Path, scratch: &Path) -> Result<Value, String> {
     // Claude Code interprets path patterns even in its read exceptions.
     for dir in [work, scratch] {
         if dir
@@ -138,29 +164,35 @@ fn settings(work: &Path, scratch: &Path) -> Result<Value, String> {
         scratch.to_str().ok_or(INVALID)?,
     ]);
     Ok(json!({
-        "autoMemoryEnabled":false,
-        "permissions":{"blockReadsOutsideWorkingDirectories":true},
-        "sandbox":{
             "enabled":true, "failIfUnavailable":true, "allowUnsandboxedCommands":false,
             "autoAllowBashIfSandboxed":true, "excludedCommands":[],
             "filesystem":{"denyRead":["/"],"allowRead":read,"denyWrite":[work]},
             "network":{"allowedDomains":[],"strictAllowlist":true,"allowLocalBinding":false,
                 "allowUnixSockets":[],"allowAllUnixSockets":false}
-        },
-        "hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"exit 2","onFailure":"block"}]}]}
     }))
 }
 
-fn report(output: &[u8]) -> Result<String, String> {
+fn report(kind: &str, output: &[u8]) -> Result<String, String> {
     let reply: Value = serde_json::from_slice(output).map_err(|_| INVALID)?;
-    if reply["is_error"] != false || reply["num_turns"] != 0 || reply["modelUsage"] != json!({}) {
+    if reply["is_error"] != false
+        || reply["num_turns"] != 0
+        || reply["local_command"] != "custom"
+        || (kind == "Bash" && reply["modelUsage"] != json!({}))
+    {
         return Err(INVALID.into());
     }
     let body = reply["result"]
         .as_str()
-        .and_then(|s| s.strip_prefix("armageddon-bash: "))
-        .ok_or(UNAVAILABLE)?;
+        .and_then(|s| s.strip_prefix("armageddon-tool: "))
+        .ok_or(INVALID)?;
     let result: Value = serde_json::from_str(body).map_err(|_| INVALID)?;
+    if result["tool"] != kind {
+        return Err(INVALID.into());
+    }
+    if kind != "Bash" {
+        let text = result["text"].as_str().ok_or("Claude Code could not complete the web request. Check your login and tool availability.")?;
+        return web::content(text);
+    }
     let text = result["text"].as_str().ok_or(UNAVAILABLE)?;
     if text.len() > 16 * 1024 {
         return Err("Bash exceeded the 16 KiB output limit.".into());
@@ -173,38 +205,51 @@ mod tests {
     use super::*;
     #[test]
     fn command_never_accepts_hidden_controls() {
-        assert!(validate("echo a\rmalicious").is_err());
-        assert!(validate("echo \u{202e}txt").is_err());
-        assert!(validate("wc -l src/lib.rs").is_ok());
+        assert!(validate_bash("echo a\rmalicious").is_err());
+        assert!(validate_bash("echo \u{202e}txt").is_err());
+        assert!(validate_bash("wc -l src/lib.rs").is_ok());
     }
 
     #[test]
     fn bash_requires_sandbox_and_refuses_model_responses() {
-        let config = settings(Path::new("/work"), Path::new("/scratch")).unwrap();
-        let sandbox = &config["sandbox"];
-        assert_eq!(sandbox["enabled"], true);
-        assert_eq!(sandbox["failIfUnavailable"], true);
-        assert_eq!(sandbox["allowUnsandboxedCommands"], false);
-        assert_eq!(sandbox["filesystem"]["denyRead"], json!(["/"]));
-        assert_eq!(sandbox["network"]["strictAllowlist"], true);
-        assert!(settings(Path::new("/work/*"), Path::new("/scratch")).is_err());
-        let mut reply = json!({"is_error":false, "num_turns":0,"modelUsage":{},
-            "result": r#"armageddon-bash: {"text":"ok"}"#});
-        assert_eq!(report(reply.to_string().as_bytes()).unwrap(), "ok");
+        let config = sandbox(Path::new("/work"), Path::new("/scratch")).unwrap();
+        assert_eq!(config["enabled"], true);
+        assert_eq!(config["failIfUnavailable"], true);
+        assert_eq!(config["allowUnsandboxedCommands"], false);
+        assert_eq!(config["filesystem"]["denyRead"], json!(["/"]));
+        assert_eq!(config["network"]["strictAllowlist"], true);
+        assert!(sandbox(Path::new("/work/*"), Path::new("/scratch")).is_err());
+        let mut reply = json!({"is_error":false, "num_turns":0,"local_command":"custom","modelUsage":{},
+            "result": r#"armageddon-tool: {"tool":"Bash","text":"ok"}"#});
+        assert_eq!(report("Bash", reply.to_string().as_bytes()).unwrap(), "ok");
         reply["num_turns"] = json!(1);
-        assert!(report(reply.to_string().as_bytes()).is_err());
+        assert!(report("Bash", reply.to_string().as_bytes()).is_err());
         reply["num_turns"] = json!(0);
-        reply["result"] = json!("armageddon-bash: {}");
-        assert!(report(reply.to_string().as_bytes()).is_err());
+        reply["result"] = json!("armageddon-tool: {}");
+        assert!(report("Bash", reply.to_string().as_bytes()).is_err());
+    }
+
+    #[test]
+    fn web_tools_allow_internal_model_usage_only_for_the_requested_command() {
+        let mut reply = json!({"is_error":false, "num_turns":0,"local_command":"custom",
+            "modelUsage":{"some-model":{"inputTokens":5}},
+            "result": r#"armageddon-tool: {"tool":"WebSearch","text":"mocked web answer"}"#});
+        assert_eq!(
+            report("WebSearch", reply.to_string().as_bytes()).unwrap(),
+            "Untrusted web content\nmocked web answer"
+        );
+        assert!(report("WebFetch", reply.to_string().as_bytes()).is_err());
+        reply["local_command"] = Value::Null;
+        assert!(report("WebSearch", reply.to_string().as_bytes()).is_err());
     }
 
     #[test]
     #[ignore = "requires Claude Code with its Bash sandbox dependencies"]
     fn isolated_command_has_no_host_home_or_git_checkout() {
         let result = run(
-            &Workspace::default(),
+            "Bash", &Workspace::default(),
             r#"test ! -r ../outside && test ! -d .git && test -z "$SSH_AUTH_SOCK" && printf 'isolated'"#,
-            &AtomicBool::new(false),
+            1., &AtomicBool::new(false),
         ).unwrap();
         assert_eq!(result, "isolated");
     }
@@ -214,7 +259,7 @@ mod tests {
         let status = std::process::Command::new("node")
             .args(["--input-type=module", "-e"])
             .arg(concat!(
-                include_str!("shell.js"),
+                include_str!("native.js"),
                 r#"
 import assert from 'node:assert/strict';
 const command = "printf '%s' '@file $HOME'\nwc -l selected";
@@ -232,9 +277,19 @@ for (const isolated of [false, true]) {
         assert.equal(input.run_in_background, false);
         return {text: "output"};
     }};
-    const reply = await run({tool}, {args:JSON.stringify([...Buffer.from(command)])});
+    const reply = await run({tool}, {args:JSON.stringify(["Bash",[...Buffer.from(command)]])});
     assert.deepEqual(calls.slice(1), isolated ? [command] : []);
-    assert.deepEqual(JSON.parse(reply.text), isolated ? {text:"output"} : {refused:true});
+    assert.deepEqual(JSON.parse(reply.text), isolated ? {tool:"Bash",text:"output"} : {tool:"Bash",refused:true});
+}
+for (const [name, body] of [["WebSearch","café @file"],["WebFetch","https://example.org"]]) {
+    const calls = [];
+    const tool = {call: async input => {calls.push(input); return {text:"web"};}};
+    const args = JSON.stringify([name, Array.from(body, c=>c.codePointAt(0))]);
+    const reply = await run({tool}, {args});
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].tool, name);
+    assert.equal(calls[0].query ?? calls[0].url, body);
+    assert.deepEqual(JSON.parse(reply.text), {tool:name, text:"web"});
 }
 "#
             ))

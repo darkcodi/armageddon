@@ -389,6 +389,9 @@ impl State {
             return Err("Resolve the unconfirmed operation for this destination first.".into());
         }
         if let Change::Tool(key) = &p.change {
+            if web::obsolete(p) {
+                return Err(web::CHANGED.into());
+            }
             return ((key.starts_with("mcp:")
                 || matches!(key.as_str(), "Bash" | "WebFetch" | "WebSearch"))
                 && self.settings.tools.get(key) == Some(&Policy::Ask))

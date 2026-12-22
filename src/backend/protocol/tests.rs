@@ -7,6 +7,11 @@ use armageddon_bridge::sdk::{
 use std::sync::atomic::AtomicUsize;
 use std::time::Instant;
 
+mod items;
+mod lab;
+mod lookups;
+mod replies;
+
 struct Mock(Arc<AtomicUsize>);
 impl Bridge for Mock {
     fn describe(&self) -> Describe {

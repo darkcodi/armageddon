@@ -255,9 +255,42 @@ pub struct Action {
     /// Last workspace sequence visible when the Lead began drafting.
     #[serde(skip)]
     pub observed: Option<Id>,
+    #[serde(skip)]
+    pub aim: Aim,
     pub kind: String,
     pub body: String,
-} // body = new text, assignee, reaction, status, etc. Target always derived from event.
+} // body = new text, assignee, reaction, status, etc. Target always derived from event or aim.
+
+/// What Armageddon made of the item that an agent named. A model's own output never sets this.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Aim {
+    pub item: Option<Item>,
+    pub reply: Option<Reply>,
+    /// `head_sha` and `status`, where they are newer than the event's.
+    pub facts: serde_json::Value,
+    /// The agent that waits for the answer to a lookup.
+    pub requester: Option<Id>,
+}
+
+/// The target of a lookup or draft that no stored event stands for.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Item {
+    pub connection: Id,
+    /// Its Bridge Protocol reference. Empty when the kind has no target, as for a search.
+    pub id: String,
+    pub title: String,
+    pub url: String,
+}
+
+/// The review comment that an answer goes under.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Reply {
+    pub id: String,
+    /// The card's title, such as "Reply to Dana on Fix login".
+    pub title: String,
+}
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub enum Change {
     #[default]
@@ -300,7 +333,14 @@ pub struct Proposal {
     pub recheck: Vec<Id>,
     pub at: Time,
     pub stream: Id,
+    /// The target, unless `item` is set, and then the evidence.
     pub events: Vec<Id>,
+    pub item: Option<Item>,
+    pub reply: Option<Reply>,
+    /// The target wasn't in the workstream when this was drafted, so an action waits for approval.
+    pub outside: bool,
+    /// Which of the events weren't linked then.
+    pub unlinked: Vec<Id>,
     pub change: Change,
     pub target: String,
     pub body: String,
@@ -312,6 +352,11 @@ pub struct Proposal {
     pub base: u64,
 }
 impl Proposal {
+    /// The event a bridge operation goes to.
+    pub fn target_event(&self) -> Option<Id> {
+        self.item.is_none().then(|| self.events.first().copied())?
+    }
+
     // These proposal kinds originate only from Lead turns. File consent,
     // patches and routing decisions have separate owners.
     pub fn lead_draft(&self, stream: Id) -> bool {
@@ -596,6 +641,9 @@ pub struct AgentInput {
     pub sources: Records<Connection>,
     #[serde(skip)]
     pub observed: Id,
+    /// Linked events that `events` leaves out.
+    #[serde(skip)]
+    pub older: usize,
     #[serde(skip)]
     pub proposals: Vec<Proposal>,
     pub files: BTreeMap<String, String>,

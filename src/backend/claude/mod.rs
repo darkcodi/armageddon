@@ -5,9 +5,11 @@ mod hook;
 mod host;
 mod mcp;
 mod session;
+mod tools;
 use super::*;
 use armageddon_agents as agent;
 use clap::Parser;
+pub(super) use host::{proposal_id, reference};
 use serde_json::{Value, json};
 pub(super) use session::run;
 use tokio::sync::oneshot;
@@ -20,11 +22,16 @@ enum Helper {
 }
 
 pub(crate) fn helper() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
+    helper_with(std::env::args_os().collect())
+}
+
+fn helper_with(
+    args: Vec<std::ffi::OsString>,
+) -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
+    let hook = args.get(1).is_some_and(|a| a == "hook");
     // Claude treats a hook process exiting with 2 as a refusal.
-    let args = match Helper::try_parse() {
-        Err(_) if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("hook")) => {
-            return Ok(std::process::ExitCode::from(2));
-        }
+    let args = match Helper::try_parse_from(args) {
+        Err(_) if hook => return Ok(std::process::ExitCode::from(2)),
         other => other?,
     };
     let status = match args {
@@ -57,14 +64,18 @@ impl Engine {
                 if tx.is_closed() {
                     return;
                 }
-                let mut result = Err("Could not save tool result".into());
-                let saved = self.change(|s| {
-                    result = op(s, &task);
-                    result.as_ref().map(|_| ()).map_err(Clone::clone)
-                });
-                if saved || result.is_err() {
-                    let _ = tx.send(result);
+                // A refusal is for the agent, which can correct its call. Try the call on a copy
+                // so that it doesn't show up as an error in the window.
+                let mut next = (*self.state).clone();
+                let mut result = op(&mut next, &task);
+                let save = |s: &mut State| {
+                    *s = next;
+                    Ok(())
+                };
+                if result.is_ok() && !self.change(save) {
+                    result = Err("Could not save tool result".into());
                 }
+                let _ = tx.send(result);
             }
             Request::Permit(tool, body, tx) => {
                 if tx.is_closed() {
@@ -152,5 +163,21 @@ impl Client {
             .try_send(Update::Claude(self.id, Request::Call(Box::new(f), tx)))
             .map_err(|_| "Coordinator busy")?;
         rx.await.map_err(|_| "Session ended")?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The test program has no `hook` and `mcp` commands of its own. A stand-in for Claude Code
+    /// starts them through this test, with their arguments in the variable.
+    #[test]
+    fn helper_process() -> std::process::ExitCode {
+        let Ok(args) = std::env::var("ARMAGEDDON_TEST_HELPER") else {
+            return std::process::ExitCode::SUCCESS;
+        };
+        let args: Vec<String> = serde_json::from_str(&args).unwrap();
+        helper_with(args.into_iter().map(Into::into).collect()).unwrap()
     }
 }

@@ -27,7 +27,10 @@ fn title(q: &Proposal) -> &str {
         Change::Archive => "Archive workstream",
         Change::Guideline(0) => "Add guideline",
         Change::Guideline(_) => "Update guideline",
-        Change::Action(k) | Change::Read(k) => operation(k),
+        Change::Action(k) | Change::Read(k) => q
+            .reply
+            .as_ref()
+            .map_or_else(|| operation(k), |to| &to.title),
         Change::Push => "Push to origin",
         Change::Permission(_) => "Allow this tool call once?",
         Change::AddFolder => "Grant folder access",
@@ -82,6 +85,10 @@ impl Desktop<'_> {
             Change::Archive => "Archive",
             Change::Guideline(_) => "Guideline",
             Change::Tool(_) | Change::Push => "code",
+            _ if let Some(to) = &q.item => {
+                let source = self.s.connection(to.connection).and_then(|c| c.builtin());
+                source.map_or("agents", events::source_icon)
+            }
             _ => q
                 .events
                 .first()
@@ -365,7 +372,10 @@ impl Desktop<'_> {
                 self.evidence(&mut b, &[id]);
                 b.y += 10.;
             }
-            if matches!(q.change, Change::Action(_)) && q.events.len() > 1 {
+            if matches!(q.change, Change::Action(_)) && q.item.is_some() && !q.events.is_empty() {
+                b.note("Supporting evidence");
+                b.y += 8.;
+            } else if matches!(q.change, Change::Action(_)) && q.events.len() > 1 {
                 b.note("Target and supporting evidence");
                 b.y += 8.;
             }

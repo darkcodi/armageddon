@@ -157,10 +157,20 @@ fn payload(
             r["reference"] = host::reference(e);
         }
     }
+    if input.older > 0 {
+        data["older_linked_events"] = json!(input.older);
+    }
     if let Some(rows) = data["proposals"].as_array_mut() {
         for r in rows {
             if let Some(id) = r["id"].as_u64() {
                 r["proposal_id"] = json!(host::proposal_id(id));
+                let p = input.proposals.iter().find(|p| p.id == id);
+                if let Some(item) = p.and_then(|p| p.item.as_ref()) {
+                    r["item"] = json!(item.id);
+                }
+                if let Some(reply) = p.and_then(|p| p.reply.as_ref()) {
+                    r["in_reply_to"] = json!(reply.id);
+                }
             }
         }
     }
@@ -252,7 +262,7 @@ async fn once(
         disabled,
         ask_reads: input.settings.tools.get("Read") == Some(&Policy::Ask),
         prompt: Some(format!(
-            "{system}\nReply in natural language. Use the Armageddon MCP tools for all proposals, questions and delegation. Event references are in reference. Bridge params and payload use numeric event and string body, plus depends_on (other numeric event IDs) for writes. Only the listed capabilities are available. Use absolute file paths. Never push or contact a provider via Bash."
+            "{system}\nReply in natural language. Use the Armageddon MCP tools for all proposals, questions and delegation. The bridge tools you are given are all that is allowed, for any item of those bridges. In their params or payload, name the target with either event (the number of an event) or item (a reference such as jira:issue:PAY-42, which events have as their subject), and put the text or query in body. If the state of an item isn't known yet, look it up before you propose anything for it. sources take the reference of an event. The data lists only the newest linked events. older_linked_events counts the others, and events_search finds them. Use absolute file paths. Never push or contact a provider via Bash."
         )),
         mcp_config,
         hook: None,
@@ -458,6 +468,14 @@ async fn drive(
                     answer = Some(PermissionAnswer::Deny {
                         message: "Tool unavailable".into(),
                     });
+                } else if answer.is_none()
+                    && matches!(
+                        hook::class(&req.tool_name),
+                        hook::Class::DynamicRead | hook::Class::Mcp(agent::McpTool::BridgeRequest)
+                    )
+                {
+                    // The lookup's own permission decides. Its card says what is looked up.
+                    answer = Some(PermissionAnswer::AllowOnce);
                 } else if read
                     && input.settings.tools.get("Read") == Some(&Policy::Ask)
                     && answer == Some(PermissionAnswer::AllowOnce)

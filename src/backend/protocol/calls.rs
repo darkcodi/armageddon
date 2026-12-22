@@ -20,10 +20,16 @@ fn request(kind: &str, params: Value) -> Result<p::RequestCall, String> {
         json!({"request_id":key("req"),"deadline":deadline()?,"kind":kind,"params":params}),
     )
     .map_err(|_| "Invalid request")?;
-    if call.standard_params().is_some_and(|r| r.is_err()) {
-        return Err("Invalid request parameters".into());
+    if let Some(Err(e)) = call.standard_params() {
+        return Err(format!("Invalid request parameters. {}", wrong(&e)));
     }
     Ok(call)
+}
+fn wrong(e: &p::error::ItemError) -> String {
+    let what = p::text::cleaned(&e.message, 200);
+    e.field
+        .as_ref()
+        .map_or(what.clone(), |at| format!("{at}: {what}"))
 }
 async fn read(client: Arc<BridgeClient>, req: PreparedRequest) -> Result<Option<Outcome>, String> {
     match client
@@ -39,14 +45,19 @@ async fn read(client: Arc<BridgeClient>, req: PreparedRequest) -> Result<Option<
 fn validate(schema: Option<&Value>, data: &Value) -> Result<(), String> {
     if let Some(schema) = schema {
         let compiled = schema::compile(schema).map_err(|_| "Invalid bridge schema")?;
-        if schema::first_problem(&compiled, data).is_some() {
-            return Err("Value does not match the declared bridge schema".into());
+        if let Some(what) = schema::first_problem(&compiled, data) {
+            return Err(format!("This isn't what the bridge takes. {what}"));
         }
     }
     Ok(())
 }
-fn parameters(kind: &str, body: &str, event: &Value) -> Result<Value, String> {
-    let subject = &event["subject"];
+/// A comment in the bridge's own form, which can name a line of the diff.
+pub(super) fn form(body: &str) -> Result<serde_json::Map<String, Value>, String> {
+    serde_json::from_str(body)
+        .map_err(|_| r#"A comment that starts with { has to be JSON, such as {"text":"…"}."#.into())
+}
+fn parameters(row: &Proposal, kind: &str, event: &Value) -> Result<Value, String> {
+    let (subject, body) = (&event["subject"], row.body.as_str());
     Ok(match kind {
         "thread" | "object" | "change.diff" => json!({"ref":subject}),
         "search" => json!({"query":body}),
@@ -56,13 +67,15 @@ fn parameters(kind: &str, body: &str, event: &Value) -> Result<Value, String> {
         "ticket.comment" => json!({"ticket":subject,"text":body}),
         "ticket.transition" => json!({"ticket":subject,"to_status":body}),
         "ticket.assign" => json!({"ticket":subject,"assignee":body}),
-        "change.comment" if body.starts_with('{') => {
-            let mut obj = serde_json::from_str::<serde_json::Map<String, Value>>(body)
-                .map_err(|_| "Invalid structured comment")?;
+        "change.comment" if row.reply.is_none() && body.starts_with('{') => {
+            let mut obj = form(body)?;
             obj.insert("change".into(), subject.clone());
             Value::Object(obj)
         }
-        "change.comment" => json!({"change":subject,"text":body}),
+        "change.comment" => match &row.reply {
+            Some(to) => json!({"change":subject,"text":body,"in_reply_to":to.id}),
+            None => json!({"change":subject,"text":body}),
+        },
         "change.approve" if matches!(body, "approve" | "") => json!({"change":subject}),
         "change.approve" => return Err("Use approve as the entire draft".into()),
         _ => serde_json::from_str(body)
@@ -125,6 +138,10 @@ fn live(c: &Connection) -> Result<&p::Hello, String> {
     }
     Ok(h)
 }
+/// Whether agents can use this bridge now.
+pub(in crate::backend) fn ready(c: &Connection) -> bool {
+    c.enabled && !c.account.is_empty() && (c.wire.is_none() || live(c).is_ok())
+}
 // Bind the reviewed payload to the actual destination, sender and evidence.
 // A refresh can keep an event ID while changing its channel or MR head.
 impl State {
@@ -133,25 +150,16 @@ impl State {
             Change::Read(k) | Change::Action(k) => k,
             _ => return Ok(Value::Null),
         };
-        let event = row
-            .events
-            .first()
-            .and_then(|id| self.event(*id))
-            .ok_or("Missing bridge target")?;
-        let c = self
-            .connection(event.connection)
-            .ok_or("Missing connection")?;
+        let id = self.carrier(row).ok_or("Missing bridge target")?;
+        let c = self.connection(id).ok_or("Missing connection")?;
         if c.wire.is_none() {
             return Ok(Value::Null);
         }
         let h = live(c)?;
-        let data = &event.data.target["v1"];
-        if data["deleted"] == true {
-            return Err("Deleted event".into());
-        }
-        let payload = parameters(kind, &row.body, data)?;
+        let data = self.destination(row)?;
+        let payload = parameters(row, kind, &data)?;
         let preconditions = if matches!(row.change, Change::Action(_)) {
-            conditions(h, data, Some(kind))?
+            conditions(h, &data, Some(kind))?
         } else {
             p::Preconditions::new()
         };
@@ -165,29 +173,43 @@ impl State {
                 let c = self
                     .connection(e.connection)
                     .ok_or("Evidence source disconnected")?;
-                Ok(json!([e.id, e.revision, c.id, c.revision, c.account]))
+                // Sorting gives an event another revision. One from outside the workstream
+                // may still be waiting for that, so only its contents count.
+                let version = if row.unlinked.contains(id) {
+                    e.changed
+                } else {
+                    e.revision
+                };
+                Ok(json!([e.id, version, c.id, c.revision, c.account]))
             })
             .collect::<Result<Vec<Value>, String>>()?;
-        Ok(json!({"hash":hash,"evidence":evidence}))
+        let mut binding = json!({"hash":hash,"evidence":evidence});
+        if row.item.is_some() {
+            binding["item"] = json!([c.id, c.revision, c.account]);
+        }
+        Ok(binding)
+    }
+
+    /// Refuses what the bridge can't use while the agent can still correct it.
+    pub(in crate::backend) fn check_call(&self, row: &Proposal) -> Result<(), String> {
+        let c = self.carrier(row).and_then(|id| self.connection(id));
+        let c = c.ok_or("Missing connection")?;
+        if c.wire.is_none() {
+            return Ok(());
+        }
+        let wire = envelope(self, c, row)?;
+        target::problem(c, &wire).map_or(Ok(()), |why| {
+            Err(format!("{} can't use this. {why}", c.name))
+        })
     }
 }
-fn packet(s: &State, row: &Proposal) -> Result<(Value, Vec<(Id, p::CheckRequest)>), String> {
-    let event = row
-        .events
-        .first()
-        .and_then(|id| s.event(*id))
-        .ok_or("Missing event")?;
-    let c = s.connection(event.connection).ok_or("Missing connection")?;
+fn envelope(s: &State, c: &Connection, row: &Proposal) -> Result<Value, String> {
     let h = live(c)?;
-    let data = &event.data.target["v1"];
-    if data["deleted"] == true {
-        return Err("Deleted event".into());
-    }
-    let mut checks = vec![];
+    let data = &s.destination(row)?;
     let mut wire = json!({"bridge":c.id,"account":c.account,"started":now()});
     match &row.change {
         Change::Read(kind) => {
-            let params = parameters(kind, &row.body, data)?;
+            let params = parameters(row, kind, data)?;
             let decl = h
                 .request_kinds
                 .iter()
@@ -199,7 +221,7 @@ fn packet(s: &State, row: &Proposal) -> Result<(Value, Vec<(Id, p::CheckRequest)
             wire["request"] = json!(call);
         }
         Change::Action(kind) => {
-            let payload = parameters(kind, &row.body, data)?;
+            let payload = parameters(row, kind, data)?;
             let decl = h
                 .action_kinds
                 .iter()
@@ -211,33 +233,45 @@ fn packet(s: &State, row: &Proposal) -> Result<(Value, Vec<(Id, p::CheckRequest)
                 "kind":kind,"payload":payload,"preconditions":preconditions,"idempotency_key":key("act"),
                 "deadline":deadline()?,"context":{"proposal_id":format!("prop_{}",row.id),"revision":row.revision,"approved_at":jiff::Timestamp::now()}
             })).map_err(|_|"Invalid action envelope")?;
-            if action.standard_payload().is_some_and(|v| v.is_err()) {
-                return Err("Invalid action payload".into());
-            }
-            for id in row.events.iter().skip(1) {
-                let e = s.event(*id).ok_or("Missing evidence")?;
-                let other = s
-                    .connection(e.connection)
-                    .ok_or("Missing evidence source")?;
-                if other.wire.is_none() {
-                    continue;
-                }
-                let expected = conditions(live(other)?, &e.data.target["v1"], None)?;
-                if !expected.is_empty() {
-                    checks.push((
-                        other.id,
-                        p::CheckRequest {
-                            preconditions: expected,
-                            ..Default::default()
-                        },
-                    ));
-                }
+            if let Some(Err(e)) = action.standard_payload() {
+                return Err(format!("Invalid action payload. {}", wrong(&e)));
             }
             wire["hash"] = json!(action.payload_hash().map_err(|_| "Invalid action hash")?);
             wire["key"] = json!(action.idempotency_key);
             wire["action"] = json!(action);
         }
         _ => return Err("Unsupported bridge operation".into()),
+    }
+    Ok(wire)
+}
+fn packet(s: &State, row: &Proposal) -> Result<(Value, Vec<(Id, p::CheckRequest)>), String> {
+    let c = s.carrier(row).and_then(|id| s.connection(id));
+    let wire = envelope(s, c.ok_or("Missing connection")?, row)?;
+    let mut checks = vec![];
+    if matches!(row.change, Change::Action(_)) {
+        for id in row.events.iter().skip(row.item.is_none().into()) {
+            let e = s.event(*id).ok_or("Missing evidence")?;
+            let other = s
+                .connection(e.connection)
+                .ok_or("Missing evidence source")?;
+            if other.wire.is_none() {
+                continue;
+            }
+            // A pipeline without a merge request has nothing that can be checked.
+            let Ok(data) = target::aimed(None, &e.data.target["v1"]) else {
+                continue;
+            };
+            let expected = conditions(live(other)?, &data, None)?;
+            if !expected.is_empty() {
+                checks.push((
+                    other.id,
+                    p::CheckRequest {
+                        preconditions: expected,
+                        ..Default::default()
+                    },
+                ));
+            }
+        }
     }
     Ok((wire, checks))
 }
@@ -534,12 +568,15 @@ pub(super) fn outcome(s: &mut State, id: Id, out: Outcome) -> Result<(), Code> {
             }
         }
     };
+    let at = s.id();
     let row = s
         .proposals
         .iter_mut()
         .find(|p| p.id == pid)
         .ok_or(Code::NotFound)?;
     row.payload["wire"]["outcome"] = json!(out);
+    // An agent that is at work has only seen what came before its turn.
+    row.payload["wire"]["answered"] = json!(at);
     if row.status == Status::Unknown {
         row.status = Status::Sending
     }

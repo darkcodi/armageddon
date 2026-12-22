@@ -12,14 +12,15 @@ use workspace::current;
 pub(super) fn ws(id: Id) -> String {
     format!("ws_{id:026}")
 }
-pub(super) fn proposal_id(id: Id) -> String {
+pub(in crate::backend) fn proposal_id(id: Id) -> String {
     format!("prop_{id:026}")
 }
-fn bridge(id: Id) -> String {
+pub(super) fn bridge(id: Id) -> String {
     format!("connection-{id}")
 }
-pub(super) fn reference(e: &Event) -> Value {
-    json!({"bridge":bridge(e.connection),"id":format!("{}:event:{}",e.source.name().to_ascii_lowercase(),e.id)})
+pub(in crate::backend) fn reference(e: &Event) -> Value {
+    let source = e.source.name().to_ascii_lowercase().replace(' ', "-");
+    json!({"bridge":bridge(e.connection),"id":format!("{source}:event:{}",e.id)})
 }
 fn resolve(s: &State, t: &Task, r: &EventRef) -> Result<Id, String> {
     let needle = json!(r);
@@ -27,7 +28,27 @@ fn resolve(s: &State, t: &Task, r: &EventRef) -> Result<Id, String> {
         .iter()
         .find(|e| e.links.contains(&t.stream) && reference(e) == needle)
         .map(|e| e.id)
-        .ok_or("Event not linked to this workstream".into())
+        .ok_or_else(|| {
+            format!("{} isn't a linked event of this workstream. Use an event's reference as events_search shows it, and the bridge_read tools for other items.", r.id)
+        })
+}
+/// The event behind a source: as Armageddon names it, or the newest one about an item.
+fn source(s: &State, r: &EventRef) -> Result<Id, String> {
+    let (needle, id) = (json!(r), r.id.as_str());
+    let mut events = s.events.iter().rev();
+    let on = |e: &&Event| bridge(e.connection) == r.bridge.as_str();
+    events
+        .clone()
+        .filter(on)
+        .find(|e| reference(e) == needle)
+        .or_else(|| {
+            events
+                .find(|e| on(e) && (e.data.key == id || e.data.target["object"] == id))
+        })
+        .map(|e| e.id)
+        .ok_or_else(|| {
+            format!("No stored event matches the source {id}. Use the reference of an event you were given.")
+        })
 }
 fn view(e: &Event) -> Value {
     json!({"reference":reference(e),"event":e.id,"title":e.data.title,"body":e.data.body,"scope":e.data.scope,"at":e.data.at,"url":e.data.url})
@@ -51,33 +72,6 @@ impl Host {
         task: &Task,
         spec: &agent::SessionSpec,
     ) -> Result<Self, String> {
-        let mut tools = vec![];
-        let mut names = std::collections::BTreeSet::new();
-        for e in &input.events {
-            let b = bridge(e.connection);
-            for key in input.capabilities.get(&e.id).into_iter().flatten() {
-                let (prefix, kind, field) = if let Some(k) = key.strip_prefix("read:") {
-                    let Ok(k) = k.parse() else { continue };
-                    ("read", DynamicToolKind::Read(k), "params")
-                } else {
-                    let Ok(k) = key.parse() else { continue };
-                    ("propose", DynamicToolKind::Write(k), "payload")
-                };
-                let name = format!(
-                    "bridge_{prefix}__{b}__{}",
-                    key.trim_start_matches("read:").replace('.', "_")
-                );
-                if name.len() > 64 || !names.insert(name.clone()) {
-                    continue;
-                }
-                let why = if prefix == "read" { "why" } else { "why_now" };
-                let schema = json!({"type":"object","required":[field,why],"properties":{
-                    (field):{"type":"object","required":["event","body"],"properties":{"event":{"type":"integer"},"body":{"type":"string"},"depends_on":{"type":"array","items":{"type":"integer"}}}},
-                    (why):{"type":"string"}}});
-                tools.push(DynamicToolSpec{mcp_name:name,bridge:b.parse().map_err(|_|"Invalid connection")?,kind,
-                    description:format!("{key} on {}. Use a linked numeric event ID. Body contains the exact text or search query. External writes require review.",e.source.name()),input_schema:schema,sensitive:true});
-            }
-        }
         let record = RunRecord {
             kind: spec.kind,
             capability: spec.capability,
@@ -100,7 +94,7 @@ impl Host {
             record,
             sources: input.sources.clone(),
             observed: input.observed,
-            tools,
+            tools: tools::specs(&input.sources),
             done: Default::default(),
         })
     }
@@ -140,13 +134,13 @@ impl Host {
         &self,
         key: CallKey,
         conn: String,
-        kind: String,
+        change: Change,
         args: Value,
-        read: bool,
         sources: Vec<EventRef>,
     ) -> BoxFuture<'_, ToolResult<Done>> {
         let accounts = self.sources.clone();
         let observed = self.observed;
+        let read = matches!(change, Change::Read(_));
         self.write(
             key,
             if read {
@@ -155,51 +149,54 @@ impl Host {
                 DoneWords::ProposalSaved
             },
             move |s, t| {
-                let event = args["event"].as_u64().ok_or("Use a numeric event ID")?;
-                let e = s.event(event).ok_or("Missing event")?;
-                current(bridge(e.connection) == conn && e.links.contains(&t.stream))?;
-                let mut depends_on: Vec<Id> = if let Some(ids) = args.get("depends_on") {
-                    serde_json::from_value(ids.clone()).map_err(|_| "Invalid evidence")?
-                } else {
-                    vec![]
-                };
-                for r in sources {
-                    let id = resolve(s, t, &r)?;
-                    if id != event && !depends_on.contains(&id) {
-                        depends_on.push(id)
-                    }
+                let c = s.connections.iter().find(|c| bridge(c.id) == conn);
+                let c = c
+                    .ok_or_else(|| format!("There is no bridge {conn}."))?
+                    .clone();
+                if let Some(why) = State::withheld(&c, &change) {
+                    return Err(why);
                 }
-                current(
-                    depends_on.len() <= 25
-                        && depends_on.iter().all(|id| {
-                            *id != event
-                                && s.event(*id).is_some_and(|e| e.links.contains(&t.stream))
-                        }),
-                )?;
-                let body = args["body"].as_str().unwrap_or_default();
-                current(body.len() <= 16384)?;
-                let a = Action {
-                    event,
-                    kind,
-                    body: body.into(),
-                    observed: Some(observed),
-                    depends_on,
-                };
+                if !protocol::ready(&c) {
+                    return Err(format!(
+                        "{} is offline or signed out. Try again later.",
+                        c.name
+                    ));
+                }
+                let cited = sources
+                    .iter()
+                    .filter(|r| args["item"] != r.id.as_str())
+                    .map(|r| source(s, r))
+                    .collect::<Result<_, _>>()?;
+                let a = s.aim(t, &c, &change, observed, args, cited)?;
                 s.check_permissions(
                     &accounts,
                     &AgentOutput {
                         actions: vec![a.clone()],
                         ..Default::default()
                     },
-                )?;
+                )
+                .map_err(|_| "The person changed the settings of a bridge that this uses while you were at work. Your next turn has the current ones.")?;
+                if let Some(why) = s.repeats(&s.outline(t.stream, &a, read)) {
+                    return Err(why);
+                }
                 let n = s.proposals.len();
                 s.suggest_action(t.stream, a, read, true)?;
                 let p = s.proposals.get_mut(n).ok_or("Tool disabled")?;
                 p.recheck.clone_from(&t.recheck);
-                if read {
-                    p.requester = Some(t.id);
+                let p = &s.proposals[n];
+                s.check_call(p)?;
+                let raced = |id| s.event(id).is_some_and(|e| e.id.max(e.changed) > observed);
+                if p.status == Status::Superseded && !p.changed_by.is_some_and(raced) {
+                    return Err(format!(
+                        "{} Look at its current version, then propose this again.",
+                        p.note
+                    ));
                 }
-                Ok(json!({"proposal_id":proposal_id(p.id)}))
+                let mut reply = json!({"proposal_id":proposal_id(p.id)});
+                if let Some((_, item)) = s.place(p).filter(|(_, item)| !item.is_empty()) {
+                    reply["item"] = json!(item);
+                }
+                Ok(reply)
             },
         )
     }
@@ -299,9 +296,8 @@ impl ToolHost for Host {
         self.action(
             key,
             a.bridge.to_string(),
-            a.kind.to_string(),
+            Change::Read(a.kind.to_string()),
             Value::Object(a.params),
-            true,
             vec![],
         )
     }
@@ -313,15 +309,14 @@ impl ToolHost for Host {
     ) -> BoxFuture<'_, ToolResult<Done>> {
         if !a.preconditions.is_empty() || !a.depends_on.is_empty() {
             return Box::pin(async {
-                Err(refused("Supply evidence as sources. Armageddon derives preconditions from linked events.".into()))
+                Err(refused("Name what this relies on as sources, or as event numbers in the payload's depends_on. Armageddon derives the preconditions.".into()))
             });
         }
         self.action(
             key,
             a.bridge.to_string(),
-            a.kind.to_string(),
+            Change::Action(a.kind.to_string()),
             Value::Object(a.payload),
-            false,
             a.sources,
         )
     }

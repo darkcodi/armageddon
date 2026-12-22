@@ -145,7 +145,8 @@ impl State {
             .collect();
         for p in &mut self.proposals {
             if matches!(p.change, Change::Action(_) | Change::Read(_))
-                && p.events.iter().any(|e| events.contains(e))
+                && (p.events.iter().any(|e| events.contains(e))
+                    || p.item.as_ref().is_some_and(|i| i.connection == id))
             {
                 stale(p, "Connection changed")
             }
@@ -246,10 +247,10 @@ impl State {
                 c.policies.insert(kind.clone(), level);
                 for p in &mut self.proposals {
                     if matches!(&p.change,Change::Action(k)|Change::Read(k) if *k==kind)
-                        && p.events
-                            .first()
-                            .and_then(|&event| crate::splunk::event(&self.events, event))
-                            .is_some_and(|e| e.connection == id)
+                        && (p.item.as_ref().is_some_and(|i| i.connection == id)
+                            || p.target_event()
+                                .and_then(|event| crate::splunk::event(&self.events, event))
+                                .is_some_and(|e| e.connection == id))
                     {
                         if level == Policy::Never {
                             stale(p, "Permission revoked")
@@ -331,6 +332,23 @@ impl State {
                 continue;
             }
             if let Some(&idx) = keys.get(&data.key) {
+                // An answer to a lookup belongs to the agent that asked. Once a scan finds the
+                // same item, it is sorted like any other.
+                let e = &self.events[idx];
+                let first_scan = e.data.target["requested"] == true
+                    && data.target["requested"] != true
+                    && data.target["own"] != true
+                    && data.target["deleted"] != true
+                    && e.links.is_empty()
+                    && e.removed_links.is_empty()
+                    && !self
+                        .batches
+                        .iter()
+                        .any(|b| b.decisions.iter().any(|d| d.event == e.id))
+                    && !c.is_history(&data);
+                if first_scan {
+                    self.events[idx].pending = true;
+                }
                 if c.wire.is_some() && self.events[idx].data.target["state"] == data.target["state"]
                 {
                     self.events[idx].data = data;
@@ -389,18 +407,22 @@ impl State {
     // A rewritten message or a second delivery for the same thread must
     // not bypass the hold on a write whose outcome is still unknown.
     fn unresolved(&self, p: &Proposal) -> bool {
-        let event = |p: &Proposal| p.events.first().and_then(|id| self.event(*id));
+        let event = |p: &Proposal| p.target_event().and_then(|id| self.event(id));
         self.proposals.iter().any(|other| {
             other.id != p.id
                 && other.status == Status::Unknown
                 && other.change == p.change
                 && match &p.change {
-                    Change::Action(_) => event(p).zip(event(other)).is_some_and(|(a, b)| {
-                        a.connection == b.connection
-                            && (a.id == b.id
-                                || (a.data.target["object"].is_string()
-                                    && a.data.target["object"] == b.data.target["object"]))
-                    }),
+                    Change::Action(_) => {
+                        let place = self.place(p);
+                        place.is_some() && place == self.place(other)
+                            || event(p).zip(event(other)).is_some_and(|(a, b)| {
+                                a.connection == b.connection
+                                    && (a.id == b.id
+                                        || (a.data.target["object"].is_string()
+                                            && a.data.target["object"] == b.data.target["object"]))
+                            })
+                    }
                     Change::Push => {
                         p.payload["origin"] == other.payload["origin"]
                             && p.payload["branch"] == other.payload["branch"]
@@ -459,21 +481,25 @@ impl State {
         if let Some((_, why)) = self.outdated(p, p.id, None) {
             return Err(providers::outdated(&why));
         }
-        if p.events
-            .iter()
-            .skip(1)
-            .any(|id| !self.event(*id).is_some_and(|e| e.links.contains(&p.stream)))
-        {
+        let target = p.target_event();
+        if p.events.iter().any(|id| {
+            Some(*id) != target
+                && !p.unlinked.contains(id)
+                && !self.event(*id).is_some_and(|e| e.links.contains(&p.stream))
+        }) {
             return Err("Supporting evidence is no longer linked".into());
         }
-        let e = p
-            .events
-            .first()
-            .and_then(|id| self.event(*id))
-            .filter(|e| e.links.contains(&p.stream))
-            .ok_or("Event is no longer linked")?;
+        // What was outside when it was drafted has the person's own approval.
+        if !p.outside
+            && !target
+                .and_then(|id| self.event(id))
+                .is_some_and(|e| self.within(p.stream, kind, e))
+        {
+            return Err("Event is no longer linked".into());
+        }
         let c = self
-            .connection(e.connection)
+            .carrier(p)
+            .and_then(|id| self.connection(id))
             .filter(|c| c.enabled && c.revision == p.base && !c.account.is_empty())
             .ok_or("Check the bridge settings and rescan")?;
         if c.wire.is_some() && p.payload["binding"] != self.bridge_binding(p)? {
@@ -488,6 +514,135 @@ impl State {
         }
         Ok(())
     }
+    /// Why a bridge doesn't offer this to agents.
+    pub(super) fn withheld(c: &Connection, change: &Change) -> Option<String> {
+        let (kind, offered) = match change {
+            Change::Read(k) => (k, &c.reads),
+            Change::Action(k) => (k, &c.actions),
+            _ => return Some("Unsupported bridge operation".into()),
+        };
+        if !c.enabled {
+            Some(format!(
+                "{} is paused. The person can resume it in Settings.",
+                c.name
+            ))
+        } else if !offered.contains(kind) {
+            Some(format!("{} doesn't offer {kind}.", c.name))
+        } else {
+            (c.policies.get(kind) == Some(&Policy::Never))
+                .then(|| format!("The person has turned {kind} off for {}.", c.name))
+        }
+    }
+    pub(super) fn outline(&self, stream: Id, a: &Action, read: bool) -> Proposal {
+        let target = a.aim.item.is_none().then_some(a.event);
+        let mut row = Proposal {
+            stream,
+            events: target.into_iter().chain(a.depends_on.clone()).collect(),
+            item: a.aim.item.clone(),
+            reply: a.aim.reply.clone(),
+            requester: a.aim.requester,
+            body: a.body.clone(),
+            change: if read {
+                Change::Read(a.kind.clone())
+            } else {
+                Change::Action(a.kind.clone())
+            },
+            ..Default::default()
+        };
+        if a.aim.facts.is_object() {
+            row.payload = serde_json::json!({"facts":a.aim.facts});
+        }
+        row
+    }
+    // An agent waits for its own answer, so another agent can look up the same thing.
+    fn same_agent(&self, a: Option<Id>, b: Option<Id>) -> bool {
+        let task = |id: Option<Id>| self.tasks.iter().find(|t| Some(t.id) == id);
+        let sub = |id| task(id).filter(|t| t.role == "Subagent");
+        match (sub(a), sub(b)) {
+            (Some(x), Some(y)) => {
+                x.id == y.id
+                    || x.session
+                        .as_ref()
+                        .is_some_and(|x| y.session.as_ref().is_some_and(|y| x.id == y.id))
+            }
+            (x, y) => x.is_none() && y.is_none(),
+        }
+    }
+    /// Why an agent doesn't get the same lookup or draft again.
+    pub(super) fn repeats(&self, row: &Proposal) -> Option<String> {
+        let (kind, read) = match &row.change {
+            Change::Read(k) => (k.as_str(), true),
+            Change::Action(k) => (k.as_str(), false),
+            _ => return None,
+        };
+        let place = self.place(row)?;
+        // A text repeats itself in the same words. Another action does when it makes the same
+        // change to the same state, so a new commit can be approved again.
+        let text = kind.ends_with(".comment") || matches!(kind, "message.reply" | "message.send");
+        let binding = self.bridge_binding(row).unwrap_or_default();
+        let on_event = |p: &Proposal| {
+            p.target_event()
+                .is_some_and(|e| row.target_event() == Some(e))
+        };
+        let same = |p: &&Proposal| {
+            let before = &p.payload["binding"]["hash"];
+            p.stream == row.stream
+                && p.change == row.change
+                && (on_event(p) || self.place(p).as_ref() == Some(&place))
+                && if read || text || !before.is_string() || !binding.is_object() {
+                    p.body == row.body
+                        && p.reply.as_ref().map(|r| &r.id) == row.reply.as_ref().map(|r| &r.id)
+                } else {
+                    *before == binding["hash"]
+                }
+        };
+        let news = |p: &Proposal| {
+            self.events.iter().any(|e| {
+                e.id.max(e.changed) > p.id
+                    && e.data.target["own"] != true
+                    && self.goes(kind, e) == place
+            })
+        };
+        let before = self.proposals.iter().rev().filter(same);
+        let blocks = |p: &&Proposal| match p.status {
+            Status::Pending | Status::Countdown(_) | Status::Approved | Status::Sending => {
+                !read || self.same_agent(p.requester, row.requester)
+            }
+            Status::Sent => !read && (on_event(p) || !news(p)),
+            Status::Unknown => !read,
+            _ => false,
+        };
+        let Some(p) = before.clone().find(blocks) else {
+            // With a standing permission, nothing else would stop an agent that looks again
+            // after every answer. The person's word and news start it over.
+            let mut messages = self.messages.iter().rev();
+            let start = messages
+                .find(|m| m.stream == row.stream && matches!(m.author.as_str(), "You" | "Wake"));
+            let start = start.map_or(0, |m| m.id);
+            let again = before.take_while(|p| p.id > start);
+            let again = again.filter(|p| self.same_agent(p.requester, row.requester));
+            return (read && again.count() >= 5).then(|| "You have looked this up 5 times in a row. Work with the last answer. If you are waiting for a change, tell the person and end your turn.".into());
+        };
+        let id = claude::proposal_id(p.id);
+        Some(match (read, &p.status) {
+            (true, Status::Pending) => format!(
+                "The same lookup, {id}, is waiting for the person's approval. Its answer arrives as a new message."
+            ),
+            (true, _) => format!(
+                "The same lookup, {id}, is still running. Its answer arrives as a new message."
+            ),
+            (_, Status::Pending | Status::Countdown(_)) => format!(
+                "The same draft, {id}, is already waiting. Withdraw it first to replace it."
+            ),
+            (_, Status::Unknown) => format!(
+                "The same action, {id}, was sent, but nobody knows yet whether it arrived. The person has to check that first."
+            ),
+            (_, Status::Sent) => format!(
+                "The same action, {id}, was already sent. Propose something only if it adds to that."
+            ),
+            _ => format!("The same action, {id}, is being sent."),
+        })
+    }
     pub(super) fn suggest_action(
         &mut self,
         stream: Id,
@@ -495,78 +650,47 @@ impl State {
         read: bool,
         force_review: bool,
     ) -> Result<(), String> {
-        let e = self.event(action.event).ok_or("Missing action target")?;
-        let c = self.connection(e.connection).ok_or("Connection removed")?;
-        if !c.enabled
-            || !e.links.contains(&stream)
-            || !(if read { &c.reads } else { &c.actions }).contains(&action.kind)
-        {
+        let mut draft = self.outline(stream, &action, read);
+        let id = self.carrier(&draft).ok_or("Missing action target")?;
+        let c = self.connection(id).ok_or("Connection removed")?;
+        if Self::withheld(c, &draft.change).is_some() || self.repeats(&draft).is_some() {
             return Ok(());
         }
-        let policy = c.policies.get(&action.kind).copied().unwrap_or_default();
-        let status = match policy {
-            Policy::Never => return Ok(()),
+        let target = draft.target_event().and_then(|id| self.event(id));
+        draft.outside =
+            !target.is_some_and(|e| self.within(stream, &action.kind, e)) || self.strays(&draft, c);
+        // Whatever the permission says, an agent can't write to the rest of the world alone.
+        let force_review = force_review || draft.outside;
+        draft.status = match c.policies.get(&action.kind).copied().unwrap_or_default() {
             _ if force_review && !read => Status::Pending,
             Policy::Always => Status::Sending,
             Policy::Countdown(n) if !read => Status::Countdown(now() + n as Time),
             _ => Status::Pending,
         };
-        let change = if read {
-            Change::Read(action.kind.clone())
-        } else {
-            Change::Action(action.kind.clone())
-        };
-        if self.proposals.iter().any(|p| {
-            p.change == change
-                && p.events.first() == Some(&action.event)
-                && p.body == action.body
-                && p.stream == stream
-                && !matches!(
-                    p.status,
-                    Status::Rejected | Status::Failed | Status::Superseded | Status::Withdrawn
-                )
-        }) {
-            return Ok(());
+        if draft.outside && !read {
+            draft.note = "Not linked to this workstream.".into();
         }
-        let mut target = format!(
-            "{} · {} · {}\n{}\n{}",
-            c.name, c.address, c.account, e.data.title, e.data.url
-        );
-        for detail in [
-            &e.data.target["object"],
-            &e.data.target["state"]["sha"],
-            &e.data.target["v1"]["location"]["ref"],
-            &e.data.target["v1"]["fields"]["head_sha"],
-            &e.data.target["v1"]["fields"]["status"],
-        ] {
-            if let Some(value) = detail.as_str() {
-                target.push('\n');
-                target.push_str(value);
-            }
+        let evidence = &draft.events[usize::from(target.is_some())..];
+        if read && !evidence.is_empty()
+            || evidence.iter().enumerate().any(|(i, id)| {
+                self.event(*id).is_none()
+                    || Some(*id) == draft.target_event()
+                    || evidence[..i].contains(id)
+            })
+        {
+            return Err("The supporting evidence changed. Review this action again.".into());
         }
-        let mut events = vec![e.id];
-        for id in action.depends_on {
-            if read
-                || events.contains(&id)
-                || !self.event(id).is_some_and(|e| e.links.contains(&stream))
-            {
-                return Err("The supporting evidence changed. Review this action again.".into());
-            }
-            events.push(id);
-        }
-        let mut draft = Proposal {
-            stream,
-            events,
-            target,
-            base: c.revision,
-            body: action.body,
-            change,
-            status,
-            ..Default::default()
-        };
+        draft.unlinked = draft
+            .events
+            .iter()
+            .copied()
+            .filter(|id| !self.event(*id).is_some_and(|e| e.links.contains(&stream)))
+            .collect();
+        draft.base = c.revision;
+        draft.target = self.target_text(c, &draft);
         if c.wire.is_some() {
             let binding = self.bridge_binding(&draft)?;
-            draft.payload = serde_json::json!({"binding":binding});
+            draft.payload["binding"] = binding;
         }
         let observed = action.observed.unwrap_or(self.next);
         if let Some((event, why)) = self.outdated(&draft, observed, None) {

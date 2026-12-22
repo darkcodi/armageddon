@@ -1,6 +1,6 @@
 use super::*;
 use crate::runtime;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 impl State {
     // An old turn must never inherit a more permissive policy or replacement
@@ -14,12 +14,16 @@ impl State {
             .actions
             .iter()
             .chain(&reply.reads)
-            .filter(|a| a.event != 0)
+            .filter(|a| a.event != 0 || a.aim.item.is_some())
         {
-            let unchanged = self.event(a.event).is_some_and(|event| {
-                let initial = sources.iter().find(|c| c.id == event.connection);
+            let bridge = match &a.aim.item {
+                Some(item) => Some(item.connection),
+                None => self.event(a.event).map(|e| e.connection),
+            };
+            let unchanged = bridge.is_some_and(|id| {
+                let initial = sources.iter().find(|c| c.id == id);
                 initial
-                    .zip(self.connection(event.connection))
+                    .zip(self.connection(id))
                     .is_some_and(|(before, after)| {
                         before.revision == after.revision
                             && before.account == after.account
@@ -68,26 +72,44 @@ impl State {
                 .filter_map(|id| self.proposal(*id))
                 .filter(|p| p.stream == t.stream && p.status == Status::Superseded)
             {
-                for &id in &p.events {
+                // A draft for something outside needs the news about that as well.
+                let news = p.changed_by.filter(|_| p.outside);
+                for id in p.events.iter().copied().chain(news) {
+                    let known = p.unlinked.contains(&id) || news == Some(id);
                     if events.len() < 25
                         && !events.iter().any(|e| e.id == id)
-                        && let Some(e) = self.event(id).filter(|e| e.links.contains(&t.stream))
+                        && let Some(e) = self
+                            .event(id)
+                            .filter(|e| e.links.contains(&t.stream) || known)
                     {
                         events.push(e.clone());
                     }
                 }
             }
         }
-        if t.stream != 0 && !t.log_wake {
-            for e in self
-                .events
-                .iter()
-                .rev()
-                .filter(|e| e.links.contains(&t.stream))
-                .take(10)
-            {
-                if events.len() < 25 && !events.iter().any(|other| other.id == e.id) {
-                    events.push(e.clone())
+        let mut older = 0;
+        if t.stream != 0 {
+            // A logs turn has its own selection. Every turn gets the newest event of each bridge,
+            // so that it knows what the work is about when another bridge has been busy.
+            let newest = if t.log_wake { 0 } else { 10 };
+            let alive =
+                |e: &&Event| e.links.contains(&t.stream) && e.data.target["deleted"] != true;
+            let shown = events.iter().filter(alive).map(|e| e.connection);
+            let mut bridges: BTreeSet<_> = shown.collect();
+            let linked = self.events.iter().rev();
+            let linked = linked.filter(|e| e.links.contains(&t.stream));
+            for (i, e) in linked.enumerate() {
+                if events.iter().any(|other| other.id == e.id) {
+                    continue;
+                }
+                let first = alive(&e) && !bridges.contains(&e.connection);
+                if first || i < newest && events.len() < 25 {
+                    if first {
+                        bridges.insert(e.connection);
+                    }
+                    events.push(e.clone());
+                } else if !t.events.contains(&e.id) {
+                    older += 1;
                 }
             }
         }
@@ -137,7 +159,9 @@ impl State {
                         );
                     }
                 }
-                let allowed = |k: &&String| c.policies.get(*k) != Some(&Policy::Never);
+                let allowed = |k: &&String| {
+                    c.policies.get(*k) != Some(&Policy::Never) && protocol::applies(k, e)
+                };
                 let caps = c
                     .actions
                     .iter()
@@ -171,6 +195,7 @@ impl State {
         let mut input = AgentInput {
             sources: self.connections.clone(),
             observed: self.next,
+            older,
             bridge_reply: t
                 .bridge_reply
                 .and_then(|id| {

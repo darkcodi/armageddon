@@ -25,7 +25,7 @@ New profiles set every built-in tool to **Allow**. Each tool has three settings.
 
 A one-time approval applies only to the waiting call. Stopping a turn or restarting the desktop invalidates that approval request. Direct edits take effect immediately. Git push proposals have a separate review that checks the commit again before dispatch.
 
-Armageddon supplies its own MCP tools for workstream context, event lookup, notes, questions, pins, proposals and delegation. Available bridge operations depend on linked events and the connected provider. Returned data is treated as untrusted. Approval of a tool call does not approve a resulting external change.
+Armageddon supplies its own MCP tools for workstream context, event lookup, notes, questions, pins, proposals and delegation. Agents get the permitted requests and actions of every connected bridge, also for items that aren't linked to the workstream. Returned data is treated as untrusted. Approval of a tool call does not approve a resulting external change.
 
 ## Subagents and limits
 

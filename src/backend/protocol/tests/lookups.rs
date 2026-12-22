@@ -1,0 +1,387 @@
+//! What agents can look up, and which items they know about.
+use super::{lab::*, *};
+
+fn is_lookup(p: &Proposal) -> bool {
+    matches!(p.change, Change::Read(_))
+}
+
+/// Every bridge tool runs through the real hook, permission question and tool server.
+#[test]
+fn every_bridge_tool_works_for_the_lead_and_for_subagents() {
+    if !child("lookups::every_bridge_tool_works_for_the_lead_and_for_subagents") {
+        return;
+    }
+    let run = |role: &str, capability: &str, policy: Policy| {
+        let _ = std::fs::remove_file(home().join("notes"));
+        let mut lab = Lab::new(World::review());
+        let event = lab.link("gitlab:note:pay/api!118:902");
+        lab.permit_lookups(policy);
+        lab.plan(&format!(
+            r##"
+if data["task"] != ("Check" if role == "Lead" else "Look it up"): return
+if role != "{role}": return note("spawned", call("spawn_subagent", label="Look", task="Look it up", capability="{capability}"))
+for name in sorted(tools):
+    if not name.startswith("bridge_"): continue
+    note("offered", name)
+    args = dict(event={event})
+    if name.endswith("search"): args["body"] = "retry"
+    if name.endswith("comment"): args["body"] = "Looks good"
+    if name.startswith("bridge_read"): note(name, call(name, params=args, why="To answer"))
+    else: note(name, call(name, payload=args, why_now="Asked"))
+"##
+        ));
+        lab.say("Check");
+        let cards = lab.settle(|_| Some(true));
+        let offered = lab.notes("offered");
+        for name in &offered {
+            let answer = lab.last(name);
+            assert!(answer.contains("proposal_id"), "{role} {name}: {answer}");
+        }
+        (lab, offered, cards)
+    };
+    for (role, capability) in [
+        ("Lead", ""),
+        ("Subagent", "read_only"),
+        ("Subagent", "write_folders"),
+    ] {
+        let (lab, offered, cards) = run(role, capability, Policy::Ask);
+        let id = lab.gitlab;
+        assert_eq!(
+            offered,
+            [
+                format!("bridge_propose__connection_{id}__change_approve"),
+                format!("bridge_propose__connection_{id}__change_comment"),
+                format!("bridge_read__connection_{id}__change_diff"),
+                format!("bridge_read__connection_{id}__object"),
+                format!("bridge_read__connection_{id}__search"),
+                format!("bridge_read__connection_{id}__thread"),
+            ]
+        );
+        // One card for each lookup and draft, and none for the tool itself.
+        assert_eq!(cards.len(), 6, "{role}: {cards:#?}");
+        assert_eq!(cards.iter().filter(|p| is_lookup(p)).count(), 4);
+        let sent = |p: &&Proposal| p.status == Status::Sent;
+        assert_eq!(lab.app.state.proposals.iter().filter(sent).count(), 6);
+        drop(lab);
+        let (_lab, offered, cards) = run(role, capability, Policy::Always);
+        assert_eq!(offered.len(), 6);
+        assert_eq!(cards.len(), 2, "{role}: {cards:#?}");
+        assert!(!cards.iter().any(is_lookup));
+        let (_lab, offered, cards) = run(role, capability, Policy::Never);
+        assert_eq!(offered.len(), 2);
+        assert_eq!(cards.len(), 2, "{role}: {cards:#?}");
+    }
+}
+
+/// Items change, so an agent has to be able to look again. Only a lookup that isn't answered
+/// yet is a duplicate, and the agent is told so.
+#[test]
+fn a_finished_lookup_can_be_made_again() {
+    if !child("lookups::a_finished_lookup_can_be_made_again") {
+        return;
+    }
+    let mut lab = Lab::new(World::review());
+    let (gl, event) = (lab.gitlab, lab.link("gitlab:note:pay/api!118:902"));
+    lab.plan(&format!(
+        r##"
+def look(why): return call(tool("bridge_read", {gl}, "object"), params=dict(event={event}, body=""), why=why)
+if data["task"] == "Look": note("look", look("To answer"))
+if data["task"] == "Look twice":
+    note("look", look("To answer"))
+    note("again", look("To be sure"))
+"##
+    ));
+    let read = |lab: &Lab| {
+        let world = lab.world.lock().unwrap();
+        let mr = "projects/pay%2Fapi/merge_requests/118?";
+        world.reads.iter().filter(|r| r.starts_with(mr)).count()
+    };
+    let before = read(&lab);
+    for n in 1..=2 {
+        lab.say("Look");
+        let cards = lab.settle(|_| Some(true));
+        let answer = lab.last("look");
+        assert!(answer.contains("proposal_id"), "{n}: {answer}");
+        assert_eq!((cards.len(), read(&lab)), (1, before + n));
+    }
+
+    // While it waits for you.
+    lab.say("Look twice");
+    let cards = lab.settle(|_| None);
+    assert_eq!(cards.len(), 1, "{cards:#?}");
+    let again = lab.last("again");
+    assert!(
+        again.starts_with("refused: The same lookup, prop_"),
+        "{again}"
+    );
+    assert!(
+        again.contains("is waiting for the person's approval"),
+        "{again}"
+    );
+    // That is for the agent, not an error for the person to read.
+    assert_eq!(lab.app.state.notice, "");
+    lab.decide(&cards[0], true);
+    lab.settle(|_| None);
+    assert_eq!(read(&lab), before + 3);
+
+    // While GitLab takes its time to answer.
+    lab.permit(gl, "object", Policy::Always);
+    let world = lab.world.clone();
+    let slow = world.lock().unwrap();
+    lab.say("Look twice");
+    lab.run_until("second answer", |lab| lab.notes("again").len() == 2);
+    drop(slow);
+    lab.settle(|_| None);
+    let again = lab.last("again");
+    assert!(again.contains("is still running"), "{again}");
+    assert_eq!(read(&lab), before + 4);
+}
+
+/// With a standing permission, nobody else would stop an agent that looks again after every
+/// answer. Your word starts it over.
+#[test]
+fn an_agent_cannot_repeat_a_lookup_forever() {
+    if !child("lookups::an_agent_cannot_repeat_a_lookup_forever") {
+        return;
+    }
+    let mut lab = Lab::new(World::review());
+    let gl = lab.gitlab;
+    lab.permit(gl, "object", Policy::Always);
+    lab.plan(&format!(
+        r##"note("look", read({gl}, "object", item="gitlab:mr:pay/api!118"))"##
+    ));
+    for n in 1..=2 {
+        lab.say("Look");
+        lab.settle(|_| None);
+        let answers = lab.notes("look");
+        assert_eq!(answers.len(), n * 6, "{answers:?}");
+        let last = lab.last("look");
+        assert!(
+            last.starts_with("refused: You have looked this up 5 times in a row"),
+            "{last}"
+        );
+    }
+}
+
+/// A lookup's answer reaches only the agent that asked.
+#[test]
+fn two_agents_can_look_up_the_same_item() {
+    if !child("lookups::two_agents_can_look_up_the_same_item") {
+        return;
+    }
+    let mut lab = Lab::new(World::review());
+    let (gl, event) = (lab.gitlab, lab.link("gitlab:note:pay/api!118:902"));
+    lab.plan(&format!(
+        r##"
+if not first: return note("answer", role)
+note("look", read({gl}, "object", event={event}, body=""))
+if role == "Lead": note("spawned", call("spawn_subagent", label="Look", task="Look too", capability="read_only"))
+"##
+    ));
+    lab.say("Look");
+    let cards = lab.settle(|_| None);
+    assert_eq!(cards.len(), 2, "{:?}", lab.notes("look"));
+    for card in &cards {
+        lab.decide(card, true);
+    }
+    lab.settle(|_| None);
+    let mut answered = lab.notes("answer");
+    answered.sort();
+    assert_eq!(answered, ["Lead", "Subagent"]);
+}
+
+#[test]
+fn a_repeated_draft_is_refused_as_what_it_is() {
+    if !child("lookups::a_repeated_draft_is_refused_as_what_it_is") {
+        return;
+    }
+    let mut lab = Lab::new(World::review());
+    let (gl, event) = (lab.gitlab, lab.link("gitlab:note:pay/api!118:902"));
+    lab.plan(&format!(
+        r##"
+for why in ["Asked", "Really"]:
+    note("draft", call(tool("bridge_propose", {gl}, "change.comment"), payload=dict(event={event}, body="Looks good"), why_now=why))
+"##
+    ));
+    lab.say("Comment");
+    let cards = lab.settle(|_| None);
+    assert_eq!(cards.len(), 1);
+    let again = lab.last("draft");
+    assert!(
+        again.starts_with("refused: The same draft, prop_"),
+        "{again}"
+    );
+    assert!(
+        again.contains("is already waiting. Withdraw it first"),
+        "{again}"
+    );
+    lab.decide(&cards[0], true);
+    lab.settle(|_| None);
+    lab.say("Comment");
+    assert_eq!(lab.settle(|_| None).len(), 0);
+    let again = lab.last("draft");
+    assert!(again.contains("was already sent"), "{again}");
+    assert_eq!(lab.world.lock().unwrap().posts.len(), 1);
+}
+
+/// Fifteen events, of which the newest are all from Slack.
+fn busy(lab: &mut Lab, slack: Id) {
+    lab.link("gitlab:note:pay/api!118:902");
+    let messages: Vec<_> = (10..24)
+        .map(|n| message(n, &format!("Status {n}")))
+        .collect();
+    let keys: Vec<_> = messages
+        .iter()
+        .map(|m| m["id"].as_str().unwrap().to_owned())
+        .collect();
+    lab.push(slack, messages);
+    for key in &keys {
+        lab.link(key);
+    }
+}
+
+/// The merge request that everybody is talking about in Slack stays in sight.
+#[test]
+fn a_busy_workstream_still_shows_the_newest_event_of_every_bridge() {
+    if !child("lookups::a_busy_workstream_still_shows_the_newest_event_of_every_bridge") {
+        return;
+    }
+    let mut lab = Lab::new(World::review());
+    let nothing = |_: &p::RequestCall| Answered::events(vec![]);
+    let (slack, _) = lab.join(Source::Slack, slack_bridge::SlackBridge::new(), nothing);
+    busy(&mut lab, slack);
+    let gl = lab.gitlab;
+    lab.plan(&format!(
+        r##"
+if data["task"].startswith("Summarize"): return
+note(role, [e["reference"]["bridge"] for e in data["events"]])
+note(role + " older", data.get("older_linked_events", 0))
+note(role + " object", tool("bridge_read", {gl}, "object") in tools)
+found = json.loads(call("events_search", query="Status 11"))
+note(role + " found", found)
+if role == "Lead": call("spawn_subagent", label="Look", task="Look too", capability="read_only")
+"##
+    ));
+    lab.say("Look");
+    lab.settle(|_| None);
+    let (gitlab, slack) = (format!("connection-{gl}"), format!("connection-{slack}"));
+    for role in ["Lead", "Subagent"] {
+        let shown: Vec<String> = serde_json::from_str(&lab.last(role)).unwrap();
+        assert_eq!(shown.iter().filter(|b| **b == slack).count(), 10, "{role}");
+        assert_eq!(shown.iter().filter(|b| **b == gitlab).count(), 1, "{role}");
+        assert_eq!(lab.last(&format!("{role} older")), "4");
+        assert_eq!(lab.last(&format!("{role} object")), "true");
+        assert!(lab.last(&format!("{role} found")).contains("Status 11"));
+    }
+}
+
+/// Log lines wake a Lead with a selection of their own, which left out what the work is about.
+#[test]
+fn a_turn_for_new_log_lines_shows_the_other_bridges_too() {
+    if !child("lookups::a_turn_for_new_log_lines_shows_the_other_bridges_too") {
+        return;
+    }
+    let mut lab = Lab::new(World::review());
+    let nothing = |_: &p::RequestCall| Answered::events(vec![]);
+    let (slack, _) = lab.join(Source::Slack, slack_bridge::SlackBridge::new(), nothing);
+    let (splunk, _) = lab.join(Source::Splunk, splunk_bridge::SplunkBridge::new(), nothing);
+    busy(&mut lab, slack);
+    let line = |n: u32| {
+        occurrence(
+            &format!("splunk:event:main~8~4E1F:8:{n}@1797328500123"),
+            "query.result",
+            "splunk:query:checkout-errors",
+            json!({"title":"checkout-errors","text":format!("ERROR charge failed for order {n}"),
+                "fields":{"host":"pay-1","source":"app","sourcetype":"log","index":"main"}}),
+        )
+    };
+    lab.push(splunk, (1..=3).map(line).collect());
+    let ids: Vec<_> = (1..=3)
+        .map(|n| lab.link(&format!("splunk:event:main~8~4E1F:8:{n}@")))
+        .collect();
+    lab.plan(
+        r##"
+note("shown", sorted({e["reference"]["bridge"] for e in data["events"]}))
+note("older", data.get("older_linked_events", 0))
+note("groups", len(data["splunk_groups"]))
+"##,
+    );
+    let stream = lab.stream;
+    assert!(lab.app.change(|s| {
+        s.log_wake(stream, ids, now());
+        Ok(())
+    }));
+    lab.settle(|_| None);
+    let shown: Vec<String> = serde_json::from_str(&lab.last("shown")).unwrap();
+    let mut all = [lab.gitlab, slack, splunk].map(|id| format!("connection-{id}"));
+    all.sort();
+    assert_eq!(shown, all);
+    assert_eq!(lab.last("groups"), "1");
+    // Thirteen of the fourteen messages. The log lines are in their group.
+    assert_eq!(lab.last("older"), "13");
+}
+
+/// What only an agent has seen is that agent's business, until a scan reports it as new.
+#[test]
+fn an_item_seen_by_a_lookup_first_is_sorted_when_a_scan_reports_it() {
+    if !child("lookups::an_item_seen_by_a_lookup_first_is_sorted_when_a_scan_reports_it") {
+        return;
+    }
+    let mut lab = Lab::new(World::review());
+    let tickets = || ["PAY-50", "PAY-51", "PAY-52", "PAY-53"].map(|k| ticket(k, "Fees are wrong"));
+    let answer = tickets().map(|t| serde_json::from_value::<p::Event>(t).unwrap());
+    let found = move |_: &p::RequestCall| Answered::events(answer.to_vec());
+    let (jira, _) = lab.join(Source::Jira, jira_bridge::JiraBridge::new(), found);
+    lab.push(jira, vec![ticket("PAY-42", "Retry budget")]);
+    let event = lab.link("jira:issue:PAY-42");
+    lab.permit_lookups(Policy::Always);
+    lab.plan(&format!(
+        r##"if first: note("search", read({jira}, "search", event={event}, body="fees"))"##
+    ));
+    lab.say("Look");
+    lab.settle(|_| None);
+    lab.until("the search", |s| {
+        s.events.iter().filter(|e| e.connection == jira).count() == 5
+    });
+    let of = |lab: &Lab, key: &str| lab.event(&format!("jira:issue:{key}"));
+    assert!(!of(&lab, "PAY-50").pending, "only the agent asked");
+    // The person puts one of them into the workstream and takes another out again.
+    let stream = lab.stream;
+    let (linked, removed, skipped) = (of(&lab, "PAY-51"), of(&lab, "PAY-52"), of(&lab, "PAY-53"));
+    assert!(lab.app.change(|s| {
+        s.command(Command::Link {
+            event: linked.id,
+            revision: linked.revision,
+            remove: None,
+            add: Some(stream),
+        })?;
+        for (remove, add) in [(None, Some(stream)), (Some(stream), None)] {
+            s.command(Command::Link {
+                event: removed.id,
+                revision: s.event(removed.id).unwrap().revision,
+                remove,
+                add,
+            })?;
+        }
+        // The Sorting Hat had this one before and left it out.
+        let id = s.id();
+        s.batches.push(crate::domain::Batch {
+            id,
+            decisions: vec![crate::domain::Routing {
+                event: skipped.id,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        Ok(())
+    }));
+    lab.push(jira, tickets().to_vec());
+    lab.until("the scan", |s| {
+        s.events.iter().all(|e| e.data.target["requested"] != true)
+    });
+    assert!(of(&lab, "PAY-50").pending, "a scan found it");
+    for key in ["PAY-51", "PAY-52", "PAY-53"] {
+        assert!(!of(&lab, key).pending, "{key} is already sorted");
+    }
+    assert!(lab.app.state.sort_at.is_some());
+}

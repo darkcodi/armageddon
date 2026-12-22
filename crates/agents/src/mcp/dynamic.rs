@@ -321,7 +321,8 @@ fn format_precondition_note(bridge: Option<&BridgeId>, name: &str, about: &str) 
     }
 }
 
-fn clean_text(text: &str, max: usize) -> String {
+/// A bridge's own words, safe to show to a model.
+pub fn clean_text(text: &str, max: usize) -> String {
     let masked = mask_tokens(text);
     without_escaped(&masked).trim().chars().take(max).collect()
 }
@@ -345,7 +346,13 @@ fn sanitize_part(raw: &str) -> String {
     if out.is_empty() { "x".into() } else { out }
 }
 
-fn make_tool_name(prefix: &str, bridge: &str, kind: &str, used: &mut BTreeSet<String>) -> String {
+/// A name that [`is_dynamic_read`] or [`is_dynamic_propose`] knows, different from those `used`.
+pub fn make_tool_name(
+    prefix: &str,
+    bridge: &str,
+    kind: &str,
+    used: &mut BTreeSet<String>,
+) -> String {
     let candidate = format!("{prefix}{}__{}", sanitize_part(bridge), sanitize_part(kind));
     if candidate.len() <= MAX_TOOL_NAME_LEN && used.insert(candidate.clone()) {
         return candidate;

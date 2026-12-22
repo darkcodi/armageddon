@@ -84,7 +84,11 @@ impl State {
         let Change::Action(kind) = &p.change else {
             return None;
         };
-        for (i, &id) in p.events.iter().enumerate() {
+        if let Some(id) = self.moved(p, observed) {
+            return Some((id, "The merge request has a new commit.".into()));
+        }
+        // A named item has no event of its own. Then all of them are evidence.
+        for (i, &id) in (usize::from(p.item.is_some())..).zip(&p.events) {
             let Some(base) = crate::splunk::event(&self.events, id) else {
                 return Some((id, format!("Evidence event #{id} is unavailable.")));
             };

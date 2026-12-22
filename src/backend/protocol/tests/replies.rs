@@ -1,0 +1,243 @@
+//! Answers to review comments: whom they answer and where they land.
+use super::{lab::*, *};
+
+const MR: &str = "gitlab:mr:pay/api!118";
+const TITLE: &str = "Reply to Dana Kim on Retry budget for the payment client";
+
+/// Dana's comment on Sam's merge request. On your own, Sam has just answered an older comment of
+/// hers, which is known only as part of that thread.
+fn lab() -> Lab {
+    let mut w = World::review();
+    w.mr(120, 42, &[], "Fix login", 45);
+    w.note(120, 870, 19, 864_000, "Is the limit right?");
+    w.reply(120, 950, 870, 12, 44, "I think so");
+    let mut lab = Lab::new(w);
+    let title = "Retry budget for the payment client";
+    let more = json!({"title":title,"subject_title":format!("!118 {title}"),
+        "occurred_at":ago(90),"fields":{"head_sha":SHA}});
+    lab.push(lab.gitlab, vec![occurrence(MR, "change.opened", MR, more)]);
+    lab
+}
+/// What was posted: where on which merge request, and the text.
+fn posts(lab: &Lab) -> Vec<(String, String)> {
+    let world = lab.world.lock().unwrap();
+    let rows = world.posts.iter().map(|(path, body)| {
+        let path = path.trim_start_matches("projects/3/merge_requests/");
+        (path.to_owned(), body["body"].as_str().unwrap().to_owned())
+    });
+    rows.collect()
+}
+
+#[test]
+fn an_answer_to_a_review_comment_lands_in_its_thread() {
+    if !child("replies::an_answer_to_a_review_comment_lands_in_its_thread") {
+        return;
+    }
+    let mut lab = lab();
+    let gl = lab.gitlab;
+    let mr = lab.link(MR);
+    let (dana, sam) = (
+        lab.link("gitlab:note:pay/api!118:902"),
+        lab.link("gitlab:note:pay/api!120:950"),
+    );
+    // The event of a comment is answered in its thread, through either tool and by either role.
+    lab.plan(&format!(
+        r##"
+sources = [dict(bridge="connection-{gl}", id="gitlab:event:{dana}")]
+if role == "Subagent": return note("draft", draft({gl}, "change.comment", event={dana}, body="From the subagent"))
+if data["task"] == "Answer":
+    note("draft", draft({gl}, "change.comment", event={dana}, body="Shared on purpose"))
+    note("draft", propose({gl}, "change.comment", sources, event={dana}, body="See the docs"))
+    note("draft", call("spawn_subagent", label="Look", task="Answer", capability="read_only"))
+if data["task"] == "Answer by name":
+    for i, answers in enumerate([{dana}, "gitlab:event:{dana}", "gitlab:note:pay/api!118:902"]):
+        note("draft", draft({gl}, "change.comment", event={mr}, in_reply_to=answers, body="Named %d" % i))
+    note("draft", propose({gl}, "change.comment", sources, item="{MR}", in_reply_to={dana}, body="Named 3"))
+    note("draft", draft({gl}, "change.comment", item="gitlab:note:pay/api!118:902", body="Named 4"))
+    note("draft", draft({gl}, "change.comment", event={mr}, body=json.dumps(dict(text="Named 5", in_reply_to="gitlab:note:pay/api!118:902"))))
+"##
+    ));
+    for (ask, count) in [("Answer", 3), ("Answer by name", 6)] {
+        let before = posts(&lab).len();
+        lab.say(ask);
+        let cards = lab.settle(|_| Some(true));
+        for row in lab.notes("draft") {
+            assert!(!row.starts_with("refused"), "{row}");
+        }
+        let titles: Vec<_> = cards
+            .iter()
+            .map(|p| p.reply.as_ref().map(|r| r.title.as_str()))
+            .collect();
+        let posts = posts(&lab).split_off(before);
+        let paths: Vec<_> = posts.iter().map(|(path, _)| path.as_str()).collect();
+        assert_eq!(paths, vec!["118/discussions/d902/notes"; count], "{ask}");
+        assert_eq!(titles, vec![Some(TITLE); count], "{ask}");
+        let states: Vec<_> = lab.app.state.proposals.iter().map(|p| &p.status).collect();
+        assert!(states.iter().all(|s| **s == Status::Sent), "{states:?}");
+    }
+
+    // An older comment is known from the thread that Sam's is in.
+    lab.plan(&format!(
+        r##"
+older = "gitlab:note:pay/api!120:870"
+note("draft", draft({gl}, "change.comment", event={sam}, in_reply_to=older, body="It is"))
+note("draft", draft({gl}, "change.comment", item="{MR}", body="Looks good"))
+"##
+    ));
+    let before = posts(&lab).len();
+    lab.say("Go on");
+    let cards = lab.settle(|_| Some(true));
+    let titles: Vec<_> = cards
+        .iter()
+        .map(|p| p.reply.as_ref().map(|r| r.title.as_str()))
+        .collect();
+    let on_yours = Some("Reply to Dana Kim on Fix login");
+    assert_eq!(titles, [on_yours, None], "{:?}", lab.notes("draft"));
+    let rows = posts(&lab).split_off(before);
+    let rows: Vec<_> = rows.iter().map(|(p, t)| (p.as_str(), t.as_str())).collect();
+    assert_eq!(
+        rows,
+        [
+            ("120/discussions/d870/notes", "It is"),
+            ("118/notes", "Looks good"),
+        ]
+    );
+}
+
+/// The bridge would drop or refuse these. The agent hears it before you see a card.
+#[test]
+fn an_answer_that_has_no_place_is_refused_with_a_reason() {
+    if !child("replies::an_answer_that_has_no_place_is_refused_with_a_reason") {
+        return;
+    }
+    let mut lab = lab();
+    let gl = lab.gitlab;
+    let mr = lab.link(MR);
+    let other = lab.link("gitlab:note:pay/api!120:950");
+    lab.link("gitlab:note:pay/api!118:902");
+    let on_a_line = r#"dict(text="Why?", position=dict(path="src/client.rs", line=1, side="new"))"#;
+    let rows = [
+        (
+            format!("{other}"),
+            "\"Hi\"",
+            "That comment is on another merge request, not on gitlab:mr:pay/api!118. Name the one it is on",
+        ),
+        (
+            "\"gitlab:note:pay/api!120:950\"".into(),
+            "\"Hi\"",
+            "That comment is on another merge request",
+        ),
+        (
+            "\"gitlab:note:pay/api!120:951\"".into(),
+            "\"Hi\"",
+            "That comment is on another merge request",
+        ),
+        (
+            format!("{mr}"),
+            "\"Hi\"",
+            "in_reply_to has to name a review comment",
+        ),
+        ("\"902\"".into(), "\"Hi\"", "There is no event #902"),
+        (
+            "\"Dana\"".into(),
+            "\"Hi\"",
+            "Dana isn't an item of Team GitLab",
+        ),
+        (
+            "\"gitlab:note:pay/api!118:902\"".into(),
+            on_a_line,
+            "An answer to a comment takes only text",
+        ),
+        (
+            "None".into(),
+            r#"'{"text": "Hi"'"#,
+            "A comment that starts with { has to be JSON, such as {\"text\":\"…\"}",
+        ),
+        (
+            "None".into(),
+            r#"dict(text="Hi", change="gitlab:mr:pay/api!120")"#,
+            "A comment has only text and position in body, not change",
+        ),
+    ];
+    let calls: Vec<_> = rows
+        .iter()
+        .map(|(to, body, _)| {
+            format!("note('row', draft({gl}, 'change.comment', event={mr}, in_reply_to={to}, body={body}))")
+        })
+        .collect();
+    lab.plan(&calls.join("\n"));
+    lab.say("Answer");
+    assert_eq!(lab.settle(|_| None), []);
+    let answers = lab.notes("row");
+    assert_eq!(answers.len(), rows.len());
+    for ((to, _, says), answer) in rows.iter().zip(answers) {
+        assert!(answer.starts_with("refused: "), "{to}: {answer}");
+        assert!(answer.contains(says), "{to}: {answer}");
+    }
+}
+
+/// You can reword an answer without losing its place, whatever it starts with.
+#[test]
+fn an_edited_answer_stays_in_its_thread() {
+    if !child("replies::an_edited_answer_stays_in_its_thread") {
+        return;
+    }
+    let mut lab = lab();
+    let (gl, event) = (lab.gitlab, lab.link("gitlab:note:pay/api!118:902"));
+    lab.plan(&format!(
+        r##"draft({gl}, "change.comment", event={event}, body="Shared on purpose")"##
+    ));
+    lab.say("Answer");
+    let cards = lab.settle(|_| None);
+    assert_eq!(cards.len(), 1);
+    assert_eq!(reloaded(&cards[0]), cards[0]);
+    let (id, revision) = (cards[0].id, cards[0].revision);
+    let text = r#"{"budget": "shared"} is what we want"#;
+    assert!(lab.app.change(|s| s.command(Command::Edit {
+        id,
+        revision,
+        body: text.into()
+    })));
+    let p = lab.app.state.proposal(id).unwrap().clone();
+    lab.decide(&p, true);
+    lab.settle(|_| None);
+    assert_eq!(
+        posts(&lab),
+        [("118/discussions/d902/notes".to_owned(), text.to_owned())]
+    );
+}
+
+/// The bridge takes a comment as text or in a form of its own. What looks like that form but
+/// isn't must not change what is posted.
+#[test]
+fn a_comment_is_posted_as_it_was_written() {
+    if !child("replies::a_comment_is_posted_as_it_was_written") {
+        return;
+    }
+    let mut lab = lab();
+    let (gl, dana) = (lab.gitlab, lab.link("gitlab:note:pay/api!118:902"));
+    lab.plan(&format!(
+        r##"
+odd = '{{"budget": "shared"}} is what we want'
+def say(**k): note("draft", draft({gl}, "change.comment", **k))
+say(item="{MR}", body=dict(text=odd, position=None, in_reply_to=None))
+say(event={dana}, body=dict(text=odd))
+say(event={dana}, body=dict(text="Why?", position=dict(path="src/client.rs", line=1, side="new")))
+"##
+    ));
+    lab.say("Comment");
+    let cards = lab.settle(|_| Some(true));
+    let replies: Vec<_> = cards.iter().map(|p| p.reply.is_some()).collect();
+    assert_eq!(replies, [false, true, false], "{:?}", lab.notes("draft"));
+    let odd = r#"{"budget": "shared"} is what we want"#;
+    let rows = posts(&lab);
+    let rows: Vec<_> = rows.iter().map(|(p, t)| (p.as_str(), t.as_str())).collect();
+    assert_eq!(
+        rows,
+        [
+            ("118/notes", odd),
+            ("118/discussions/d902/notes", odd),
+            ("118/discussions", "Why?"),
+        ]
+    );
+}

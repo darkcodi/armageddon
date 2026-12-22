@@ -87,6 +87,7 @@ pub fn generate() -> Result<(), Box<dyn std::error::Error>> {
             ("push", review(Change::Push)?),
             ("suggestion", review(Change::Create)?),
             ("guideline-update", review(Change::Guideline(guideline))?),
+            ("reply-unlinked", Review(state.next + 1)),
             ("edit", Chat(checkout)),
         ] {
             app.go(screen);
@@ -114,6 +115,36 @@ pub fn generate() -> Result<(), Box<dyn std::error::Error>> {
                     "bridge-requests" => Tab::Requests,
                     _ => Tab::Coverage,
                 };
+            }
+            if name == "reply-unlinked"
+                && let Bridge(gitlab) = connection(Source::GitLab)?
+            {
+                let c = state
+                    .connection(gitlab)
+                    .ok_or("Missing preview connection")?;
+                let item = "gitlab:mr:acme/web!312";
+                preview.proposals.push(Proposal {
+                    id: state.next + 1,
+                    stream: checkout,
+                    change: Change::Action("change.comment".into()),
+                    item: Some(domain::Item {
+                        connection: gitlab,
+                        id: item.into(),
+                        ..Default::default()
+                    }),
+                    reply: Some(domain::Reply {
+                        id: "gitlab:note:acme/web!312:40718".into(),
+                        title: "Reply to Dana Kim on Keep one connection per attempt".into(),
+                    }),
+                    target: format!(
+                        "{} · {} · {}\n!312 Keep one connection per attempt\n{item}\na41c9e2f0b6d4c1e9a7f3b5d2c8e6a4f1b0d9c7e",
+                        c.name, c.address, c.account
+                    ),
+                    body: "Yes, on purpose. Two attempts that share a connection also share its timeout, which is what caused the errors at checkout.".into(),
+                    note: "Not linked to this workstream.".into(),
+                    events: state.events.iter().filter(|e| e.links.contains(&checkout)).map(|e| e.id).take(1).collect(),
+                    ..Default::default()
+                });
             }
             if name == "edit" {
                 app.edits.insert(

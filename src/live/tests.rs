@@ -1,6 +1,8 @@
 use super::*;
 use domain::{Delivery, Message, Workspace};
 
+mod targets;
+
 struct Harness {
     ctx: Context,
     live: Live,

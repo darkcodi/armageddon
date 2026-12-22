@@ -594,7 +594,7 @@ print(json.dumps(dict(num_turns=0,modelUsage={},result="armageddon-slack: "+json
     isolated_cli(test, &mock, agent)
 }
 
-fn isolated_cli(test: &str, script: &str, agent: &str) -> bool {
+pub(super) fn isolated_cli(test: &str, script: &str, agent: &str) -> bool {
     // Keep changes to PATH and HOME in a new process. No model credentials,
     // MCP configuration or shell startup files from the developer's account.
     use std::{fs, os::unix::fs::PermissionsExt};
@@ -1407,7 +1407,10 @@ fn large_proposal_preserves_all_links_and_bounds_the_single_lead_turn() {
     assert_eq!(s.tasks.iter().filter(|t| t.role == "Lead").count(), 1);
     let lead = s.tasks.last().unwrap();
     assert_eq!(lead.events, ids[5..]);
-    assert_eq!(s.input(lead).events.len(), 25);
+    // The 25 it is for, and the newest one of the other bridge.
+    let shown = s.input(lead).events;
+    assert_eq!(shown.len(), 26);
+    assert_eq!((shown[24].connection, shown[25].connection), (0, 3));
 }
 
 #[test]

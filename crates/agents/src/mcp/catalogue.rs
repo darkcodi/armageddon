@@ -157,7 +157,7 @@ pub struct ProposeAction {
     pub bridge: BridgeId,
     /// The action's kind, such as `message.reply` or `ticket.comment`.
     pub kind: ActionKind,
-    /// The action's payload, as its kind defines it.
+    /// The same as the `payload` of that bridge's own `bridge_propose` tool for this kind.
     pub payload: Map<String, Value>,
     /// Why this should be done now, for the person: one short sentence.
     #[schemars(length(min = 1, max = MAX_WHY_NOW_CHARS))]

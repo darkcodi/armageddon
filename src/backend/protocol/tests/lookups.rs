@@ -217,11 +217,165 @@ for why in ["Asked", "Really"]:
     );
     lab.decide(&cards[0], true);
     lab.settle(|_| None);
-    lab.say("Comment");
+    lab.wake(event);
     assert_eq!(lab.settle(|_| None).len(), 0);
     let again = lab.last("draft");
     assert!(again.contains("was already sent"), "{again}");
     assert_eq!(lab.world.lock().unwrap().posts.len(), 1);
+}
+
+/// You put a ticket back by hand and ask for the same move. An agent can't repeat it alone.
+#[test]
+fn what_was_sent_is_drafted_again_when_you_ask() {
+    if !child("lookups::what_was_sent_is_drafted_again_when_you_ask") {
+        return;
+    }
+    let mut lab = Lab::new(World::review());
+    let nothing = |_: &p::RequestCall| Answered::events(vec![]);
+    let (jira, tickets) = lab.join(Source::Jira, jira_bridge::JiraBridge::new(), nothing);
+    let (slack, chats) = lab.join(Source::Slack, slack_bridge::SlackBridge::new(), nothing);
+    let mut issue = ticket("PAY-42", "Fees");
+    issue["occurred_at"] = json!(ago(90));
+    lab.push(jira, vec![issue.clone()]);
+    lab.push(slack, vec![message(10, "Standup?")]);
+    lab.link("jira:issue:PAY-42");
+    let event = lab.link("slack:msg:C0PAY00001:1797328810.000100");
+    lab.plan(&format!(
+        r##"
+note("draft", draft({jira}, "ticket.transition", item="jira:issue:PAY-42", body="In Review"))
+note("draft", draft({slack}, "message.reply", event={event}, body="On it"))
+note("draft", draft({slack}, "message.send", item="slack:channel:C0OPS00001", body="Deploying"))
+"##
+    ));
+    let sent = || tickets.lock().unwrap().len() + chats.lock().unwrap().len();
+    let notes = |cards: &[Proposal]| cards.iter().map(|p| p.note.clone()).collect::<Vec<_>>();
+    let refused = |lab: &Lab| {
+        let last = lab.notes("draft").split_off(lab.notes("draft").len() - 3);
+        last.iter().all(|why| why.contains("was already sent"))
+    };
+    lab.say("Move it on and tell them");
+    let cards = lab.settle(|_| Some(true));
+    assert_eq!(notes(&cards), ["", "", "Not linked to this workstream."]);
+    assert_eq!(sent(), 3);
+    let first = lab.app.state.clone();
+    for (seconds, status) in [(60, "In Review"), (30, "In Progress")] {
+        let key = format!("jira:change:PAY-42:{seconds}");
+        let mut own = issue.clone();
+        own["id"] = json!(key);
+        own["kind"] = json!("ticket.updated");
+        own["actor"] = json!({"id":"zed","name":"zed","is_me":true});
+        own["occurred_at"] = json!(ago(seconds));
+        own["fields"]["status"] = json!(status);
+        lab.push(jira, vec![own]);
+        lab.link(&key);
+    }
+    lab.wake(event);
+    assert_eq!(lab.settle(|_| None).len(), 0);
+    assert!(refused(&lab), "{:?}", lab.notes("draft"));
+
+    lab.say("Once more, please. I had put it back");
+    let cards = lab.settle(|_| Some(true));
+    let again = "The same was already sent.";
+    let outside = format!("Not linked to this workstream. {again}");
+    let said = lab.notes("draft");
+    assert_eq!(notes(&cards), [again, again, &outside], "{said:?}");
+    assert_eq!(sent(), 6);
+    // That was for one more time.
+    lab.wake(event);
+    assert_eq!(lab.settle(|_| None).len(), 0);
+    assert!(refused(&lab), "{:?}", lab.notes("draft"));
+
+    // The permission would let the agent send these alone.
+    let stream = lab.stream;
+    let reply = |body: &str| Action {
+        event,
+        kind: "message.reply".into(),
+        body: body.into(),
+        ..Default::default()
+    };
+    let draft = |s: &mut State, a: Action| {
+        let n = s.proposals.len();
+        s.suggest_action(stream, a, false, false).unwrap();
+        s.proposals.get(n).cloned()
+    };
+    for policy in [Policy::Always, Policy::Countdown(30)] {
+        let mut s = (*first).clone();
+        let allow = Command::Policy(slack, "message.reply".into(), policy);
+        s.command(allow).unwrap();
+        assert_eq!(draft(&mut s, reply("On it")), None, "{policy:?}");
+        // An agent that is still at work has not read what you write now.
+        let busy = Action {
+            observed: Some(s.next),
+            ..reply("On it")
+        };
+        let ask = Command::Send {
+            stream,
+            text: "Tell them again".into(),
+            events: vec![],
+        };
+        s.command(ask).unwrap();
+        assert_eq!(draft(&mut s, busy), None, "{policy:?}");
+        let p = draft(&mut s, reply("On it")).unwrap();
+        assert_eq!((p.status, p.note.as_str()), (Status::Pending, again));
+        // Other words don't repeat it, and neither do yours on the card.
+        let other = draft(&mut s, reply("Done")).unwrap();
+        assert_ne!(other.status, Status::Pending, "{policy:?}");
+        assert_eq!(other.note, "");
+        for (body, note) in [("On it", again), ("Still on it", "")] {
+            let revision = s.proposal(p.id).unwrap().revision;
+            let (id, body) = (p.id, body.to_owned());
+            s.command(Command::Edit { id, revision, body }).unwrap();
+            assert_eq!(s.proposal(id).unwrap().note, note);
+        }
+    }
+
+    // The version before this one didn't store when an answer came.
+    let mut s = (*first).clone();
+    for p in &mut s.proposals {
+        p.payload["wire"]
+            .as_object_mut()
+            .unwrap()
+            .remove("answered");
+    }
+    assert_eq!(draft(&mut s, reply("On it")), None);
+    s.message(stream, "You", "Tell them again".into(), vec![], None);
+    assert_eq!(draft(&mut s, reply("On it")).unwrap().note, again);
+}
+
+/// An unconfirmed message holds back the next one, whatever else there is to know about it.
+#[test]
+fn a_card_that_is_held_back_keeps_its_other_notes() {
+    if !child("lookups::a_card_that_is_held_back_keeps_its_other_notes") {
+        return;
+    }
+    let mut lab = Lab::new(World::review());
+    let nothing = |_: &p::RequestCall| Answered::events(vec![]);
+    let (slack, _) = lab.join(Source::Slack, slack_bridge::SlackBridge::new(), nothing);
+    lab.plan(&format!(
+        r##"
+for body in ["One", "Two"]: note("draft", draft({slack}, "message.send", item="slack:channel:C0OPS00001", body=body))
+"##
+    ));
+    lab.say("Tell them");
+    lab.settle(|p| Some(p.body == "One"));
+    let state = Arc::make_mut(&mut lab.app.state);
+    let two = state
+        .proposals
+        .iter_mut()
+        .find(|p| p.body == "Two")
+        .unwrap();
+    two.status = Status::Unknown;
+    lab.plan(&format!(
+        r##"
+for body in ["One", "Three"]: note("draft", draft({slack}, "message.send", item="slack:channel:C0OPS00001", body=body))
+"##
+    ));
+    lab.say("Tell them again, and that it's the third time");
+    let cards = lab.settle(|_| None);
+    let notes: Vec<_> = cards.iter().map(|p| p.note.as_str()).collect();
+    let held = "Not linked to this workstream. Resolve the unconfirmed operation for this destination first.";
+    let again = format!("{held} The same was already sent.");
+    assert_eq!(notes, [again.as_str(), held], "{:?}", lab.notes("draft"));
 }
 
 /// Fifteen events, of which the newest are all from Slack.

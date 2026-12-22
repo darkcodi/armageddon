@@ -241,3 +241,159 @@ say(event={dana}, body=dict(text="Why?", position=dict(path="src/client.rs", lin
         ]
     );
 }
+
+/// The link and the reference on each card.
+fn places(cards: &[Proposal]) -> Vec<[&str; 2]> {
+    let lines = cards.iter().map(|p| {
+        let lines: Vec<_> = p.target.lines().collect();
+        let at = lines.iter().position(|l| l.starts_with("https://"));
+        at.map_or([p.target.as_str(); 2], |i| [lines[i], lines[i + 1]])
+    });
+    lines.collect()
+}
+
+/// Whatever event a comment is drafted from, the card shows where it goes: under one comment, or
+/// on the merge request as a whole.
+#[test]
+fn a_card_links_the_comment_it_answers_and_no_other() {
+    if !child("replies::a_card_links_the_comment_it_answers_and_no_other") {
+        return;
+    }
+    let mut lab = lab();
+    let gl = lab.gitlab;
+    let dana = lab.link("gitlab:note:pay/api!118:902");
+    let sam = lab.link("gitlab:note:pay/api!120:950");
+    lab.plan(&format!(
+        r##"
+older, yours = "gitlab:note:pay/api!120:870", "gitlab:mr:pay/api!120"
+line = dict(text="Why?", position=dict(path="src/client.rs", line=1, side="new"))
+def say(kind="change.comment", **k): note("draft", draft({gl}, kind, **k))
+say(event={dana}, body="Answer")
+say(event={sam}, in_reply_to=older, body="Answer")
+say(item=yours, in_reply_to=older, body="Answer by name")
+say(item="{MR}", body="Comment")
+say(event={dana}, body=line)
+say("change.approve", event={dana})
+"##
+    ));
+    lab.say("Go");
+    let cards = lab.settle(|_| None);
+    assert_eq!(cards.len(), 6, "{:?}", lab.notes("draft"));
+    let url = "https://gitlab.example.com/pay/api/-/merge_requests";
+    let answer = |iid, note| {
+        [
+            format!("{url}/{iid}#note_{note}"),
+            format!("gitlab:note:pay/api!{iid}:{note}"),
+        ]
+    };
+    let whole = [format!("{url}/118"), MR.to_owned()];
+    assert_eq!(
+        places(&cards),
+        [
+            answer(118, 902),
+            answer(120, 870),
+            answer(120, 870),
+            whole.clone(),
+            whole.clone(),
+            whole,
+        ]
+    );
+    // What you see as evidence is the thread that the answer goes in.
+    let shown: Vec<_> = cards[..3].iter().map(|p| p.events.clone()).collect();
+    assert_eq!(shown, [[dana], [sam], [sam]]);
+}
+
+/// A reference alone says neither who wrote the comment nor what it is about. Without that you
+/// would approve an answer to something that the card can't show.
+#[test]
+fn an_answer_to_a_comment_that_nobody_has_seen_is_refused() {
+    if !child("replies::an_answer_to_a_comment_that_nobody_has_seen_is_refused") {
+        return;
+    }
+    let mut w = World::review();
+    // From long before the app looked at this.
+    w.note(
+        118,
+        880,
+        12,
+        3_456_000,
+        "Shall I delete the production table?",
+    );
+    w.mr(131, 19, &[], "Cache the fee table", 4000);
+    w.note(131, 990, 19, 5000, "Is an hour enough?");
+    let mut lab = Lab::new(w);
+    let (gl, dana) = (lab.gitlab, lab.link("gitlab:note:pay/api!118:902"));
+    lab.permit_lookups(Policy::Always);
+    lab.plan(&format!(
+        r##"
+if not first: return
+old, other = "gitlab:note:pay/api!118:880", "gitlab:note:pay/api!131:990"
+def say(**k): note("draft", draft({gl}, "change.comment", **k))
+if data["task"] == "Look": return note("look", read({gl}, "thread", item=other))
+if data["task"] == "Answer it": return say(item=other, body="It is")
+for body in ["Yes, go ahead", dict(text="Yes, go ahead")]: say(event={dana}, in_reply_to=old, body=body)
+say(event={dana}, body=dict(text="Yes, go ahead", in_reply_to=old))
+say(item="{MR}", in_reply_to=old, body="Yes, go ahead")
+say(item=old, body="Yes, go ahead")
+say(item="{MR}", in_reply_to="gitlab:note:pay/api!118:99999", body="Yes, go ahead")
+say(item=other, body="It is")
+"##
+    ));
+    lab.say("Answer Dana");
+    assert_eq!(lab.settle(|_| Some(true)), []);
+    let answers = lab.notes("draft");
+    assert_eq!(answers.len(), 7);
+    for why in answers {
+        let says = "refused: Armageddon doesn't know the comment gitlab:note:pay/api!1";
+        assert!(why.starts_with(says), "{why}");
+        assert!(why.contains("Look up the thread first"), "{why}");
+    }
+    assert_eq!(posts(&lab), []);
+
+    // Then the card names the author and links the comment.
+    lab.say("Look");
+    lab.settle(|_| None);
+    lab.say("Answer it");
+    let cards = lab.settle(|_| Some(true));
+    assert_eq!(cards.len(), 1, "{}", lab.last("draft"));
+    let title = &cards[0].reply.as_ref().unwrap().title;
+    assert_eq!(title, "Reply to Dana Kim on Cache the fee table");
+    let url = "https://gitlab.example.com/pay/api/-/merge_requests/131#note_990";
+    assert_eq!(places(&cards), [[url, "gitlab:note:pay/api!131:990"]]);
+    let there = ("131/discussions/d990/notes".to_owned(), "It is".to_owned());
+    assert_eq!(posts(&lab), [there]);
+}
+
+/// The thread can go on while the agent writes. The card shows what the answer was written for.
+#[test]
+fn an_answer_is_based_on_what_its_agent_has_seen() {
+    if !child("replies::an_answer_is_based_on_what_its_agent_has_seen") {
+        return;
+    }
+    let mut lab = lab();
+    let (gl, sam) = (lab.gitlab, lab.link("gitlab:note:pay/api!120:950"));
+    lab.plan(&format!(
+        r##"
+import time
+if data["task"] != "Answer Dana": return
+note("started", True)
+while not (home / "go").exists(): time.sleep(.01)
+note("draft", draft({gl}, "change.comment", item="gitlab:mr:pay/api!120", in_reply_to="gitlab:note:pay/api!120:870", body="It is"))
+"##
+    ));
+    lab.say("Answer Dana");
+    lab.run_until("agent", |lab| !lab.notes("started").is_empty());
+    let more = json!({"text":"It isn't","subject_title":"!120 Fix login","fields":{"head_sha":SHA},
+        "context":[{"id":"gitlab:note:pay/api!120:870","text":"Is the limit right?"}]});
+    let (id, mr) = ("gitlab:note:pay/api!120:951", "gitlab:mr:pay/api!120");
+    lab.push(gl, vec![occurrence(id, "change.commented", mr, more)]);
+    std::fs::write(home().join("go"), "").unwrap();
+    lab.settle(|_| None);
+    let p = lab.app.state.proposals.first();
+    let p = p.unwrap_or_else(|| panic!("{}", lab.last("draft")));
+    assert_eq!(p.events, [sam], "{}", p.note);
+    assert_eq!(
+        places(std::slice::from_ref(p))[0][1],
+        "gitlab:note:pay/api!120:870"
+    );
+}

@@ -10,6 +10,8 @@ pub(super) const SERVICE: &str = "dev.armageddon.bridge";
 const OLD_SERVICE: &str = "dev.armageddon-new.bridge";
 const V03_SERVICE: &str = "armageddon";
 const LOCKED: &str = "Unlock your OS credential store or replace this token in Settings.";
+const OUTSIDE: &str = "Not linked to this workstream.";
+pub(super) const SENT_BEFORE: &str = "The same was already sent.";
 // Do not let an in-flight migration recreate a token after disconnect.
 static TOKEN_MOVE: Mutex<()> = Mutex::new(());
 
@@ -17,6 +19,16 @@ static TOKEN_MOVE: Mutex<()> = Mutex::new(());
 pub(super) use super::tests::Entry;
 #[cfg(not(test))]
 pub(super) use keyring::Entry;
+
+/// The note of an action that waits, with what the person has to know in any case.
+pub(super) fn note(outside: bool, note: &str, again: bool) -> String {
+    let rest = note.replace(OUTSIDE, "").replace(SENT_BEFORE, "");
+    let before = if outside { OUTSIDE } else { "" };
+    let after = if again { SENT_BEFORE } else { "" };
+    let notes = [before, rest.trim(), after].into_iter();
+    let notes: Vec<_> = notes.filter(|note| !note.is_empty()).collect();
+    notes.join(" ")
+}
 
 pub(super) fn entry(service: &str, key: &str) -> Result<Entry, String> {
     Entry::new(service, key).map_err(|_| "Unable to open the OS credential store.".into())
@@ -585,6 +597,10 @@ impl State {
                 "The approved destination or evidence changed",
             ));
         }
+        // The JSON of a bridge's own kind can name more than the event.
+        if !p.outside && self.strays(p, c) {
+            return Err("Event is no longer linked".into());
+        }
         if c.policies.get(kind) == Some(&Policy::Never)
             || !(if read { &c.reads } else { &c.actions }).contains(kind)
         {
@@ -649,14 +665,17 @@ impl State {
             (x, y) => x.is_none() && y.is_none(),
         }
     }
-    /// Why an agent doesn't get the same lookup or draft again.
-    pub(super) fn repeats(&self, row: &Proposal) -> Option<String> {
+    /// Why an agent doesn't get the same lookup or draft again. True if this was sent before and
+    /// the person has written since, maybe to have it done once more.
+    pub(super) fn repeats(&self, row: &Proposal, observed: Id) -> Result<bool, String> {
         let (kind, read) = match &row.change {
             Change::Read(k) => (k.as_str(), true),
             Change::Action(k) => (k.as_str(), false),
-            _ => return None,
+            _ => return Ok(false),
         };
-        let place = self.place(row)?;
+        let Some(place) = self.place(row) else {
+            return Ok(false);
+        };
         // A text repeats itself in the same words. Another action does when it makes the same
         // change to the same state, so a new commit can be approved again.
         let text = kind.ends_with(".comment") || matches!(kind, "message.reply" | "message.send");
@@ -684,12 +703,19 @@ impl State {
                     && self.goes(kind, e) == place
             })
         };
-        let before = self.proposals.iter().rev().filter(same);
+        let mut before = self.proposals.iter().rev().filter(same);
+        let sent = |p: &Proposal| !read && p.status == Status::Sent && (on_event(p) || !news(p));
+        let asked = |p: &Proposal| {
+            let sent = p.payload["wire"]["answered"].as_u64().unwrap_or(p.id);
+            self.messages.iter().any(|m| {
+                m.stream == row.stream && m.author == "You" && m.id > sent && m.id <= observed
+            })
+        };
         let blocks = |p: &&Proposal| match p.status {
             Status::Pending | Status::Countdown(_) | Status::Approved | Status::Sending => {
                 !read || self.same_agent(p.requester, row.requester)
             }
-            Status::Sent => !read && (on_event(p) || !news(p)),
+            Status::Sent => sent(p) && !asked(p),
             Status::Unknown => !read,
             _ => false,
         };
@@ -700,12 +726,15 @@ impl State {
             let start = messages
                 .find(|m| m.stream == row.stream && matches!(m.author.as_str(), "You" | "Wake"));
             let start = start.map_or(0, |m| m.id);
-            let again = before.take_while(|p| p.id > start);
+            let again = before.clone().take_while(|p| p.id > start);
             let again = again.filter(|p| self.same_agent(p.requester, row.requester));
-            return (read && again.count() >= 5).then(|| "You have looked this up 5 times in a row. Work with the last answer. If you are waiting for a change, tell the person and end your turn.".into());
+            if read && again.count() >= 5 {
+                return Err("You have looked this up 5 times in a row. Work with the last answer. If you are waiting for a change, tell the person and end your turn.".into());
+            }
+            return Ok(before.any(sent));
         };
         let id = claude::proposal_id(p.id);
-        Some(match (read, &p.status) {
+        Err(match (read, &p.status) {
             (true, Status::Pending) => format!(
                 "The same lookup, {id}, is waiting for the person's approval. Its answer arrives as a new message."
             ),
@@ -734,23 +763,22 @@ impl State {
         let mut draft = self.outline(stream, &action, read);
         let id = self.carrier(&draft).ok_or("Missing action target")?;
         let c = self.connection(id).ok_or("Connection removed")?;
-        if Self::withheld(c, &draft.change).is_some() || self.repeats(&draft).is_some() {
-            return Ok(());
-        }
+        let observed = action.observed.unwrap_or(self.next);
+        let again = match self.repeats(&draft, observed) {
+            Ok(again) if Self::withheld(c, &draft.change).is_none() => again,
+            _ => return Ok(()),
+        };
         let target = draft.target_event().and_then(|id| self.event(id));
-        draft.outside =
-            !target.is_some_and(|e| self.within(stream, &action.kind, e)) || self.strays(&draft, c);
-        // Whatever the permission says, an agent can't write to the rest of the world alone.
-        let force_review = force_review || draft.outside;
+        draft.outside = self.outside(&draft, c);
+        // Whatever the permission says, an agent can't write to the rest of the world alone, and
+        // not the same twice.
+        let force_review = force_review || draft.outside || again;
         draft.status = match c.policies.get(&action.kind).copied().unwrap_or_default() {
             _ if force_review && !read => Status::Pending,
             Policy::Always => Status::Sending,
             Policy::Countdown(n) if !read => Status::Countdown(now() + n as Time),
             _ => Status::Pending,
         };
-        if draft.outside && !read {
-            draft.note = "Not linked to this workstream.".into();
-        }
         let evidence = &draft.events[usize::from(target.is_some())..];
         if read && !evidence.is_empty()
             || evidence.iter().enumerate().any(|(i, id)| {
@@ -777,7 +805,6 @@ impl State {
         if c.wire.is_some() {
             draft.payload["binding"] = self.bridge_binding(&draft)?;
         }
-        let observed = action.observed.unwrap_or(self.next);
         if let Some((event, why)) = self.outdated(&draft, observed, None) {
             draft.changed_by = Some(event);
             draft.status = Status::Superseded;
@@ -791,6 +818,9 @@ impl State {
         {
             draft.status = Status::Pending;
             draft.note = "The newest commits are not in this workstream.".into();
+        }
+        if draft.status == Status::Pending && !read {
+            draft.note = note(draft.outside, &draft.note, again);
         }
         // Recheck only a change that raced this turn. Repeating an
         // already-obsolete suggestion cannot create another automatic turn.

@@ -556,6 +556,14 @@ impl Lab {
             self.app.state.notice
         );
     }
+    /// A turn of the Lead that nobody asked for.
+    pub fn wake(&mut self, event: Id) {
+        let stream = self.stream;
+        assert!(self.app.change(|s| {
+            s.wake(stream, vec![event]);
+            Ok(())
+        }));
+    }
     /// What the agent noted under this key, oldest first.
     pub fn notes(&self, key: &str) -> Vec<String> {
         let rows = std::fs::read_to_string(home().join("notes")).unwrap_or_default();

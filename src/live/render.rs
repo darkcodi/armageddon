@@ -162,29 +162,39 @@ pub fn generate() -> Result<(), Box<dyn std::error::Error>> {
                 let c = state
                     .connection(gitlab)
                     .ok_or("Missing preview connection")?;
-                let item = "gitlab:mr:acme/web!312";
+                let (title, note) = (
+                    "!312 Keep one connection per attempt",
+                    "gitlab:note:acme/web!312:40718",
+                );
+                let comment = domain::Event {
+                    id: state.next + 2,
+                    connection: gitlab,
+                    source: Source::GitLab,
+                    data: domain::Delivery {
+                        title: title.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let cause = state.events.iter().find(|e| e.links.contains(&checkout));
                 preview.proposals.push(Proposal {
                     id: state.next + 1,
                     stream: checkout,
                     change: Change::Action("change.comment".into()),
-                    item: Some(domain::Item {
-                        connection: gitlab,
-                        id: item.into(),
-                        ..Default::default()
-                    }),
                     reply: Some(domain::Reply {
-                        id: "gitlab:note:acme/web!312:40718".into(),
+                        id: note.into(),
                         title: "Reply to Dana Kim on Keep one connection per attempt".into(),
                     }),
                     target: format!(
-                        "{} · {} · {}\n!312 Keep one connection per attempt\n{item}\na41c9e2f0b6d4c1e9a7f3b5d2c8e6a4f1b0d9c7e",
-                        c.name, c.address, c.account
+                        "{} · {} · {}\n{title}\n{}/web/-/merge_requests/312#note_40718\n{note}\na41c9e2f0b6d4c1e9a7f3b5d2c8e6a4f1b0d9c7e",
+                        c.name, c.address, c.account, c.address
                     ),
                     body: "Yes, on purpose. Two attempts that share a connection also share its timeout, which is what caused the errors at checkout.".into(),
                     note: "Not linked to this workstream.".into(),
-                    events: state.events.iter().filter(|e| e.links.contains(&checkout)).map(|e| e.id).take(1).collect(),
+                    events: [Some(&comment), cause].into_iter().flatten().map(|e| e.id).collect(),
                     ..Default::default()
                 });
+                preview.events.push(comment);
             }
             if name == "permission" {
                 preview.proposals.push(Proposal {

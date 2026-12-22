@@ -36,6 +36,37 @@ fn deleted(e: &Event) -> bool {
 fn v1(e: &Event) -> &Value {
     &e.data.target["v1"]
 }
+/// What an event brings along from its thread, by its reference.
+fn earlier<'a>(e: &'a Event, id: &str) -> Option<&'a Value> {
+    let mut rows = v1(e)["context"].as_array()?.iter();
+    rows.find(|row| row["id"] == id)
+}
+/// What a person is called.
+fn called(actor: &Value) -> Option<String> {
+    let names = [&actor["display_name"], &actor["name"]].map(|v| cleaned(text(v), 60));
+    names.into_iter().find(|name| !name.is_empty())
+}
+/// What an event calls the person with this ID, who did it, spoke before it in the thread or has
+/// to do with the ticket.
+fn person(e: &Event, id: &str) -> Option<String> {
+    let v = v1(e);
+    let before = v["context"].as_array().into_iter().flatten();
+    let mut people = [&v["actor"]]
+        .into_iter()
+        .chain(before.map(|row| &row["actor"]));
+    if let Some(who) = people.find(|who| who["id"] == id) {
+        return called(who);
+    }
+    let mut keys = ["assignee", "reporter"].into_iter();
+    let key = keys.find(|key| v["fields"][key] == id)?;
+    Some(cleaned(text(&v["fields"][format!("{key}_name")]), 60))
+}
+/// A link that fits on a card, with every odd character spelled out. Nothing for another one.
+fn link(url: &str) -> String {
+    let url = url::Url::parse(url).ok().filter(ingest::safe);
+    let url = url.map(String::from).filter(|url| url.len() <= 500);
+    url.unwrap_or_default()
+}
 fn kind(p: &Proposal) -> &str {
     match &p.change {
         Change::Read(k) | Change::Action(k) => k,
@@ -226,6 +257,12 @@ impl State {
             || !e.removed_links.contains(&stream)
                 && !about.is_empty()
                 && self.events.iter().any(linked)
+    }
+
+    /// Whether this is for something that the workstream doesn't have.
+    pub(in crate::backend) fn outside(&self, p: &Proposal, c: &Connection) -> bool {
+        let event = p.target_event().and_then(|id| self.event(id));
+        !event.is_some_and(|e| self.within(p.stream, kind(p), e)) || self.strays(p, c)
     }
 
     /// Whether the JSON of a bridge's own kind names an item that the workstream doesn't have.
@@ -552,50 +589,41 @@ impl State {
             Named::Event(id) => Some(self.stored(c, *id)?),
             Named::Item(r) => self.events.iter().filter(of).find(|e| e.data.key == *r),
         };
-        let (id, actor) = if let Some(e) = stored {
+        let (e, id, actor) = if let Some(e) = stored {
             if v1(e)["kind"] != COMMENTED {
                 return Err("in_reply_to has to name a review comment.".into());
             }
             if v1(e)["subject"] != change {
                 return Err(other());
             }
-            // An edit of the comment has to reach the draft.
-            a.event = e.id;
-            a.aim.item = None;
-            (e.data.key.clone(), Some(&v1(e)["actor"]))
+            (e, e.data.key.clone(), &v1(e)["actor"])
         } else {
             let Named::Item(r) = answers else {
                 return Err("Missing comment".into());
             };
-            // The newest comment of a thread brings the earlier ones along.
-            let mut threads = self
-                .events
-                .iter()
-                .filter(of)
-                .filter(|e| v1(e)["subject"] == change);
-            let row = threads.find_map(|e| {
-                let mut rows = v1(e)["context"].as_array()?.iter();
-                rows.find(|row| row["id"] == r.as_str())
-            });
-            match parent(c, &r) {
-                Some(mr) if mr != change => return Err(other()),
-                None if row.is_none() => {
-                    return Err(format!(
-                        "Armageddon doesn't know the comment {r}. Look up the thread first, then propose this again."
-                    ));
-                }
-                _ => {}
+            if parent(c, &r).is_some_and(|mr| mr != change) {
+                return Err(other());
             }
-            (r, row.map(|row| &row["actor"]))
+            // The newest comment of a thread brings the earlier ones along.
+            let on_it = self.events.iter().filter(of);
+            let on_it = on_it.filter(|e| v1(e)["subject"] == change);
+            let threads = on_it.filter_map(|e| Some((e, earlier(e, &r)?)));
+            let seen = |e: &Event| fresh(e) <= a.observed.unwrap_or(self.next);
+            let newest = threads.max_by_key(|(e, _)| (seen(e), e.data.at, fresh(e)));
+            let Some((e, row)) = newest else {
+                return Err(format!(
+                    "Armageddon doesn't know the comment {r}. Look up the thread first, then propose this again."
+                ));
+            };
+            (e, r, &row["actor"])
         };
-        let who = match actor {
-            Some(a) if a["is_me"] == true => "your comment".into(),
-            Some(a) => [&a["display_name"], &a["name"]]
-                .map(|v| cleaned(text(v), 60))
-                .into_iter()
-                .find(|s| !s.is_empty())
-                .unwrap_or_else(|| "a comment".into()),
-            None => "a comment".into(),
+        // The card shows that comment or its thread, and an edit of it has to reach the draft.
+        a.event = e.id;
+        a.aim.item = None;
+        let who = if actor["is_me"] == true {
+            "your comment".into()
+        } else {
+            called(actor).unwrap_or_else(|| "a comment".into())
         };
         let on = self.heading(c.id, &change).map_or(String::new(), |(t, _)| {
             // “!118 Fix login” is named in full further down.
@@ -618,7 +646,7 @@ impl State {
             let title = titles.into_iter().find(|t| !t.is_empty())?;
             if v1(e)["subject"] == to {
                 let url = e.data.url.split('#').next().unwrap_or_default();
-                return Some((cleaned(title, 200), url.into()));
+                return Some((cleaned(title, 200), link(url)));
             }
             // “Pipeline #77 of !118 Fix login”
             let (_, title) = title.split_once(" of ")?;
@@ -648,20 +676,13 @@ impl State {
             wire["bridge"] == c.id && wire["request"]["params"]["ref"] == to
         });
         if let Some(item) = &mut a.aim.item {
-            let label = || {
-                let mut places = self.events.iter().rev().filter(|e| e.connection == c.id);
-                places.find_map(|e| {
-                    let place = &v1(e)["location"];
-                    place["label"].as_str().filter(|_| place["ref"] == to)
-                })
-            };
             let object = looked.clone().filter(|p| kind(p) == "object").last();
             if let Some(object) = object.map(result) {
                 item.title = cleaned(text(&object["title"]), 200);
-                item.url = text(&object["url"]).into();
-            } else if a.kind == "message.send" {
-                item.title = cleaned(label().unwrap_or_default(), 200);
-            } else if let Some(heading) = self.heading(c.id, &to) {
+                item.url = link(text(&object["url"]));
+            } else if a.kind != "message.send"
+                && let Some(heading) = self.heading(c.id, &to)
+            {
                 (item.title, item.url) = heading;
             }
         }
@@ -685,6 +706,8 @@ impl State {
         });
         let refused = refused.filter_map(|p| p.payload["wire"]["answered"].as_u64());
         let refused = refused.max();
+        // An answer can't say more than an event could.
+        let fits = |s: &&str| s.len() <= p::limits::MAX_FIELD_STRING_BYTES;
         let answers = looked.filter_map(|p| {
             let at = p.payload["wire"]["answered"].as_u64().unwrap_or(p.id);
             let of_item = kind(p) == "object";
@@ -699,7 +722,7 @@ impl State {
             let event = stale::newest(events.clone(), field, observed);
             let answers = answers.clone();
             let last = answers
-                .filter_map(|(at, fields)| Some((at, fields[key].as_str()?)))
+                .filter_map(|(at, fields)| Some((at, fields[key].as_str().filter(fits)?)))
                 .chain(event.map(|(at, value, _)| (at, value)))
                 .max_by_key(|(at, _)| *at);
             (key, last.map(|(_, value)| value))
@@ -725,11 +748,13 @@ impl State {
             ("jira" | "sentry", "ticket.comment" | "ticket.transition" | "ticket.assign") => {
                 has("status")
             }
-            (_, "message.reply") => data.is_some_and(|d| d["occurred_at"].is_string()),
+            (_, "message.reply" | "message.react") => {
+                data.is_some_and(|d| d["occurred_at"].is_string())
+            }
             _ => true,
         };
         if !ready {
-            let first = if a.kind == "message.reply" {
+            let first = if a.kind.starts_with("message.") {
                 "thread"
             } else {
                 "object"
@@ -741,18 +766,38 @@ impl State {
         Ok(())
     }
 
+    /// The name of a person or channel, so that a wrong ID can be noticed. A bridge gives the ID
+    /// itself where it doesn't know the name.
+    fn name(&self, c: &Connection, r: &str) -> String {
+        let (_, item) = r.split_once(':').unwrap_or_default();
+        let (kind, id) = item.split_once(':').unwrap_or_default();
+        let known = |name: &String| !name.is_empty() && name.trim_start_matches('#') != id;
+        let events = self.events.iter().rev().filter(|e| e.connection == c.id);
+        let mut names = events.filter_map(|e| {
+            let place = &v1(e)["location"];
+            if place["ref"] == r {
+                return Some(cleaned(text(&place["label"]), 200));
+            }
+            person(e, id).filter(|_| kind == "user")
+        });
+        let watched = || {
+            let hello = c.wire.as_ref()?.hello.as_ref()?;
+            let scope = hello.scopes.iter().find(|s| s.id.as_str() == item)?;
+            Some(cleaned(&scope.label, 200)).filter(known)
+        };
+        let name = names.find(known).or_else(watched);
+        name.unwrap_or_else(|| "Name unknown".into())
+    }
+
     /// The lines of a card that say where it goes.
     pub(in crate::backend) fn target_text(&self, c: &Connection, p: &Proposal) -> String {
         let kind = kind(p);
         let data = self.destination(p).unwrap_or_default();
-        let to = place(kind, &data).unwrap_or_default();
+        let mut to = place(kind, &data).unwrap_or_default();
         let event = p.target_event().and_then(|id| self.event(id));
-        let (title, url) = match (&p.item, event) {
+        let (mut title, url) = match (&p.item, event) {
             (Some(item), _) => (item.title.clone(), item.url.clone()),
-            (_, Some(_)) if kind == "message.send" => (
-                cleaned(text(&data["location"]["label"]), 200),
-                String::new(),
-            ),
+            (_, Some(_)) if kind == "message.send" => Default::default(),
             (_, Some(e))
                 if !v1(e).is_object()
                     || v1(e)["subject"] == data["subject"]
@@ -763,13 +808,33 @@ impl State {
             (_, Some(e)) => self.heading(e.connection, to).unwrap_or_default(),
             _ => Default::default(),
         };
+        if kind == "message.send" && title.is_empty() {
+            title = self.name(c, to);
+        }
+        // An event's own link can be to a comment, “…/118#note_902”. An answer has the link of
+        // the one it is for, and what is for the merge request as a whole has none of them.
+        let mut url = url.as_str();
+        if let (Some(reply), Some(e)) = (&p.reply, event) {
+            to = &reply.id;
+            if e.data.key != reply.id {
+                url = earlier(e, to).map_or("", |row| text(&row["url"]));
+            }
+        } else if kind.starts_with("change.") {
+            url = url.split('#').next().unwrap_or_default();
+        }
         let check = match (&p.change, kind.split_once('.')) {
             (Change::Action(_), Some(("change", _))) => text(&data["fields"]["head_sha"]),
             (Change::Action(_), Some(("ticket", _))) => text(&data["fields"]["status"]),
             _ => "",
         };
+        // The text of an assignment is the person's reference, or else “me”.
+        let who = match p::Ref::try_from(p.body.as_str()) {
+            Ok(_) if kind == "ticket.assign" => self.name(c, &p.body),
+            _ => String::new(),
+        };
         let from = format!("{} · {} · {}", c.name, c.address, c.account);
-        let lines = [&from, &title, &url, to, &cleaned(check, 200)];
+        let check = cleaned(check, 200);
+        let lines = [&from, &title, &link(url), to, &check, &who];
         let lines: Vec<_> = lines.into_iter().filter(|l| !l.is_empty()).collect();
         lines.join("\n")
     }

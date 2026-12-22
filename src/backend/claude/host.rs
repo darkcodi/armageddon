@@ -220,9 +220,7 @@ impl Host {
                     },
                 )
                 .map_err(|_| "The person changed the settings of a bridge that this uses while you were at work. Your next turn has the current ones.")?;
-                if let Some(why) = s.repeats(&s.outline(t.stream, &a, read)) {
-                    return Err(why);
-                }
+                s.repeats(&s.outline(t.stream, &a, read), observed)?;
                 let n = s.proposals.len();
                 // What replaces an outdated or withdrawn draft waits at any permission.
                 s.suggest_action(t.stream, a, read, !t.recheck.is_empty())?;

@@ -288,11 +288,7 @@ pub(in crate::backend) fn delivery(mut e: p::Event, scan: Option<&p::RequestId>)
     let url = e
         .url
         .map(|u| u.to_string())
-        .filter(|s| {
-            url::Url::parse(s).is_ok_and(|u| {
-                u.scheme() == "https" && u.username().is_empty() && u.password().is_none()
-            })
-        })
+        .filter(|s| url::Url::parse(s).is_ok_and(|u| safe(&u)))
         .unwrap_or_default();
     Delivery {
         key: e.id.to_string(),
@@ -321,6 +317,10 @@ pub(in crate::backend) fn delivery(mut e: p::Event, scan: Option<&p::RequestId>)
         body,
         url,
     }
+}
+/// Whether the person can be shown a link from a provider.
+pub(super) fn safe(url: &url::Url) -> bool {
+    url.scheme() == "https" && url.username().is_empty() && url.password().is_none()
 }
 // SPEC §10.2 defines the acknowledgement using only these fields. A
 // metadata refresh can still invalidate a reviewed destination or MR head.

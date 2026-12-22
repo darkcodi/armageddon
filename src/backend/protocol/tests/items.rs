@@ -1008,3 +1008,399 @@ fn a_draft_from_before_the_update_keeps_its_place() {
         )]
     );
 }
+
+/// Its reference alone doesn't tell you which message it is.
+#[test]
+fn only_a_message_that_was_seen_gets_an_answer_or_a_reaction() {
+    if !child("items::only_a_message_that_was_seen_gets_an_answer_or_a_reaction") {
+        return;
+    }
+    let mut lab = Lab::new(World::review());
+    let thread = |_: &p::RequestCall| {
+        let row = message(20, "Shall I drop the old table?");
+        Answered::events(vec![serde_json::from_value(row).unwrap()])
+    };
+    let (slack, chats) = lab.join(Source::Slack, slack_bridge::SlackBridge::new(), thread);
+    lab.push(slack, vec![message(10, "Standup?")]);
+    lab.link("slack:msg:C0PAY00001:1797328810.000100");
+    lab.permit_lookups(Policy::Always);
+    lab.plan(&format!(
+        r##"
+if not first: return
+old = "slack:msg:C0PAY00001:1797328820.000100"
+if data["task"] == "Look": return note("look", read({slack}, "thread", item=old))
+note("draft", draft({slack}, "message.react", item=old, body="white_check_mark"))
+note("draft", draft({slack}, "message.reply", item=old, body="Yes"))
+"##
+    ));
+    lab.say("Answer");
+    assert_eq!(lab.settle(|_| None), []);
+    let answers = lab.notes("draft");
+    assert_eq!(answers.len(), 2);
+    for why in answers {
+        assert!(why.starts_with("refused: "), "{why}");
+        assert!(why.contains("Look it up with thread first"), "{why}");
+    }
+    lab.say("Look");
+    lab.settle(|_| None);
+    lab.say("Answer");
+    let cards = lab.settle(|_| Some(true));
+    assert_eq!(cards.len(), 2, "{:?}", lab.notes("draft"));
+    let seen = lab.event("slack:msg:C0PAY00001:1797328820.000100");
+    assert!(cards.iter().all(|p| p.events == [seen.id]));
+    let sent = chats
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(k, _)| *k == "act")
+        .count();
+    assert_eq!(sent, 2);
+}
+
+/// A bridge can answer a lookup with anything. The next draft takes over only what an event could
+/// say as well, and a link that fits on a card.
+#[test]
+fn a_draft_takes_only_a_safe_link_and_a_short_status_from_a_lookup() {
+    if !child("items::a_draft_takes_only_a_safe_link_and_a_short_status_from_a_lookup") {
+        return;
+    }
+    let long = "x".repeat(5_000);
+    let site = "https://tracker.example.com";
+    let rows = [
+        // (what the bridge says, the link on the card)
+        (format!("{site}/PAY-1#top"), format!("{site}/PAY-1#top")),
+        (format!("{site}/{long}"), String::new()),
+        (
+            format!("{site}/\u{202e}3-YAP ok"),
+            format!("{site}/%E2%80%AE3-YAP%20ok"),
+        ),
+        ("http://tracker.example.com/PAY-4".into(), String::new()),
+        ("https://zed:secret@example.com/5".into(), String::new()),
+        ("file:///etc/passwd".into(), String::new()),
+        ("PAY-7".into(), String::new()),
+    ];
+    let urls: Vec<String> = rows.iter().map(|(url, _)| url.clone()).collect();
+    let issue = move |call: &p::RequestCall| {
+        let item = call.params["ref"].as_str().unwrap();
+        let number: usize = item.trim_start_matches("jira:issue:PAY-").parse().unwrap();
+        let url = urls.get(number - 1).map_or(site, String::as_str);
+        let fields = json!({"status":"In Progress"});
+        Answered::result(json!({"ref":item,"title":"Fees","url":url,"fields":fields}))
+    };
+    let mut lab = Lab::new(World::review());
+    let (jira, _) = lab.join(Source::Jira, jira_bridge::JiraBridge::new(), issue);
+    lab.permit_lookups(Policy::Always);
+    lab.plan(&format!(
+        r##"
+if not first: return
+for n in range(1, 9):
+    item = "jira:issue:PAY-%d" % n
+    if data["task"] == "Look": note("look", read({jira}, "object", item=item))
+    else: note("draft", draft({jira}, "ticket.comment", item=item, body="On it"))
+"##
+    ));
+    lab.say("Look");
+    lab.settle(|_| None);
+    // A bridge that isn't made with our library can say more than an event could.
+    let state = Arc::make_mut(&mut lab.app.state);
+    let last = &mut state.proposals.last_mut().unwrap().payload["wire"];
+    assert_eq!(last["request"]["params"]["ref"], "jira:issue:PAY-8");
+    last["outcome"]["result"]["fields"]["status"] = json!(long);
+    lab.say("Answer");
+    let cards = lab.settle(|_| None);
+    let answers = lab.notes("draft");
+    assert_eq!(cards.len(), rows.len(), "{} cards", cards.len());
+    for (n, (p, (_, link))) in cards.iter().zip(&rows).enumerate() {
+        let item = format!("jira:issue:PAY-{}", n + 1);
+        let lines = ["Team Jira ·  · zed", "Fees", link, &item, "In Progress"];
+        let lines: Vec<_> = lines.into_iter().filter(|l| !l.is_empty()).collect();
+        assert_eq!(p.target.lines().collect::<Vec<_>>(), lines);
+        assert_eq!(p.item.as_ref().unwrap().url, *link);
+    }
+    let why = answers.last().unwrap();
+    assert!(why.contains("Look it up with object first"), "{why}");
+}
+
+/// The card without its first line, which says from where it is sent.
+fn lines(p: &Proposal) -> Vec<&str> {
+    p.target.lines().skip(1).collect()
+}
+
+/// You know people and channels by their names. A card with only an ID can't show you a wrong one.
+#[test]
+fn a_card_names_who_gets_a_message() {
+    if !child("items::a_card_names_who_gets_a_message") {
+        return;
+    }
+    let mut lab = Lab::new(World::review());
+    let nothing = |_: &p::RequestCall| Answered::events(vec![]);
+    let (jira, _) = lab.join(Source::Jira, jira_bridge::JiraBridge::new(), nothing);
+    let (slack, _) = lab.join(Source::Slack, slack_bridge::SlackBridge::new(), nothing);
+    let mut married = message(11, "Me again");
+    married["actor"]["display_name"] = json!("Dana Kim-Lee");
+    // The bridge gives the ID where it can't find out the name.
+    let mut unnamed = message(12, "Beep");
+    unnamed["actor"] = json!({"id":"U0GHOST001","name":"U0GHOST001"});
+    unnamed["location"] = json!({"ref":"slack:channel:C0RAW00001","label":"#C0RAW00001"});
+    // Known only from what was said before in the thread.
+    unnamed["context"] = json!([{"text":"Hm","actor":{"id":"U0SAMP0001","name":"Sam Patel"}}]);
+    lab.push(slack, vec![message(10, "Standup?")]);
+    lab.push(slack, vec![married, unnamed]);
+    let mut other = ticket("PAY-42", "Fees");
+    other["actor"] = json!({"id":"U0NOBODY01","name":"Somebody else"});
+    lab.push(jira, vec![other]);
+    // Nothing was said yet in a channel that the bridge watches.
+    let state = Arc::make_mut(&mut lab.app.state);
+    let mut hello = json!(
+        state
+            .connection(slack)
+            .unwrap()
+            .wire
+            .as_ref()
+            .unwrap()
+            .hello
+    );
+    let scope = json!({"id":"channel:C0OPS00001","label":"#ops","kind":"channel"});
+    hello["scopes"].as_array_mut().unwrap().push(scope);
+    let hello = serde_json::to_vec(&hello).unwrap();
+    let hello = ingest::decode("/v1/hello", &hello, 0).unwrap();
+    ingest::apply(state, slack, hello).unwrap();
+    let event = lab.link("slack:msg:C0PAY00001:1797328810.000100");
+    let rows = [
+        ("slack:user:U0DANA0001", "Dana Kim-Lee"),
+        ("slack:user:U0SAMP0001", "Sam Patel"),
+        ("slack:user:U0GHOST001", "Name unknown"),
+        ("slack:user:U0NOBODY01", "Name unknown"),
+        ("slack:channel:C0PAY00001", "#payments"),
+        ("slack:channel:C0OPS00001", "#ops"),
+        ("slack:channel:C0RAW00001", "Name unknown"),
+        ("slack:channel:C0ALL00001", "Name unknown"),
+    ];
+    let to: Vec<_> = rows.iter().map(|(to, _)| to).collect();
+    lab.plan(&format!(
+        r##"
+for to in {to:?}: note("draft", draft({slack}, "message.send", item=to, body="Hi"))
+note("draft", draft({slack}, "message.send", event={event}, body="Hi all"))
+"##
+    ));
+    lab.say("Tell them");
+    let cards = lab.settle(|_| None);
+    assert_eq!(cards.len(), rows.len() + 1, "{:?}", lab.notes("draft"));
+    let by_number = ("slack:channel:C0PAY00001", "#payments");
+    for (p, (to, name)) in cards.iter().zip(rows.iter().chain([&by_number])) {
+        assert_eq!(lines(p), [*name, *to]);
+    }
+}
+
+/// A chat that isn't built in.
+struct Chat;
+impl Bridge for Chat {
+    fn describe(&self) -> Describe {
+        Describe::new("Chat", "1.0", "chat")
+            .event_kinds(["message.channel"])
+            .request("object")
+            .action("message.send", "Send", ["exists"])
+    }
+    async fn configure(&self, _: &Settings, _: &Ctx) -> Configured {
+        Configured::ok()
+    }
+    async fn act(&self, _: &p::ActionRequest, _: &Ctx) -> Acted {
+        Acted::succeeded(p::Receipt::default())
+    }
+    async fn request(&self, _: &p::RequestCall, _: &Ctx) -> Answered {
+        Answered::events(vec![])
+    }
+}
+
+/// Its lookups can name a room as well, before anybody has written there.
+#[test]
+fn a_card_names_a_room_that_was_looked_up() {
+    if !child("items::a_card_names_a_room_that_was_looked_up") {
+        return;
+    }
+    let mut lab = Lab::new(World::review());
+    let room = |call: &p::RequestCall| {
+        let url = "https://chat.example.com/5";
+        Answered::result(json!({"ref":call.params["ref"],"title":"Ops room","url":url}))
+    };
+    let (chat, _) = lab.join(Source::Sentry, Chat, room);
+    lab.permit_lookups(Policy::Always);
+    lab.plan(&format!(
+        r##"
+if not first: return
+if data["task"] == "Look": return note("look", read({chat}, "object", item="chat:room:5"))
+for to in ["chat:room:5", "chat:room:6"]: note("draft", draft({chat}, "message.send", item=to, body="Hi"))
+"##
+    ));
+    lab.say("Look");
+    lab.settle(|_| None);
+    lab.say("Tell them");
+    let cards = lab.settle(|_| None);
+    assert_eq!(cards.len(), 2, "{:?}", lab.notes("draft"));
+    let found = ["Ops room", "https://chat.example.com/5", "chat:room:5"];
+    assert_eq!(lines(&cards[0]), found);
+    assert_eq!(lines(&cards[1]), ["Name unknown", "chat:room:6"]);
+}
+
+/// The text of the card is an ID as well. Its name has to follow when you change it.
+#[test]
+fn a_card_names_who_gets_an_issue() {
+    if !child("items::a_card_names_who_gets_an_issue") {
+        return;
+    }
+    let mut lab = Lab::new(World::review());
+    let nothing = |_: &p::RequestCall| Answered::events(vec![]);
+    let (jira, seen) = lab.join(Source::Jira, jira_bridge::JiraBridge::new(), nothing);
+    let (dana, sam) = ("557058:5b10a2844c20", "70121:9f3c1d");
+    let mut issue = ticket("PAY-42", "Fees");
+    issue["actor"] = json!({"id":dana,"name":"dana","display_name":"Dana Kim"});
+    let reporter = "5f0c71e2a9b8d3004f6e1c22";
+    issue["fields"]["reporter"] = json!(reporter);
+    issue["fields"]["reporter_name"] = json!("Lee Wong");
+    let mut comment = ticket("PAY-42", "Fees");
+    comment["id"] = json!("jira:comment:PAY-42:10042");
+    comment["kind"] = json!("ticket.commented");
+    comment["actor"] = json!({"id":sam,"name":"Sam Patel"});
+    comment["occurred_at"] = json!(ago(60));
+    lab.push(jira, vec![comment, issue]);
+    lab.link("jira:issue:PAY-42");
+    lab.plan(&format!(
+        r##"
+for to in ["jira:user:{dana}", "jira:user:{reporter}", "jira:user:712020:0000", "me"]:
+    note("draft", draft({jira}, "ticket.assign", item="jira:issue:PAY-42", body=to))
+"##
+    ));
+    lab.say("Give it to Dana");
+    let cards = lab.settle(|_| None);
+    assert_eq!(cards.len(), 4, "{:?}", lab.notes("draft"));
+    // Below the title.
+    let about = [
+        "https://jira.example.com/browse/PAY-42",
+        "jira:issue:PAY-42",
+        "In Progress",
+    ];
+    let with = |name: &'static str| [&about[..], &[name]].concat();
+    assert_eq!(lines(&cards[0])[1..], with("Dana Kim"));
+    assert_eq!(lines(&cards[1])[1..], with("Lee Wong"));
+    assert_eq!(lines(&cards[2])[1..], with("Name unknown"));
+    assert_eq!(lines(&cards[3])[1..], about);
+
+    let edit = |lab: &mut Lab, body: &str| {
+        let id = cards[0].id;
+        let revision = lab.app.state.proposal(id).unwrap().revision;
+        let body = body.to_owned();
+        let edit = Command::Edit { id, revision, body };
+        assert!(lab.app.change(|s| s.command(edit)));
+        lab.app.state.proposal(id).unwrap().clone()
+    };
+    assert_eq!(lines(&edit(&mut lab, "me"))[1..], about);
+    let card = edit(&mut lab, &format!("jira:user:{sam}"));
+    assert_eq!(lines(&card)[1..], with("Sam Patel"));
+    lab.decide(&card, true);
+    lab.settle(|_| None);
+    let sent = seen.lock().unwrap()[0].1["payload"]["assignee"].clone();
+    assert_eq!(sent, format!("jira:user:{sam}"));
+}
+
+/// The JSON of a bridge's own kind can name a second item. You can take that one back as well.
+#[test]
+fn a_countdown_ends_when_an_item_in_its_json_is_unlinked() {
+    if !child("items::a_countdown_ends_when_an_item_in_its_json_is_unlinked") {
+        return;
+    }
+    let mut lab = Lab::new(World::review());
+    let nothing = |_: &p::RequestCall| Answered::events(vec![]);
+    let (echo, seen) = lab.join(Source::Sentry, Mock(Default::default()), nothing);
+    let row = |id: &str| {
+        let place = json!({"text":"Mark this","location":{"ref":"echo:room:1","label":"Room"}});
+        occurrence(id, "message.channel", id, place)
+    };
+    lab.push(echo, vec![row("echo:msg:1"), row("echo:msg:2")]);
+    let (one, two) = (lab.link("echo:msg:1"), lab.link("echo:msg:2"));
+    lab.permit(echo, "x.echo.mark", Policy::Countdown(30));
+    let stream = lab.stream;
+    let countdown = |lab: &mut Lab, meanwhile: Option<Command>| {
+        let mark = Action {
+            event: one,
+            kind: "x.echo.mark".into(),
+            body: json!({"name":"echo:msg:2"}).to_string(),
+            ..Default::default()
+        };
+        lab.app
+            .change(|s| s.suggest_action(stream, mark, false, false));
+        let p = lab.app.state.proposals.last().unwrap();
+        assert!(matches!(p.status, Status::Countdown(_)), "{p:?}");
+        let id = p.id;
+        if let Some(command) = meanwhile {
+            assert!(lab.app.change(|s| s.command(command)));
+        }
+        let row = |s: &mut State| s.proposals.iter().position(|p| p.id == id).unwrap();
+        lab.app.change(|s| {
+            let i = row(s);
+            s.proposals[i].status = Status::Countdown(now());
+            Ok(())
+        });
+        lab.settle(|_| None);
+        lab.app.state.proposal(id).unwrap().clone()
+    };
+    let unlink = Command::Link {
+        event: two,
+        revision: lab.event("echo:msg:2").revision,
+        remove: Some(stream),
+        add: None,
+    };
+    let p = countdown(&mut lab, Some(unlink));
+    assert_ne!(p.status, Status::Sent);
+    assert_eq!(p.note, "Event is no longer linked");
+    assert_eq!(seen.lock().unwrap().len(), 0);
+    // With both of them in the workstream the permission is enough.
+    lab.link("echo:msg:2");
+    let p = countdown(&mut lab, None);
+    assert_eq!(p.status, Status::Sent, "{}", p.note);
+    assert_eq!(
+        seen.lock().unwrap()[0].1["payload"],
+        json!({"name":"echo:msg:2"})
+    );
+}
+
+/// What you write into the JSON yourself can be sent after your approval, like anything else.
+#[test]
+fn a_card_follows_the_json_that_you_write() {
+    if !child("items::a_card_follows_the_json_that_you_write") {
+        return;
+    }
+    let mut lab = Lab::new(World::review());
+    let nothing = |_: &p::RequestCall| Answered::events(vec![]);
+    let (echo, seen) = lab.join(Source::Sentry, Mock(Default::default()), nothing);
+    let place = json!({"text":"Mark this","location":{"ref":"echo:room:1","label":"Room"}});
+    let row = occurrence("echo:msg:1", "message.channel", "echo:msg:1", place);
+    lab.push(echo, vec![row]);
+    let event = lab.link("echo:msg:1");
+    lab.plan(&format!(
+        r##"note("draft", draft({echo}, "x.echo.mark", event={event}, body=json.dumps(dict(name="echo:msg:1"))))"##
+    ));
+    lab.say("Mark it");
+    let cards = lab.settle(|_| None);
+    assert_eq!(cards.len(), 1, "{}", lab.last("draft"));
+    assert_eq!(cards[0].note, "");
+    let id = cards[0].id;
+    let outside = "Not linked to this workstream.";
+    for (name, note) in [
+        ("echo:msg:7", outside),
+        ("echo:msg:1", ""),
+        ("echo:msg:8", outside),
+    ] {
+        let edit = Command::Edit {
+            id,
+            revision: lab.app.state.proposal(id).unwrap().revision,
+            body: json!({"name":name}).to_string(),
+        };
+        assert!(lab.app.change(|s| s.command(edit)));
+        assert_eq!(lab.app.state.proposal(id).unwrap().note, note, "{name}");
+    }
+    let card = lab.app.state.proposal(id).unwrap().clone();
+    lab.decide(&card, true);
+    lab.settle(|_| None);
+    let sent = seen.lock().unwrap()[0].1["payload"].clone();
+    assert_eq!(sent, json!({"name":"echo:msg:8"}));
+}

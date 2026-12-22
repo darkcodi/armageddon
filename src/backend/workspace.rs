@@ -445,17 +445,18 @@ impl State {
                 let revised = text(&body, 16_384)?;
                 if p.payload["binding"].is_object() {
                     let mut draft = p.clone();
-                    draft.body = revised.clone();
-                    let binding = self.bridge_binding(&draft)?;
-                    let updated = self
-                        .proposals
-                        .iter_mut()
-                        .find(|p| p.id == id)
-                        .ok_or("Missing proposal")?;
-                    updated.payload["binding"] = binding;
-                    updated.body = revised;
-                    updated.revision += 1;
-                    updated.status = Status::Pending;
+                    let again = p.body == revised && p.note.ends_with(bridges::SENT_BEFORE);
+                    draft.body = revised;
+                    let c = self.carrier(&draft).and_then(|id| self.connection(id));
+                    let c = c.ok_or("Missing connection")?;
+                    draft.payload["binding"] = self.bridge_binding(&draft)?;
+                    draft.target = self.target_text(c, &draft);
+                    draft.outside = self.outside(&draft, c);
+                    draft.note = bridges::note(draft.outside, &draft.note, again);
+                    draft.revision += 1;
+                    draft.status = Status::Pending;
+                    let row = self.proposals.iter_mut().find(|p| p.id == id);
+                    *row.ok_or("Missing proposal")? = draft;
                     return Ok(());
                 }
                 p.body = revised;

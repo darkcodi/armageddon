@@ -11,6 +11,11 @@ publish = false
 license = "MIT"
 
 [workspace.dependencies]
+armageddon-agents = { version = "=0.4.0", path = "crates/agents" }
+rustix = { version = "=1.1.6", default-features = false, features = ["std", "fs"] }
+tracing = { version = "=0.1.45", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "=0.3.24", default-features = false, features = ["fmt", "registry", "std"] }
+uuid = { version = "=1.29.3", features = ["v4"] }
 getrandom = "=0.4.4"
 jsonschema-regex = "=0.66.1"
 jsonschema-value = "=0.66.1"
@@ -60,6 +65,8 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+clap = { version = "=4.6.10", default-features = false, features = ["std", "derive", "error-context"] }
+armageddon-agents.workspace = true
 jsonschema-regex.workspace = true
 jsonschema-value.workspace = true
 regex-automata.workspace = true
@@ -79,7 +86,7 @@ axum.workspace = true
 flate2.workspace = true
 jiff.workspace = true
 base64.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "sync", "net", "time", "macros", "process"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "net", "time", "macros", "process", "signal"] }
 hyper.workspace = true
 hyper-util.workspace = true
 chrono = "=0.4.45"

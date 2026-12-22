@@ -57,6 +57,7 @@ pub fn generate() -> Result<(), Box<dyn std::error::Error>> {
         let mut textures = HashMap::new();
         for (name, screen) in [
             ("workstream", Chat(checkout)),
+            ("workstream-settings", Workspace(checkout)),
             ("sorting-hat", Chat(0)),
             ("sdk-release", Chat(sdk)),
             ("proposals", Queue),

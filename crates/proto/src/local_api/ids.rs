@@ -128,3 +128,10 @@ impl ModelName {
 
 /// Where a page ends: given back as `before` for the next one. Opaque to the client.
 pub type Cursor = crate::ids::OpaqueId;
+
+checked_string! {
+    /// A plain-English guideline: `gl_` and a ULID.
+    pub struct GuidelineId;
+    check = |value| check_prefixed_ulid(value, "guideline id", "gl_");
+    schema = {"type": "string", "pattern": "^gl_[A-Za-z0-9]{26}$"};
+}

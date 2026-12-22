@@ -302,6 +302,7 @@ fn approval_is_checked_again_after_policy_and_connection_changes() {
 fn stale_guideline_cannot_overwrite_a_newer_edit() {
     let mut s = State::default();
     s.command(Command::Guideline {
+        sorting: None,
         id: 0,
         revision: 0,
         text: Some("Original".into()),
@@ -314,6 +315,7 @@ fn stale_guideline_cannot_overwrite_a_newer_edit() {
         ..Default::default()
     });
     s.command(Command::Guideline {
+        sorting: None,
         id: 1,
         revision: 1,
         text: Some("Manual".into()),
@@ -406,8 +408,9 @@ fn live_coordinator_scans_slack_and_recovers_after_close() {
         "single",
         r#"#!/usr/bin/env python3
 import json, sys
-assert json.load(sys.stdin)["role"] == "Lead"
+assert json.loads(json.loads(sys.stdin.readline())["message"]["content"].splitlines()[-2])["role"] == "Lead"
 sid = sys.argv[sys.argv.index("--resume" if "--resume" in sys.argv else "--session-id")+1]
+print(json.dumps(dict(type="system", subtype="init", session_id=sid)),flush=True)
 out = dict(text="Verified",actions=[],reads=[],updates=[],guidelines=[],tasks=[],withdrawals=[],archive=False)
 print(json.dumps(dict(type="result",subtype="success",is_error=False,session_id=sid,structured_output=out)))
 "#,
@@ -492,7 +495,10 @@ fn in_slack_fixture(test: &str, scenario: &str, agent: &str) -> bool {
     let mock = r####"#!/usr/bin/env python3
 import json, os, pathlib, sys, time
 home = pathlib.Path.home()
-if sys.argv[1] != "-p":
+if "--version" in sys.argv:
+    print("2.1.354 (Claude Code)")
+    sys.exit()
+if sys.argv[1] != "-p" or "--input-format" in sys.argv or "--json-schema" in sys.argv:
     os.execv(home/"agent", ["agent", *sys.argv[1:]])
 scenario = "SCENARIO"
 if scenario == "slow":
@@ -560,12 +566,21 @@ fn lead_sessions_survive_reopen_and_only_replace_missing_transcripts() {
         r#"#!/usr/bin/env python3
 import json, os, pathlib, sys, uuid
 args=sys.argv
-data=json.load(sys.stdin)
+message=json.loads(sys.stdin.readline())["message"]["content"]
+if message=="/compact":
+    sid=args[args.index("--resume")+1]
+    assert pathlib.Path("transcript").read_text()==sid
+    print(json.dumps(dict(type="system",subtype="init",session_id=sid)))
+    print(json.dumps(dict(type="system",subtype="compact_boundary",session_id=sid)))
+    print(json.dumps(dict(type="result",subtype="success",session_id=sid,is_error=False)))
+    sys.exit(0)
+data=json.loads(message.splitlines()[-2])
 task=data["task"]
+assert task!="/compact"
 assert data["role"]=="Lead" and "--no-session-persistence" not in args
 assert args[args.index("--autocompact")+1]=="auto"
 assert float(args[args.index("--max-budget-usd")+1])==1
-assert "--safe-mode" in args and "--restricted" in args
+assert "--strict-mcp-config" in args and "--permission-prompt-tool" in args and "--input-format" in args
 cwd=pathlib.Path.cwd()
 assert cwd.name==str(data["stream"]) and str(cwd)!=os.environ["TMPDIR"]
 record=cwd/"transcript"
@@ -590,6 +605,7 @@ else:
     else:
         assert task in ("first","other") and history==[task]
     record.write_text(sid)
+print(json.dumps(dict(type="system",subtype="init",session_id=record.read_text())))
 print(json.dumps(dict(type="system",subtype="compact_boundary",session_id=sid)))
 out=dict(text="answered "+task,actions=[],reads=[],updates=[],guidelines=[],tasks=[],withdrawals=[],archive=False)
 print(json.dumps(dict(type="result",subtype="success",is_error=False,session_id=sid,structured_output=out)))
@@ -643,6 +659,7 @@ print(json.dumps(dict(type="result",subtype="success",is_error=False,session_id=
     let second = send("second", "Completed");
     assert_eq!(second.id, first.id);
     assert!(second.through > first.through);
+    assert_eq!(send("/compact", "Completed"), second);
     assert_eq!(send("mismatch", "Failed"), second);
     let replacement = send("missing", "Completed");
     assert_ne!(replacement.id, first.id);
@@ -656,19 +673,23 @@ fn end_to_end_with_isolated_executables() {
         "single",
         r#"#!/bin/sh
 set -eu
-input=$(cat)
+case " $* " in
+  *" --input-format "*) input=$(python3 -c 'import json,sys; print(json.loads(sys.stdin.readline())["message"]["content"].splitlines()[-2])') ;;
+  *) input=$(cat) ;;
+esac
 sid=
 stateless=false
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --no-session-persistence) stateless=true ;;
-    --session-id) test ! -e "$HOME/lead"; sid=$2; echo "$sid" > "$HOME/lead" ;;
+    --session-id) sid=$2; case "$input" in *'"role":"Lead"'*) test ! -e "$HOME/lead"; echo "$sid" > "$HOME/lead" ;; esac ;;
     --resume) sid=$2; test "$sid" = "$(cat "$HOME/lead")" ;;
   esac
   shift
 done
 case "$input" in
-  *'"role":"Lead"'*) test -n "$sid" && test "$stateless" = false || exit 1 ;;
+  *'"role":"Lead"'*|*'"role":"Subagent"'*) test -n "$sid" && test "$stateless" = false || exit 1
+    printf '{"type":"system","subtype":"init","session_id":"%s"}\n' "$sid" ;;
   *) test -z "$sid" && test "$stateless" = true || exit 1 ;;
 esac
 case "$input" in
@@ -1186,8 +1207,9 @@ fn sorting_hat_workflow_with_slack() {
         "group",
         r#"#!/usr/bin/env python3
 import json, sys
-data = json.load(sys.stdin)
+data = json.loads(json.loads(sys.stdin.readline())["message"]["content"].splitlines()[-2]) if "--input-format" in sys.argv else json.load(sys.stdin)
 if data["role"] == "Lead":
+    print(json.dumps(dict(type="system",subtype="init",session_id=sys.argv[sys.argv.index("--session-id")+1])),flush=True)
     sid = sys.argv[sys.argv.index("--session-id")+1]
     out = dict(text="Merged",actions=[],reads=[],updates=[],guidelines=[],tasks=[],withdrawals=[],archive=False)
     print(json.dumps(dict(type="result",subtype="success",is_error=False,session_id=sid,structured_output=out)))
@@ -1547,4 +1569,314 @@ fn upgrading_legacy_delegates_preserves_approvals_and_retry_capabilities() {
         assert_eq!(s.input(retry).capability, expected);
         assert!(s.needs_consent(retry));
     }
+}
+
+#[test]
+fn session_permissions_and_live_folders() {
+    const TEST: &str = "backend::tests::session_permissions_and_live_folders";
+    if !isolated_cli(
+        TEST,
+        r#"#!/usr/bin/env python3
+import json,os,sys,pathlib,subprocess
+args=sys.argv
+def arg(key):return args[args.index(key)+1]
+def send(**r):print(json.dumps(r),flush=True)
+sid=arg("--session-id")
+assert arg("--model")=="sonnet"
+data=json.loads(json.loads(sys.stdin.readline())["message"]["content"].splitlines()[-2])
+folder=pathlib.Path(data["write_folders"][0])
+assert folder.is_dir() and folder!=pathlib.Path.cwd() and len(data["write_folders"])==2
+assert "WebFetch" not in arg("--tools") and "Edit" in arg("--tools")
+settings=json.loads(pathlib.Path(arg("--settings")).read_text()) if not arg("--settings").startswith("{") else json.loads(arg("--settings"))
+assert "Edit" in settings["permissions"]["ask"]
+config=json.loads(pathlib.Path(arg("--mcp-config")).read_text())["mcpServers"]
+assert set(config)=={"armageddon","example"} and config["example"]["type"]=="http"
+server=config["armageddon"]
+# Run an authenticated relay with the real parent/child relationship.
+relay=subprocess.Popen([sys.executable,"-c",'''
+import sys,socket,os
+s=socket.socket(socket.AF_UNIX)
+s.connect(sys.argv[1])
+s.sendall((os.environ["RUN_SECRET"]+"\\n").encode())
+stream=s.makefile('rb')
+for line in sys.stdin:
+ s.sendall(line.encode())
+ print(stream.readline().decode(),end='',flush=True)
+''',server["args"][-1]],env={"RUN_SECRET":next(iter(server["env"].values()))},stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
+def rpc(i,method,**params):
+ print(json.dumps(dict(jsonrpc="2.0",id=i,method=method,params=params)),file=relay.stdin,flush=True)
+ return json.loads(relay.stdout.readline())["result"]
+rpc(1,"initialize",protocolVersion="2025-03-26",capabilities={},clientInfo={"name":"mock","version":"1"})
+assert "spawn_subagent" in [x["name"] for x in rpc(2,"tools/list")["tools"]]
+for n in [3,4]:
+ assert not rpc(n,"tools/call",name="workstream_note",arguments=dict(workstream=data["workstream"],text="From MCP")).get("isError")
+send(type="system",subtype="init",session_id=sid,model="test-model")
+def call(n,path):
+ send(type="control_request",request_id=str(n),request=dict(subtype="can_use_tool",tool_name="Edit",tool_use_id=str(n),input=dict(file_path=str(path),old_string="before",new_string="after")))
+ return json.loads(sys.stdin.readline())["response"]["response"]["behavior"]
+assert call(1,folder.parent/"outside")=="deny"
+assert call(2,folder/"real file")=="allow"
+assert call(3,folder/"real file")=="deny"
+send(type="result",subtype="success",session_id=sid,is_error=False,result="Finished",total_cost_usd=0.02,usage={"output_tokens":42})
+relay.stdin.close()
+relay.wait()
+"#,
+        "",
+    ) {
+        return;
+    }
+    let base = tempfile::tempdir().unwrap();
+    let folder = base.path().join("no git");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("real file"), "before").unwrap();
+    let other = base.path().join("other");
+    std::fs::create_dir(&other).unwrap();
+    std::fs::write(crate::runtime::cli::config_file().unwrap(),r#"{"mcpServers":{"example":{"type":"http","url":"https://example.invalid/mcp"},"excluded":{"command":"never"}}}"#).unwrap();
+    let (backend, _) = Backend::open(Context::default(), &base.path().join("data")).unwrap();
+    let submit = |c| assert!(backend.submit(c).is_ok());
+    submit(Command::Create {
+        name: "Live".into(),
+        first: String::new(),
+    });
+    let mut settings = Settings::default();
+    settings.tools.insert("Edit".into(), Policy::Ask);
+    settings.tools.insert("mcp:example".into(), Policy::Ask);
+    settings.tools.insert("WebFetch".into(), Policy::Always);
+    settings.models.insert("Lead".into(), "sonnet".into());
+    submit(Command::Configure(settings));
+    submit(Command::Override(1, "WebFetch".into(), Some(Policy::Never)));
+    for f in [&folder, &other] {
+        submit(Command::Grant(1, f.display().to_string(), true));
+    }
+    submit(Command::Send {
+        stream: 1,
+        text: "Inspect".into(),
+        events: vec![],
+    });
+    for approve in [true, false] {
+        let view = wait_for(&backend, |s| {
+            s.proposals.iter().any(|p| p.status == Status::Pending)
+                || s.tasks.iter().any(|t| terminal(&t.status))
+        });
+        let p = view
+            .proposals
+            .last()
+            .unwrap_or_else(|| panic!("{}", view.notice));
+        assert!(matches!(p.change, Change::Permission(_)) && p.body.contains("real file"));
+        submit(Command::Decide {
+            id: p.id,
+            revision: p.revision,
+            approve,
+        });
+    }
+    let done = wait_for(&backend, |s| terminal(&s.tasks[0].status));
+    assert_eq!(done.tasks[0].result, "Finished");
+    assert_eq!(done.tasks[0].cost, Some(0.02));
+    assert_eq!(done.tasks[0].usage.as_ref().unwrap().output_tokens, 42);
+    assert_eq!(
+        done.messages
+            .iter()
+            .filter(|m| m.text == "From MCP")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn failed_and_retried_children_each_wake_once() {
+    let mut s = seeded();
+    let parent = s.queue(1, "Lead", "Investigate".into(), vec![]).clone();
+    let child = s
+        .delegate(
+            &parent,
+            "Research".into(),
+            "Check".into(),
+            armageddon_agents::SubagentCapability::ReadOnly,
+            None,
+        )
+        .unwrap();
+    s.complete(child, Err("No connection".into()));
+    assert_eq!(s.tasks.len(), 2);
+    s.complete(
+        parent.id,
+        Ok(agents::Turn {
+            output: AgentOutput::default(),
+            patch: None,
+            allowed: Default::default(),
+        }),
+    );
+    assert_eq!(s.tasks.len(), 3);
+    let wake = s.tasks[2].id;
+    s.complete(wake, Err("No answer".into()));
+    s.command(Command::Retry(child)).unwrap();
+    let retry = s.tasks.last().unwrap().id;
+    s.complete(retry, Err("No connection".into()));
+    s.report_children();
+    assert_eq!(s.tasks.len(), 5);
+    assert_eq!(s.tasks.last().unwrap().parent, Some(parent.id));
+}
+
+#[test]
+fn daily_caps_count_pending_runs_and_scope_usage() {
+    let mut s = seeded();
+    s.settings.limits.insert("Daily".into(), 1.5);
+    s.settings.limits.insert("Lead daily".into(), 1.2);
+    let first = s.queue(1, "Lead", "First".into(), vec![]);
+    first.started = Some(100000);
+    first.reserved = 1.;
+    let lead = s.queue(2, "Lead", "Second".into(), vec![]).clone();
+    let child = s.queue(1, "Subagent", "Review".into(), vec![]).clone();
+    assert!((s.available(&lead, 100000).unwrap() - 0.2).abs() < 1e-6);
+    assert_eq!(s.available(&child, 100000), Some(0.5));
+    s.tasks[0].cost = Some(0.5);
+    assert_eq!(s.available(&child, 100000), Some(1.));
+    s.tasks[0].cost = Some(1.5);
+    assert_eq!(s.available(&child, 100000), None);
+    assert_eq!(s.available(&child, 200000), Some(1.));
+}
+
+#[test]
+fn subagent_followup_preserves_session_and_revocation_stops_only_that_stream() {
+    let mut s = seeded();
+    let child = s.queue(1, "Subagent", "Inspect folder".into(), vec![]);
+    child.session = Some(LeadSession {
+        id: uuid::Uuid::new_v4(),
+        through: 2,
+    });
+    child.status = "Completed".into();
+    child.question = Some("Which folder?".into());
+    let id = child.id;
+    s.command(Command::Continue(id, "The first".into()))
+        .unwrap();
+    assert_eq!(s.tasks[0].session, s.tasks[1].session);
+    assert!(s.tasks[0].question.is_none());
+    assert!(
+        s.command(Command::Continue(id, "Duplicate".into()))
+            .is_err()
+    );
+    s.tasks[1].status = "Running".into();
+    s.queue(2, "Lead", "Other".into(), vec![]).status = "Running".into();
+    s.command(Command::Override(1, "Bash".into(), Some(Policy::Never)))
+        .unwrap();
+    assert_eq!(s.tasks[1].status, "Stopped");
+    assert_eq!(s.tasks[2].status, "Running");
+}
+
+#[test]
+fn permission_is_not_an_editable_or_replayable_action() {
+    let mut s = seeded();
+    let id = s.queue(1, "Lead", "Inspect".into(), vec![]).id;
+    s.tasks[0].status = "Running".into();
+    let p = s.propose(Proposal {
+        stream: 1,
+        change: Change::Permission(id),
+        body: "exact arguments".into(),
+        ..Default::default()
+    });
+    assert!(
+        s.command(Command::Edit {
+            id: p,
+            revision: 1,
+            body: "other arguments".into()
+        })
+        .is_err()
+    );
+    s.recover();
+    assert_eq!(s.proposal(p).unwrap().status, Status::Superseded);
+    assert!(s.decide(p, 1, true).is_err());
+}
+
+#[test]
+fn scoped_guidance_is_only_sent_to_the_matching_agent() {
+    let mut s = seeded();
+    for sorting in [Some(true), Some(false), None] {
+        s.command(Command::Guideline {
+            sorting,
+            id: 0,
+            revision: 0,
+            text: Some(format!("Scope {sorting:?}")),
+        })
+        .unwrap();
+    }
+    for role in ["Lead", "Subagent", "Sort", "Hat"] {
+        let input = s.input(&Task {
+            role: role.into(),
+            stream: 1,
+            ..Default::default()
+        });
+        assert_eq!(input.guidelines.len(), 2);
+        assert!(input.guidelines.iter().all(|g| {
+            g.sorting
+                .is_none_or(|v| v == matches!(role, "Sort" | "Hat"))
+        }));
+    }
+}
+
+#[test]
+fn late_bridge_results_resume_the_requesting_child_in_full() {
+    let mut s = seeded();
+    let child = s.queue(1, "Subagent", "Check a thread".into(), vec![]);
+    child.status = "Completed".into();
+    child.session = Some(LeadSession {
+        id: uuid::Uuid::new_v4(),
+        through: 3,
+    });
+    let id = child.id;
+    for n in 1..=5 {
+        let p = s.propose(Proposal {
+            requester: Some(id),
+            change: Change::Read("thread".into()),
+            stream: 1,
+            status: Status::Sending,
+            ..Default::default()
+        });
+        let body = format!("{} {n}", "detail ".repeat(1000));
+        s.dispatched(p, Ok(body.clone()));
+        let last = s.tasks.last().unwrap();
+        assert_eq!(last.role, "Subagent");
+        assert_eq!(last.session, s.tasks[0].session);
+        assert_eq!(s.input(last).bridge_reply, Some(body));
+    }
+}
+
+#[test]
+fn workstream_grant_never_reinterprets_a_legacy_selection() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().canonicalize().unwrap().display().to_string();
+    let mut s = seeded();
+    s.streams[0].folder = path.clone();
+    s.streams[0].files = vec!["old.rs".into()];
+    s.recover();
+    assert!(s.streams[0].folders.is_empty());
+    s.command(Command::Grant(1, path.clone(), true)).unwrap();
+    assert_eq!(s.streams[0].folders, std::slice::from_ref(&path));
+    s.command(Command::Grant(1, path, false)).unwrap();
+    assert!(s.streams[0].folders.is_empty());
+    assert_eq!(s.streams[0].files, ["old.rs"]);
+}
+
+#[test]
+fn only_the_user_can_compact_a_saved_session() {
+    let mut s = seeded();
+    let cmd = || Command::Send {
+        stream: 1,
+        text: "/compact".into(),
+        events: vec![],
+    };
+    assert!(s.command(cmd()).is_err());
+    let session = LeadSession {
+        id: uuid::Uuid::new_v4(),
+        through: 12,
+    };
+    s.streams[0].lead_session = Some(session.clone());
+    let child = s.queue(1, "Subagent", "/compact".into(), vec![]);
+    assert!(!child.compact);
+    child.session = Some(session);
+    child.status = "Completed".into();
+    let id = child.id;
+    s.command(Command::Continue(id, "/compact".into())).unwrap();
+    assert!(s.tasks.last().unwrap().compact);
+    assert!(s.tasks.last().unwrap().reported);
+    s.command(cmd()).unwrap();
+    assert!(s.tasks.last().unwrap().compact);
 }

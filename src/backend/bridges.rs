@@ -419,6 +419,18 @@ impl State {
             .ok_or("Tool access revoked".into());
         }
         if matches!(p.change, Change::Push) {
+            if let Some(a) = p.payload.get("commit_request") {
+                return self
+                    .stream(p.stream)
+                    .filter(|w| {
+                        !w.archived
+                            && w.folders
+                                .iter()
+                                .any(|f| Some(f.as_str()) == a["folder"].as_str())
+                    })
+                    .map(|_| ())
+                    .ok_or("Folder access revoked".into());
+            }
             if code::adds_files(p) && self.settings.tools.get("Write") != Some(&Policy::Ask) {
                 return Err("Adding files is disabled".into());
             }

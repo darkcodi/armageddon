@@ -441,6 +441,9 @@ impl ToolCall {
             | Self::BridgePropose { .. }
             | Self::ProposeSubagent { .. }
             | Self::ProposePlaybook { .. }
+            | Self::ProposeGuideline { .. }
+            | Self::ProposeArchiveWorkstream { .. }
+            | Self::ProposeUnlinkEvents { .. }
             | Self::ProposePromise { .. } => {}
         }
     }

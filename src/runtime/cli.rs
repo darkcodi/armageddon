@@ -7,14 +7,14 @@ use std::{
     process::Command,
 };
 
-fn home() -> Result<PathBuf, String> {
+pub(crate) fn home() -> Result<PathBuf, String> {
     env::var_os("HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .ok_or_else(|| "Claude Code needs an absolute HOME directory.".into())
 }
 
-fn profile() -> Result<Option<PathBuf>, String> {
+pub(crate) fn profile() -> Result<Option<PathBuf>, String> {
     let dir = env::var_os("CLAUDE_CONFIG_DIR")
         .filter(|d| !d.is_empty())
         .map(PathBuf::from);

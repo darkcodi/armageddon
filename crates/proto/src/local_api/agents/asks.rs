@@ -183,6 +183,9 @@ pub enum AlwaysAllow {
     Write,
     /// Requests of this kind to this bridge, whatever their params.
     BridgeRequest { bridge: BridgeId, kind: RequestKind },
+    /// One configured optional built-in or external MCP tool (`WebSearch`, `WebFetch`,
+    /// `mcp__<server>__<tool>`).
+    Tool { tool: String },
 }
 
 /// A question the agent asks (`ask_user`). Answered with a [`QuestionAnswer`]: a choice, or

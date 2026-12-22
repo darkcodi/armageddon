@@ -4,6 +4,7 @@ pub(crate) mod cli;
 mod files;
 pub(crate) use files::grant as file_grant;
 mod process;
+pub(crate) use process::MISSING_SESSION;
 pub(crate) use process::{Managed, nonblocking, pending, pump};
 
 use crate::domain::{AgentInput, AgentOutput, Id, LeadSession, Policy, SubagentCapability};
@@ -203,7 +204,7 @@ fn array(item: Value) -> Value {
     json!({"type":"array","items":item})
 }
 
-fn contract(input: &AgentInput) -> (String, Value) {
+pub(crate) fn contract(input: &AgentInput) -> (String, Value) {
     let role = input.role.as_str();
     let string = json!({"type":"string"});
     let id = json!({"type":"integer"});
@@ -300,7 +301,7 @@ fn bound_log_wake(payload: &mut Value) -> Result<(), String> {
     Ok(())
 }
 
-fn context(
+pub(crate) fn context(
     input: &AgentInput,
     resume_after: Option<Id>,
     root: Option<&Path>,
@@ -579,7 +580,11 @@ fn validate_routing(
     Ok(())
 }
 
-fn validate(reply: Value, schema: &Value, input: &AgentInput) -> Result<AgentOutput, String> {
+pub(crate) fn validate(
+    reply: Value,
+    schema: &Value,
+    input: &AgentInput,
+) -> Result<AgentOutput, String> {
     if !conforms(&reply, schema) {
         return Err(BAD_REPLY.into());
     }

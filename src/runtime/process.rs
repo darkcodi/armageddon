@@ -19,7 +19,7 @@ const MAX_OUTPUT: usize = 4 * 1024 * 1024;
 const IO_ERROR: &str = "Lost communication with Claude Code. Check the installation and retry.";
 const FAILED: &str = "Claude Code failed. Check your Claude login, CLI version and usage limits.";
 const INVALID: &str = "Claude Code returned an invalid or incomplete result. Retry this turn.";
-pub(super) const MISSING_SESSION: &str = "Claude Code could not find the Lead transcript.";
+pub(crate) const MISSING_SESSION: &str = "Claude Code could not find the Lead transcript.";
 
 /// Use only for a child started with CommandExt::process_group(0).
 pub(crate) struct Managed(pub(crate) Child);

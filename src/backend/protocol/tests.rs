@@ -91,6 +91,7 @@ fn engine(dir: &std::path::Path) -> (Engine, Receiver<Update>, Env) {
         view: Arc::default(),
         ctx: Context::default(),
         jobs: HashMap::new(),
+        permissions: HashMap::new(),
         sort_retry: 0,
         last_tick: now(),
         halted: false,

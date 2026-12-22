@@ -16,7 +16,7 @@ use std::{
 
 const REPO: &str = "Select a local Git checkout with a named branch and a regular .git directory.";
 const ORIGIN: &str =
-    "Use a single SSH origin such as git@example.com:group/repo.git without a separate push URL.";
+    "Use a single SSH or HTTPS origin without embedded credentials or a separate push URL.";
 const GIT: &str =
     "Cannot read Git objects. Check Git is installed and select tracked text files at HEAD.";
 const STALE: &str = "The repository or reviewed change no longer matches. Request a new review.";
@@ -51,6 +51,13 @@ fn ssh_origin(url: &str) -> bool {
     })
 }
 
+fn https_origin(s: &str) -> bool {
+    s.strip_prefix("https://")
+        .and_then(|v| v.split_once('/'))
+        .is_some_and(|(host, path)| {
+            host.contains('.') && valid_path(path) && ssh_origin(&format!("git@{host}:{path}"))
+        })
+}
 fn read(path: &Path, limit: u64) -> Result<String, String> {
     let file = fs::OpenOptions::new()
         .read(true)
@@ -198,7 +205,9 @@ impl<'a> Repository<'a> {
             if let Some((key, value)) = record.split_once('\n') {
                 match key {
                     "remote.origin.pushurl" => return Err(ORIGIN.into()),
-                    "remote.origin.url" if url.is_none() && ssh_origin(value) => {
+                    "remote.origin.url"
+                        if url.is_none() && (ssh_origin(value) || https_origin(value)) =>
+                    {
                         url = Some(value.to_owned())
                     }
                     "remote.origin.url" => return Err(ORIGIN.into()),
@@ -456,6 +465,64 @@ pub(super) fn propose(
     Repository::open(w, cancel)?.review(w, base, edits, now())
 }
 
+type Commit = armageddon_agents::mcp::catalogue::ProposeGitPush;
+
+pub(super) fn review_commit(a: &Commit) -> Result<Proposal, String> {
+    let cancel = AtomicBool::new(false);
+    let repo = Repository::open(
+        &Workspace {
+            folder: a.folder.clone(),
+            ..Default::default()
+        },
+        &cancel,
+    )?;
+    let base = a
+        .base
+        .as_deref()
+        .filter(|b| valid_sha(b))
+        .ok_or("Supply the exact remote base commit")?;
+    if repo.origin()? != a.remote || repo.branch != a.branch || repo.sha != a.new || base == a.new {
+        return Err(STALE.into());
+    }
+    repo.run(&["merge-base", "--is-ancestor", base, &a.new], "", 1024)?;
+    let log = repo.run(
+        &[
+            "log",
+            "--no-show-signature",
+            "--format=%H %an <%ae> %cn <%ce>%n%B",
+            &format!("{base}..{}", a.new),
+            "--",
+        ],
+        "",
+        131072,
+    )?;
+    let diff = repo.run(
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--binary",
+            base,
+            &a.new,
+            "--",
+        ],
+        "",
+        1024 * 1024,
+    )?;
+    if log.is_empty() || diff.is_empty() {
+        return Err(STALE.into());
+    }
+    Ok(Proposal {
+        change: Change::Push,
+        target: format!("{} · {} · {base} → {}", a.remote, a.branch, a.new),
+        body: format!("{}\n{log}", a.why_now),
+        original: diff,
+        payload: serde_json::json!({"commit_request":a}),
+        ..Default::default()
+    })
+}
+
 pub(super) fn execute(w: &Workspace, p: &Proposal, cancel: &AtomicBool) -> Result<String, String> {
     if w.id != p.stream
         || p.status != Status::Sending
@@ -464,15 +531,57 @@ pub(super) fn execute(w: &Workspace, p: &Proposal, cancel: &AtomicBool) -> Resul
     {
         return Err(STALE.into());
     }
-    let review: Review = serde_json::from_value(p.payload.clone()).map_err(|_| STALE)?;
-    let repo = Repository::open(w, cancel)?;
-    let rebuilt = repo.review(w, &review.base, review.edits, review.created)?;
+    let (repo, origin, branch, base, commit, rebuilt) =
+        if let Some(value) = p.payload.get("commit_request") {
+            let a: Commit = serde_json::from_value(value.clone()).map_err(|_| STALE)?;
+            if !w.folders.contains(&a.folder) {
+                return Err(STALE.into());
+            }
+            let rebuilt = review_commit(&a)?;
+            let repo = Repository::open(
+                &Workspace {
+                    folder: a.folder,
+                    ..Default::default()
+                },
+                cancel,
+            )?;
+            (
+                repo,
+                a.remote,
+                a.branch,
+                a.base.ok_or(STALE)?,
+                a.new,
+                rebuilt,
+            )
+        } else {
+            let review: Review = serde_json::from_value(p.payload.clone()).map_err(|_| STALE)?;
+            let repo = Repository::open(w, cancel)?;
+            let rebuilt = repo.review(w, &review.base, review.edits, review.created)?;
+            (
+                repo,
+                review.origin,
+                review.branch,
+                review.base,
+                review.commit,
+                rebuilt,
+            )
+        };
     if rebuilt.payload != p.payload
         || rebuilt.target != p.target
         || rebuilt.original != p.original
         || rebuilt.body != p.body
     {
         return Err(STALE.into());
+    }
+    if https_origin(&origin) {
+        let mut cmd = repo.command()?;
+        cmd.env("GIT_ALLOW_PROTOCOL", "https").args([
+            "-c",
+            "http.followRedirects=false",
+            "-c",
+            "credential.helper=",
+        ]);
+        return push(cmd, &origin, &branch, &base, &commit, cancel);
     }
     let socket =
         env::var_os("SSH_AUTH_SOCK").ok_or("Start an SSH agent before approving a Git push.")?;
@@ -484,14 +593,7 @@ pub(super) fn execute(w: &Workspace, p: &Proposal, cancel: &AtomicBool) -> Resul
         .env("GIT_SSH_COMMAND", "/usr/bin/ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes -o IdentityFile=none -o UpdateHostKeys=no -o ForwardAgent=no -o ConnectTimeout=15")
         .env("GIT_SSH_VARIANT", "ssh")
         .env("SSH_ASKPASS_REQUIRE", "never");
-    push(
-        cmd,
-        &review.origin,
-        &review.branch,
-        &review.base,
-        &review.commit,
-        cancel,
-    )
+    push(cmd, &origin, &branch, &base, &commit, cancel)
 }
 
 fn push(
@@ -685,6 +787,41 @@ mod tests {
             ],
         );
         assert_eq!(execute(&w, &p, &NEVER).unwrap_err(), STALE);
+    }
+
+    #[test]
+    fn actual_commit_review_uses_git_objects_and_rejects_changed_head() {
+        let (tmp, w) = checkout();
+        let path = tmp.path();
+        let base = git(path, &["rev-parse", "HEAD"]).trim().to_owned();
+        git(path, &["add", "lib.rs"]);
+        git(path, &["commit", "-m", "Local edit"]);
+        let new = git(path, &["rev-parse", "HEAD"]).trim().to_owned();
+        let a = Commit {
+            folder: w.folder,
+            remote: "git@example.invalid:group/project.git".into(),
+            branch: "topic".into(),
+            base: Some(base),
+            new,
+            author_name: "Test".into(),
+            author_email: "test@example.invalid".into(),
+            committer_name: "Test".into(),
+            committer_email: "test@example.invalid".into(),
+            message: "Local edit".into(),
+            change: None,
+            why_now: "Review".into(),
+        };
+        let draft = review_commit(&a).unwrap();
+        assert_eq!(draft.status, Status::Pending);
+        assert!(https_origin("https://example.invalid/group/project.git"));
+        assert!(!https_origin(
+            "https://token@example.invalid/group/project.git"
+        ));
+        assert!(
+            draft.original.contains("local modifications") && draft.body.contains("Local edit")
+        );
+        git(path, &["commit", "--allow-empty", "-m", "Moved"]);
+        assert!(review_commit(&a).is_err());
     }
 
     #[test]

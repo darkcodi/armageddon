@@ -61,6 +61,7 @@ impl State {
             at: now(),
             status: "Queued".into(),
             result: String::new(),
+            ..Default::default()
         })
     }
     pub(super) fn propose(&mut self, mut p: Proposal) -> Id {
@@ -141,13 +142,23 @@ impl State {
                 }),
         )?;
         let body = text(&body, 32_768)?;
+        let compact = stream != 0 && body == armageddon_agents::host::COMPACT_CMD;
+        if compact
+            && (!events.is_empty()
+                || !self.stream(stream).is_some_and(|w| {
+                    w.lead_session.is_some() && (w.files.is_empty() || !w.folders.is_empty())
+                }))
+        {
+            return Err("Send /compact by itself in a saved live session.".into());
+        }
         self.message(stream, "You", body.clone(), events.clone(), None);
         self.queue(
             stream,
             if stream == 0 { "Hat" } else { "Lead" },
             body,
             events,
-        );
+        )
+        .compact = compact;
         self.drafts.remove(&stream);
         self.draft_events.remove(&stream);
         Ok(())
@@ -175,13 +186,20 @@ impl State {
         }
         Ok(())
     }
-    fn guideline(&mut self, id: Id, revision: u64, value: Option<String>) -> Result<(), String> {
+    fn guideline(
+        &mut self,
+        id: Id,
+        revision: u64,
+        value: Option<String>,
+        sorting: Option<bool>,
+    ) -> Result<(), String> {
         if let Some(v) = &value {
             text(v, 16_384)?;
         }
         if id == 0 {
             let id = self.id();
             self.guidelines.push(Guideline {
+                sorting,
                 id,
                 revision: 1,
                 text: value.ok_or("Missing guideline")?,
@@ -193,6 +211,7 @@ impl State {
                 .find(|g| g.id == id && g.revision == revision)
                 .ok_or("The guideline has changed")?;
             if let Some(v) = value {
+                g.sorting = sorting;
                 g.text = v;
                 g.revision += 1;
             } else {
@@ -247,9 +266,61 @@ impl State {
         }
         Ok(())
     }
+    fn stop_sessions(&mut self, id: Id) {
+        for t in &mut self.tasks {
+            if t.stream == id
+                && matches!(t.role.as_str(), "Lead" | "Subagent")
+                && !terminal(&t.status)
+                && t.status != "Queued"
+            {
+                t.status = "Stopped".into();
+            }
+        }
+    }
+    pub(super) fn delegate(
+        &mut self,
+        parent: &Task,
+        label: String,
+        prompt: String,
+        capability: armageddon_agents::SubagentCapability,
+        model: Option<String>,
+    ) -> Result<Id, String> {
+        current(parent.role == "Lead" && self.active(parent.stream))?;
+        if self.settings.children == 0 {
+            return Err("Subagents are disabled".into());
+        }
+        if self
+            .tasks
+            .iter()
+            .filter(|t| t.parent == Some(parent.id) && !terminal(&t.status))
+            .count()
+            >= 4
+        {
+            return Err("Four subagents already active".into());
+        }
+        let events = if parent.log_wake {
+            self.input(parent).events.iter().map(|e| e.id).collect()
+        } else {
+            parent.events.clone()
+        };
+        let next = self.queue(parent.stream, "Subagent", prompt, events);
+        next.label = label;
+        next.model = model.unwrap_or_default();
+        next.capability = match capability {
+            armageddon_agents::SubagentCapability::WriteFolders => SubagentCapability::WriteFolders,
+            armageddon_agents::SubagentCapability::ReadOnly => SubagentCapability::ReadOnly,
+        };
+        next.parent = Some(parent.id);
+        next.recheck.clone_from(&parent.recheck);
+        Ok(next.id)
+    }
+
     pub(super) fn workspace(&mut self, c: Command) -> Result<(), String> {
         use Command::*;
-        let check_grants = matches!(&c, Folder(..) | Files(..) | Configure(..) | Stop(_));
+        let check_grants = matches!(
+            &c,
+            Grant(..) | Override(..) | Files(..) | Configure(..) | Stop(_)
+        );
         match c {
             Create { name, first } => {
                 let id = self.create(&name)?;
@@ -258,24 +329,61 @@ impl State {
                 }
             }
             Archive(id) => self.archive(id)?,
-            Folder(id, path) => {
-                if !path.is_empty()
-                    && (!std::path::Path::new(&path).is_absolute()
-                        || (!self.demo && !std::path::Path::new(&path).is_dir()))
-                {
-                    return Err("Select an absolute path to a local repository".into());
-                }
+            Grant(id, path, add) => {
+                current(id != 0 && self.active(id))?;
+                let path = if add && !self.demo {
+                    let dir = std::path::Path::new(&path);
+                    if !dir.is_absolute() || !dir.is_dir() || path.chars().any(char::is_control) {
+                        return Err("Select an absolute path to an existing folder".into());
+                    }
+                    let dir = dir.canonicalize().map_err(|_| "Cannot resolve folder")?;
+                    let home = crate::runtime::cli::home()?;
+                    let mut denied = armageddon_agents::default_deny_read(Some(&home), None, None);
+                    denied.extend(crate::runtime::cli::profile()?);
+                    if dir.parent().is_none()
+                        || denied
+                            .iter()
+                            .any(|d| dir.starts_with(d) || d.starts_with(&dir))
+                    {
+                        return Err(
+                            "Choose a specific project folder outside credential directories"
+                                .into(),
+                        );
+                    }
+                    dir.into_os_string()
+                        .into_string()
+                        .map_err(|_| "Choose a UTF-8 folder")?
+                } else {
+                    path
+                };
                 let w = self
                     .streams
                     .iter_mut()
-                    .find(|s| s.id == id)
+                    .find(|w| w.id == id)
                     .ok_or("Workstream missing")?;
-                if w.folder != path {
-                    w.folder = path;
-                    w.files.clear();
+                current(w.folders.contains(&path) != add)?;
+                if add {
+                    w.folders.push(path)
+                } else {
+                    w.folders.retain(|p| p != &path)
                 }
+                self.stop_sessions(id);
+            }
+            Override(id, key, policy) => {
+                let w = self
+                    .streams
+                    .iter_mut()
+                    .find(|w| w.id == id && !w.archived)
+                    .ok_or("Workstream missing")?;
+                if let Some(p) = policy {
+                    w.overrides.insert(key, p);
+                } else {
+                    w.overrides.remove(&key);
+                }
+                self.stop_sessions(id);
             }
             Files(id, files) => {
+                self.stop_sessions(id);
                 if files.len() > 32 || files.iter().any(|p| !super::code::valid_path(p)) {
                     return Err("Choose up to 32 relative source file paths without traversal or hidden files".into());
                 }
@@ -307,7 +415,12 @@ impl State {
                 stream,
             } => self.merge(id, revision, stream)?,
             Resort { event, revision } => self.resort(event, revision)?,
-            Guideline { id, revision, text } => self.guideline(id, revision, text)?,
+            Guideline {
+                id,
+                revision,
+                text,
+                sorting,
+            } => self.guideline(id, revision, text, sorting)?,
             Edit { id, revision, body } => {
                 let p = self
                     .proposals
@@ -318,7 +431,12 @@ impl State {
                     matches!(p.status, Status::Pending | Status::Countdown(_))
                         && !matches!(
                             p.change,
-                            Change::Push
+                            Change::Permission(_)
+                                | Change::AddFolder
+                                | Change::Delegate
+                                | Change::Unlink
+                                | Change::Promise
+                                | Change::Push
                                 | Change::Read(_)
                                 | Change::Archive
                                 | Change::Route(_)
@@ -350,6 +468,56 @@ impl State {
                 revision,
                 approve,
             } => self.decide(id, revision, approve)?,
+            Continue(id, body) => {
+                let t = self
+                    .tasks
+                    .iter()
+                    .find(|t| t.id == id && t.role == "Subagent" && terminal(&t.status))
+                    .cloned()
+                    .ok_or("This session is busy")?;
+                let session = t.session.ok_or("No saved session")?;
+                current(
+                    self.active(t.stream)
+                        && !self.tasks.iter().any(|other| {
+                            other.session.as_ref().is_some_and(|s| s.id == session.id)
+                                && other.id > id
+                        }),
+                )?;
+                let body = text(&body, 32768)?;
+                let compact = body == armageddon_agents::host::COMPACT_CMD;
+                if compact
+                    && (t.question.is_some()
+                        || self
+                            .stream(t.stream)
+                            .is_some_and(|w| !w.files.is_empty() && w.folders.is_empty()))
+                {
+                    return Err(
+                        "Finish the pending question or switch to live sessions before compacting."
+                            .into(),
+                    );
+                }
+                self.tasks
+                    .iter_mut()
+                    .find(|a| a.id == id)
+                    .ok_or("Task missing")?
+                    .question = None;
+                self.message(
+                    t.stream,
+                    "You",
+                    format!("To {} · {body}", t.label),
+                    vec![],
+                    None,
+                );
+                let next = self.queue(t.stream, "Subagent", body, t.events);
+                next.label = t.label;
+                next.capability = t.capability;
+                next.session = Some(session);
+                next.compact = compact;
+                next.reported = compact;
+                next.parent = t.parent;
+                next.model = t.model;
+                next.recheck = t.recheck;
+            }
             Stop(id) | Retry(id) => {
                 let stop = matches!(c, Stop(_));
                 let t = self
@@ -360,6 +528,7 @@ impl State {
                 if stop {
                     current(!terminal(&t.status))?;
                     t.status = "Stopped".into();
+                    t.question = None;
                 } else {
                     current(
                         matches!(t.status.as_str(), "Failed" | "Interrupted" | "Stopped")
@@ -376,8 +545,17 @@ impl State {
                     let label = t.label.clone();
                     let capability = t.capability;
                     let recheck = t.recheck.clone();
+                    let session = t.session.clone();
+                    let reply = t.bridge_reply;
+                    let compact = t.compact;
+                    let model = t.model.clone();
                     current(self.active(stream))?;
                     let retry = self.queue(stream, &role, prompt, events);
+                    retry.session = session;
+                    retry.bridge_reply = reply;
+                    retry.compact = compact;
+                    retry.reported = compact;
+                    retry.model = model;
                     retry.parent = parent;
                     retry.label = label;
                     retry.capability = capability;
@@ -386,10 +564,35 @@ impl State {
                 }
             }
             Configure(settings) => {
-                current((0.01..=50.).contains(&settings.budget_usd))?;
+                current(
+                    (0.01..=50.).contains(&settings.budget_usd)
+                        && (1..=6).contains(&settings.concurrency)
+                        && settings.children <= 4
+                        && settings.limits.iter().all(|(k, v)| {
+                            if k.to_lowercase().ends_with("daily") {
+                                (0.01..=100000.).contains(v)
+                            } else {
+                                (0.01..=50.).contains(v)
+                            }
+                        }),
+                )?;
                 if settings.tools != self.settings.tools {
                     for t in &mut self.tasks {
-                        if !terminal(&t.status)
+                        if matches!(t.role.as_str(), "Lead" | "Subagent")
+                            && !terminal(&t.status)
+                            && self
+                                .streams
+                                .iter()
+                                .find(|w| w.id == t.stream)
+                                .is_some_and(|w| {
+                                    settings.tools.keys().chain(self.settings.tools.keys()).any(
+                                        |k| {
+                                            !w.overrides.contains_key(k)
+                                                && settings.tools.get(k)
+                                                    != self.settings.tools.get(k)
+                                        },
+                                    )
+                                })
                             && t.status != "Queued"
                             && t.status != "Awaiting approval"
                         {
@@ -499,6 +702,9 @@ impl State {
         }
         if !approve {
             row.status = Status::Rejected;
+            if p.requester.is_some() && matches!(p.change, Change::Read(_)) {
+                self.bridge_reply(i, "The person declined this read. Do not repeat it.".into());
+            }
             if p.change == Change::Create {
                 self.resolve_log_rules(id, None);
             }
@@ -511,8 +717,59 @@ impl State {
                 let new = self.create(&p.body)?;
                 self.resolve_stream(i, new)?;
             }
+            Change::Permission(task) => {
+                current(
+                    self.tasks
+                        .iter()
+                        .any(|t| t.id == task && t.stream == p.stream && !terminal(&t.status)),
+                )?;
+            }
+            Change::AddFolder => {
+                let path = p.payload["path"].as_str().ok_or("Missing folder")?;
+                self.workspace(Command::Grant(p.stream, path.to_string(), true))?;
+            }
+            Change::Delegate => {
+                let parent = self
+                    .tasks
+                    .iter()
+                    .find(|t| t.id == p.base && t.stream == p.stream)
+                    .ok_or("Missing parent")?
+                    .clone();
+                let a: armageddon_agents::mcp::catalogue::ProposeSubagent =
+                    serde_json::from_value(p.payload).map_err(|_| "Invalid delegation")?;
+                self.delegate(
+                    &parent,
+                    a.title,
+                    a.task,
+                    a.capability,
+                    a.model.map(|m| m.to_string()),
+                )?;
+            }
+            Change::Promise => self
+                .streams
+                .iter_mut()
+                .find(|w| w.id == p.stream)
+                .ok_or("Missing workstream")?
+                .promises
+                .push(p.payload),
+            Change::Unlink => {
+                let revisions: Vec<u64> =
+                    serde_json::from_value(p.payload).map_err(|_| "Missing revisions")?;
+                current(revisions.len() == p.events.len())?;
+                for (event, revision) in p.events.into_iter().zip(revisions) {
+                    self.relink(event, revision, Some(p.stream), None)?;
+                }
+            }
             Change::Archive => self.archive(p.stream)?,
-            Change::Guideline(g) => self.guideline(g, p.base, Some(p.body))?,
+            Change::Guideline(g) => {
+                let scope = p.payload.as_str().map(|v| v == "categorizer").or_else(|| {
+                    self.guidelines
+                        .iter()
+                        .find(|r| r.id == g)
+                        .and_then(|r| r.sorting)
+                });
+                self.guideline(g, p.base, Some(p.body), scope)?;
+            }
             Change::Route(links) => {
                 let &event = p.events.first().ok_or("Missing routing event")?;
                 current(self.event(event).is_some_and(|e| e.revision == p.base))?;

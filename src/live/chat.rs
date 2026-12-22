@@ -578,6 +578,23 @@ impl Desktop<'_> {
             a.x += 41.;
             a.w -= 41.;
             a.note(&timestamp(task.at));
+            if !task.model.is_empty() {
+                let mut details = task.model.clone();
+                if !task.version.is_empty() {
+                    details.push_str(&format!(" · {}", task.version));
+                }
+                if let Some(cost) = task.cost {
+                    details.push_str(&format!(" · ${cost:.4}"));
+                }
+                if let Some(u) = &task.usage {
+                    details.push_str(&format!(
+                        " · {} input · {} output tokens",
+                        u.input_tokens, u.output_tokens
+                    ));
+                }
+                a.y += 6.;
+                a.note(&details);
+            }
             if task.role == "Subagent" {
                 a.y += 6.;
                 a.note(match task.capability {
@@ -591,6 +608,35 @@ impl Desktop<'_> {
             }
             a.y += 6.;
             a.note(&task.prompt);
+            if !task.activity.is_empty() {
+                a.y += 10.;
+                a.note(&task.activity.join(" · "));
+            }
+            if task.role == "Subagent"
+                && (done || retry)
+                && let Some(session) = &task.session
+                && self.s.stream(task.stream).is_some_and(|w| !w.archived)
+                && !self.s.tasks.iter().any(|other| {
+                    other.id > task.id && other.session.as_ref().is_some_and(|s| s.id == session.id)
+                })
+            {
+                if let Some(q) = &task.question {
+                    a.y += 10.;
+                    a.note(q);
+                }
+                a.y += 12.;
+                let body = self.v.followups.entry(task.id).or_default();
+                a.field(
+                    "Follow up with this subagent",
+                    body,
+                    "Your answer or next task",
+                    68.,
+                );
+                if a.action("Send follow-up", "", primary(!body.trim().is_empty())) {
+                    (self.send)(Command::Continue(task.id, std::mem::take(body)));
+                }
+                a.y += 52.;
+            }
             self.evidence(a, &task.events);
             a.x = x;
             a.w = w;

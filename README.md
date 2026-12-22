@@ -21,7 +21,7 @@ For your own workspace, install Claude Code and sign in. If you use `CLAUDE_CONF
 
 While the app is open, Claude automatically sorts incoming events and responds in workstreams. This includes pending events and queued tasks in existing workspaces, even if analysis was previously off. New workspaces use a $1 limit per turn. Existing workspaces keep their saved limit. See [Security](SECURITY.md) for data sharing and approvals.
 
-The Lead can delegate a named task to a generic subagent with read-only or editing access. Select Git files in workstream settings and configure Claude Code’s native tools in **Settings → MCP & Tools**. Read, Grep, Glob, Edit and Write operate on temporary copies. Sandboxed Bash, WebSearch and WebFetch each require approval. See [Claude Code profiles, tools and version differences](docs/claude-code.md).
+The Lead can delegate named tasks to generic subagents and follow up in their saved sessions. Use **Workstream settings → Grant folder access** for live folders, including non-Git directories. Configure Claude Code’s native tools and trusted MCP servers in **Settings → MCP & Tools**. Read, Grep and Glob can inspect files outside write grants. Edit, Write and sandboxed Bash can change your working files directly. See [Claude Code sessions, access and approvals](docs/claude-code.md).
 
 ## Bridge Protocol v1
 

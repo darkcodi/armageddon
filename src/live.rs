@@ -81,7 +81,6 @@ enum Pending {
     Rule(Id, Id),
     Connect(Id, Id),
     Disconnect(Id),
-    Folder(Id, String),
 }
 
 pub struct Live {
@@ -95,11 +94,13 @@ pub struct Live {
     name: String,
     first: String,
     folder: String,
-    files: String,
+
     confirm: bool,
     composers: BTreeMap<Id, Composer>,
     edits: BTreeMap<Id, TextEditState>,
     rule: TextEditState,
+    rule_scope: Option<bool>,
+    followups: BTreeMap<Id, String>,
     tools: Option<ToolEdit>,
     bridge: BridgeEdit,
     expanded: Option<Id>,
@@ -137,11 +138,13 @@ impl Live {
             name: String::new(),
             first: String::new(),
             folder: String::new(),
-            files: String::new(),
+
             confirm: false,
             composers: BTreeMap::new(),
             edits: BTreeMap::new(),
             rule: TextEditState::default(),
+            rule_scope: None,
+            followups: Default::default(),
             tools: None,
             bridge: BridgeEdit::default(),
             expanded: None,
@@ -264,10 +267,7 @@ impl Live {
                 }
                 return;
             }
-            Pending::Folder(id, folder) if s.stream(*id).is_some_and(|w| w.folder == *folder) => {
-                self.files.clear();
-                return;
-            }
+
             _ => {}
         }
         if s.notice.is_empty() {
@@ -448,7 +448,7 @@ impl Desktop<'_> {
                     && let Some(s) = self.s.stream(id)
                 {
                     self.v.folder = s.folder.clone();
-                    self.v.files = s.files.join("\n");
+
                     self.v.go(Workspace(id));
                 }
                 end -= 46.;

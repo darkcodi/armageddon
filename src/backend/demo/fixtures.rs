@@ -77,6 +77,7 @@ pub(super) fn seed(start: Time) -> Result<State, &'static str> {
     ] {
         let id = s.id();
         s.guidelines.push(Guideline {
+            sorting: None,
             id,
             text: text.into(),
             revision: 1,

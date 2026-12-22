@@ -1,6 +1,49 @@
-# Claude Code in Armageddon 0.3 and 0.4
+# Claude Code in Armageddon
 
-## Why a signed-in user can get a login error
+The egui desktop embeds the Claude Code runtime from the last 0.3 build (`7109e4fe`). Keep the app open while agents work. The desktop executable also runs the MCP relay and permission hook. It needs no separate daemon or helper installation.
+
+## Start a session
+
+1. Install Claude Code and sign in. If you use `CLAUDE_CONFIG_DIR`, launch Armageddon with the same absolute path. A desktop launcher may inherit a different environment from a terminal.
+2. Open a workstream and message the Lead. Each workstream has its own Lead session. A later message resumes its transcript. If Claude reports that a transcript is missing, the desktop starts a new session with available workstream context.
+3. To work on local files, open workstream settings, enter the absolute path and choose **Grant folder access**. You can grant multiple directories. They can contain uncommitted files or have no Git repository at all.
+4. Configure global permissions in **Settings → MCP & Tools**. Workstream settings can override them. Changing access stops affected sessions. Revoking a grant leaves earlier edits and transcript contents in place.
+
+**Upgrading an existing 0.4 file selection**. A saved selection of Git files stays in the previous snapshot workflow until you grant a folder or choose **Clear file selection**. Clearing the selection switches to live sessions without granting write access. Live folder grants take precedence over the old selection. Removing the last grant brings the old selection back if you kept it.
+
+## Native tools and approvals
+
+| Setting | Effect |
+| --- | --- |
+| Read, Grep, Glob | Enabled by default. These tools can inspect files outside granted write folders. Protected credential and app paths are blocked. Choose **Ask** for individual review or **Off** to disable the group. |
+| Edit, Write, Bash | **Role** offers these to subagents assigned to edit files and asks for each call. **Ask** or **Allow** also enables the tool for the Lead. Read-only subagents never get Edit, Write or a writable folder grant. |
+| Bash | Claude Code must provide its OS sandbox. A request to bypass it is denied. Inspect commands before approving them. |
+| WebSearch, WebFetch | Claude Code runs the enabled native tools. Queries, URLs and fetched content may leave your computer. |
+| MCP servers | **Refresh** discovers top-level servers in your Claude profile. Enable trusted servers individually. Project MCP files are excluded. **Ask** reviews tool calls. The server itself can start when the session starts. |
+
+**Allow** skips the per-call prompt for that tool. **Off** removes it. A one-time approval applies only to the waiting call. Stopping a turn or restarting the desktop invalidates that approval request. Direct edits take effect immediately. Git push proposals have a separate review that checks the commit again before dispatch.
+
+Armageddon supplies its own MCP tools for workstream context, event lookup, notes, questions, pins, proposals and delegation. Available bridge operations depend on linked events and the connected provider. Returned data is treated as untrusted. Approval of a tool call does not approve a resulting external change.
+
+## Subagents and limits
+
+Ask the Lead to delegate a named task with read-only or editing access. Subagents have independent Claude sessions. Reply to a question or continue a saved task from **Agents**. The Lead receives the outcomes when the group finishes. A delayed bridge response returns to its requesting agent.
+
+Send `/compact` by itself in a saved Lead or subagent session to compact the transcript manually. Claude Code also compacts automatically.
+
+Use **MCP & Tools** to configure models, spending limits and concurrency. The coordinator reserves budget for running turns. Sorting uses a separate inference call. The desktop stores its own workspace state and session references. It does not import the old daemon database or keep workers running after exit.
+
+## Troubleshooting
+
+If sign-in fails, check `command -v claude`, `claude auth status` and the profile in the environment that launches the app. Keep account details and credential files private. Run `armageddon doctor` to list diagnostic checks. The optional `armageddon doctor --probe` runs live checks and spends model usage.
+
+The [desktop host](../src/backend/claude), [Claude driver](../crates/agents/src/claude), [permission checks](../crates/agents/src/permissions) and [MCP implementation](../crates/agents/src/mcp) implement this workflow.
+
+## Historical comparison before the runtime restoration
+
+The following investigation describes earlier builds, including the snapshot workflow and the first login fix. Use the sections above for the current desktop.
+
+### Why a signed-in user can get a login error
 
 The message “Sign in to Claude Code and retry this turn” came from a specific CLI response. The app received a result with `is_error: true` whose text began with `Not logged in`. This means a Claude executable started. A missing executable, a missing Lead transcript and a spending limit produce different errors.
 
@@ -20,13 +63,13 @@ The service rejected the requests deliberately. The test established which login
 
 **Remaining diagnostic boundary.** A GUI launch can lack a variable that exists only in a terminal or shell alias. Armageddon can pass on the profile it inherited. It cannot infer which of several accounts the user intended. If a login error persists, compare the executable from `command -v claude`, the presence of `CLAUDE_CONFIG_DIR`, and `claude auth status` in the launch environment. Avoid posting account details or credential files. The tests did not examine any real account or macOS Keychain.
 
-## Which versions were compared
+### Which versions were compared
 
 - The `v0.3.0` tag points at `e889a499`. Write-capable subagents had Claude Code’s built-in Bash.
 - Commit `aa1b7488` added configurable tools and per-workstream overrides. The last pre-rewrite commit, `7109e4fe`, still reported version 0.3.0. Both snapshots use the same login environment.
 - The rewrite began at `c8290356`. The 0.4 baseline here is `c764945f`, after the Slack connector returned and the global agent switch was removed. The tables describe that baseline before this patch, except where marked.
 
-## Launch, identity and isolation
+### Launch, identity and isolation
 
 | Area | 0.3 | 0.4 |
 | --- | --- | --- |
@@ -38,7 +81,7 @@ The service rejected the requests deliberately. The test established which login
 | Settings and customizations | Used `--setting-sources ""` and strict MCP configuration. Sessions supplied a private settings file, approved MCP definitions and a pre-tool hook. | Model calls use `--restricted`, `--safe-mode`, `--strict-mcp-config`, `--disable-slash-commands` and `--no-chrome`. The rewrite disabled all direct tool grants. **Restored** scoped native file tools in these turns. |
 | Working directories | Daemon-owned session folders and per-run configuration. Writable folders were granted separately. | A stable private `lead-sessions/<id>` directory per workstream, a disposable TMPDIR each turn, and disposable working directories for other roles. Neither version needs to launch the model inside the checkout. |
 
-## Sessions, models and operations
+### Sessions, models and operations
 
 | Area | 0.3 | 0.4 |
 | --- | --- | --- |
@@ -53,7 +96,7 @@ The service rejected the requests deliberately. The test established which login
 | Stop and recovery | Supported interrupts, a grace period before killing the process group, terminal handoff, and targeted cleanup of session artifacts. | Cancels the process group and records interrupted work on recovery. Keeps queued ordinary tasks, reschedules sorting and requires review of interrupted countdowns. No interactive handoff. |
 | Diagnostics | `armctl doctor --probe`, version recording, streamed diagnostics and bounded stderr handling. | Discards CLI stderr and maps known result types to app messages. There is less visibility into installation, model choice and account mismatches. |
 
-## Tools and approvals
+### Tools and approvals
 
 | Area | 0.3 | 0.4 |
 | --- | --- | --- |
@@ -64,7 +107,7 @@ The service rejected the requests deliberately. The test established which login
 | MCP | Per-run Armageddon MCP endpoint and dynamic bridge tools. Later builds added selected user servers from the active profile, including remote transports. | No servers are connected to agent turns. Explicit discovery reads top-level server names. Approved local stdio calls check the configuration and executable fingerprint. **Fixed** lookup for custom profiles. |
 | Slack | Separate bridge executable with optional explicit Claude path. A bundled local command used Claude’s Slack connector without a model turn. | Embedded connector, fresh temporary folder and bundled command per invocation. It verifies the Slack account on the same connection before calls. No per-bridge executable override. Both versions block an unhandled command from becoming a model prompt. |
 
-### Generic subagents and native tools
+#### Generic subagents and native tools
 
 Both 0.3 snapshots used `label`, `task` and `capability` in `SpawnSubagent` in `crates/agents/src/mcp/catalogue.rs`. The current Lead uses those fields in its structured response. Labels describe the work and confer no permissions. Existing tasks keep their IDs and parent links. On upgrade, the two old read-only roles become `read_only` subagents and the old editing role becomes `write_folders`. Retries keep the capability and require fresh consent when set to Ask.
 
@@ -74,19 +117,10 @@ Both 0.3 snapshots used `label`, `task` and `capability` in `SpawnSubagent` in `
 
 On Linux with Claude Code 2.1.352 and mock services, all five file tools ran on temporary copies. Read-only turns rejected Edit and Write. Restricted turns rejected attempts to read or write outside the temporary folder. WebSearch returned the mock service’s result. WebFetch was checked with a mocked tool and an unsuccessful CLI request to an invalid test hostname. No live page or account was used.
 
-### Bash execution after this patch
+#### Bash execution after this patch
 
 The Bash setting offers **Off** and **Ask** on both platforms. An approved operation starts a separate Claude Code process with only Bash enabled. Its bundled command checks that a file outside the work directory is unreadable and that the selected directory rejects writes. It passes the exact reviewed command to the built-in tool only after that check. The app rejects reports that indicate model use. No second model generates the command.
 
 The sandbox requires isolation, disables unsandboxed retries and requests an empty network allowlist. Only selected committed file copies, temporary scratch space and system runtime paths are exposed by the requested read policy. The outer process has a 20-second deadline and the returned text is limited to 16 KiB. The previous custom Linux CPU, memory, file-size and process-count limits are no longer applied by Armageddon. Review every command. [Claude Code’s sandbox documentation](https://code.claude.com/docs/en/sandboxing) explains the platform dependencies and limitations.
 
 I ran the actual bundled command with Claude Code 2.1.352 on Linux in a temporary profile. Tests covered denied writes, blocked access to an outside file, multi-line input, command failure, and zero model turns. The macOS sandbox and Keychain still need native verification.
-
-## Source map
-
-For the earlier implementations, use `git show <revision>:<path>` with the revisions above.
-
-- Launch, settings and transport in 0.3 are in `crates/daemon/src/agents/launch.rs` and `crates/agents/src/claude/{env,argv,session,wire,inference,leftovers}.rs`.
-- Role grants and limits are in `crates/agents/src/{roles,sandbox}.rs`, `crates/core/src/store/schema.rs`, `crates/daemon/src/agents/settings.rs` and `crates/agents/src/permissions/`. Later 0.3 builds added `crates/agents/src/claude/user_mcp.rs`.
-- The 0.3 Slack launcher and local command are in `bridges/slack/src/claude.rs` and `bridges/slack/mod/hooks/register.js`.
-- The current code lives in [CLI launch](../src/runtime/cli.rs), [transport](../src/runtime/process.rs), [role contracts](../src/runtime.rs), [scheduling](../src/backend/mod.rs), [agent results](../src/backend/agents.rs), [tool approval](../src/backend/tools.rs), [file grants and snapshots](../src/runtime/files.rs), [native tool launcher](../src/backend/native.rs), [the bundled command](../src/backend/native.js), [MCP](../src/backend/mcp.rs) and [Slack](../src/providers/slack/connector.rs).

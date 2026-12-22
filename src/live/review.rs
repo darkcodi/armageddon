@@ -29,6 +29,11 @@ fn title(q: &Proposal) -> &str {
         Change::Guideline(_) => "Update guideline",
         Change::Action(k) | Change::Read(k) => operation(k),
         Change::Push => "Push to origin",
+        Change::Permission(_) => "Allow this tool call once?",
+        Change::AddFolder => "Grant folder access",
+        Change::Promise => "Record a promise",
+        Change::Delegate => "Start subagent",
+        Change::Unlink => "Unlink events",
         Change::Route(_) => "Link event",
         Change::Tool(k) => match k.as_str() {
             "Read" => "Share files for inspection",

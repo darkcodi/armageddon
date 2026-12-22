@@ -306,7 +306,8 @@ fn clustered_cli_round_trip() {
         let fixture = dir.path().join("claude");
         fs::write(&fixture,r#"#!/usr/bin/env python3
 import json,sys
-raw=sys.stdin.buffer.read()
+if "--version" in sys.argv: sys.exit()
+raw=json.loads(sys.stdin.readline())["message"]["content"].splitlines()[-2].encode() if "--input-format" in sys.argv else sys.stdin.buffer.read()
 assert len(raw)<16000
 assert float(sys.argv[sys.argv.index("--max-budget-usd")+1])==0.25
 data=json.loads(raw)
@@ -321,6 +322,7 @@ else:
     assert data["role"]=="Lead" and len(data["events"])==3 and group["omitted_count"]==997
     out=dict(text="Saw a thousand logs",actions=[],reads=[],updates=[],guidelines=[],tasks=[],withdrawals=[],archive=False)
 sid=sys.argv[sys.argv.index("--session-id")+1] if data["role"]=="Lead" else None
+if sid: print(json.dumps(dict(type="system",subtype="init",session_id=sid)))
 print(json.dumps(dict(type="result",subtype="success",is_error=False,session_id=sid,structured_output=out)))
 "#).unwrap();
         fs::set_permissions(&fixture, fs::Permissions::from_mode(0o700)).unwrap();

@@ -176,9 +176,26 @@ pub enum ToolCall {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         proposal: Option<ProposalId>,
     },
+    /// `propose_guideline`: suggest creating or updating a guideline.
+    ProposeGuideline {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        proposal: Option<ProposalId>,
+    },
     /// `propose_add_folder`: suggest granting a local write folder to the workstream.
     ProposeAddFolder {
         path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        proposal: Option<ProposalId>,
+    },
+    /// `propose_archive_workstream`: suggest archiving the workstream once its work is complete.
+    ProposeArchiveWorkstream {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        proposal: Option<ProposalId>,
+    },
+    /// `propose_unlink_events`: suggest unlinking unrelated events from the workstream.
+    ProposeUnlinkEvents {
+        #[serde(default, skip_serializing_if = "is_default")]
+        count: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         proposal: Option<ProposalId>,
     },
@@ -250,7 +267,10 @@ impl ToolCall {
             Self::BridgePropose { .. }
             | Self::ProposeSubagent { .. }
             | Self::ProposePlaybook { .. }
+            | Self::ProposeGuideline { .. }
             | Self::ProposeAddFolder { .. }
+            | Self::ProposeArchiveWorkstream { .. }
+            | Self::ProposeUnlinkEvents { .. }
             | Self::ProposePromise { .. }
             | Self::ProposeGitPush { .. }
             | Self::WorkstreamNote { .. }

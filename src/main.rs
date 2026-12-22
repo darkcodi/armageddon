@@ -87,6 +87,15 @@ fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     if std::env::args().nth(1).as_deref() == Some("bridge") {
         return Ok(backend::protocol::run_builtin()?);
     }
+    if matches!(
+        std::env::args_os()
+            .nth(1)
+            .as_deref()
+            .and_then(std::ffi::OsStr::to_str),
+        Some("mcp" | "hook" | "doctor")
+    ) {
+        return backend::claude::helper();
+    }
     if std::env::args().any(|a| a == "--previews") {
         return live::render::generate().map(|()| std::process::ExitCode::SUCCESS);
     }

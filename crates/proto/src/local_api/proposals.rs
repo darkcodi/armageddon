@@ -70,6 +70,8 @@ pub const MAX_WHY_NOW_CHARS: usize = 200;
 /// A packet's `summary`, `risk`, each alternative and each claim, in characters.
 pub const MAX_PACKET_TEXT_CHARS: usize = 2_000;
 pub const MAX_SOURCES: usize = 20;
+/// Most events that an agent can suggest unlinking in one proposal.
+pub const MAX_UNLINK_EVENTS: usize = 20;
 pub const MAX_CLAIMS: usize = 20;
 pub const MAX_ALTERNATIVES: usize = 5;
 /// Events in a proposal's context: the thread, the message reacted to.

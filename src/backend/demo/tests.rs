@@ -180,6 +180,7 @@ fn failed_edits_are_atomic_and_stale_reviews_cannot_overwrite_changes() {
         .unwrap()
         .clone();
     demo.submit(Command::Guideline {
+        sorting: None,
         id: rule.id,
         revision: rule.revision,
         text: Some("New billing instruction".into()),
@@ -212,10 +213,14 @@ fn discovery_folder_connections_and_scans_use_offline_substitutes() {
     let mut demo = Demo::new().unwrap();
     demo.submit(Command::Discover);
     assert!(demo.state.settings.tools.contains_key("mcp:notion"));
-    demo.submit(Command::Folder(CHECKOUT, "/nonexistent/demo/repo".into()));
+    demo.submit(Command::Grant(
+        CHECKOUT,
+        "/nonexistent/demo/repo".into(),
+        true,
+    ));
     assert_eq!(
-        demo.state.stream(CHECKOUT).unwrap().folder,
-        "/nonexistent/demo/repo"
+        demo.state.stream(CHECKOUT).unwrap().folders,
+        ["/nonexistent/demo/repo"]
     );
     let address = "https://demo.invalid";
     demo.submit(Command::Connect {

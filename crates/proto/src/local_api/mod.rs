@@ -96,3 +96,6 @@ pub use workstreams::{
 
 /// The version of this API. The app and the daemon ship together, so `hello` refuses any other.
 pub const API_VERSION: u32 = 1;
+
+pub mod guidelines;
+pub mod tools;

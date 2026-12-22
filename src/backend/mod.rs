@@ -2,6 +2,7 @@
 //! results are serialized here. Workers cannot publish or mutate UI state.
 mod agents;
 mod bridges;
+pub(crate) mod claude;
 mod code;
 pub(crate) mod demo;
 mod mcp;
@@ -33,6 +34,7 @@ use store::Store;
 use workspace::terminal;
 
 enum Update {
+    Claude(Id, claude::Request),
     Wire(Box<protocol::Message>),
     Turn(Id, Records<Connection>, Box<Result<agents::Turn, String>>),
     Progress(Id, String),
@@ -84,6 +86,7 @@ impl Backend {
                     view,
                     ctx,
                     jobs: HashMap::new(),
+                    permissions: HashMap::new(),
                     out,
                     sort_retry: 0,
                     last_tick: now(),
@@ -136,6 +139,11 @@ impl State {
     }
     fn recover(&mut self) {
         self.hold();
+        for p in &mut self.proposals {
+            if matches!(p.change, Change::Permission(_)) && p.status == Status::Pending {
+                workspace::stale(p, "Session interrupted");
+            }
+        }
         // Start at the head once, before any bridge can deliver catch-up.
         // On later starts pending rows are unfinished work, even below the cursor.
         if self.intake_cursor.is_none() {
@@ -217,6 +225,7 @@ impl State {
             self.invalidate(id);
         }
         self.review_changes(None);
+        self.report_children();
         self.refresh_deadline()
     }
     fn command(&mut self, c: Command) -> Result<(), String> {
@@ -243,6 +252,7 @@ struct Engine {
     view: View,
     ctx: Context,
     jobs: HashMap<Id, Job>,
+    permissions: HashMap<Id, tokio::sync::oneshot::Sender<bool>>,
     out: Sender<Update>,
     sort_retry: Time,
     last_tick: Time,
@@ -302,6 +312,9 @@ impl Engine {
             self.publish(old);
             return false;
         }
+        if !next.tasks.unchanged(&self.state.tasks) {
+            next.report_children();
+        }
         if (!next.events.unchanged(&self.state.events)
             || self.state.sorting && !next.tasks.unchanged(&self.state.tasks))
             && let Err(e) = next.cached_logs(now())
@@ -340,11 +353,16 @@ impl Engine {
         true
     }
     fn handle(&mut self, u: Update) {
+        if let Update::Claude(id, req) = u {
+            self.claude_request(id, req);
+            return;
+        }
         if let Update::Wire(m) = u {
             self.receive_wire(*m);
             return;
         }
         let id = match &u {
+            Update::Claude(..) => return,
             Update::Wire(_) => return,
             Update::Progress(id, msg) => {
                 let mut next = (*self.state).clone();
@@ -353,6 +371,11 @@ impl Engine {
                     .iter_mut()
                     .find(|t| t.id == *id && !terminal(&t.status))
                 {
+                    if (msg.starts_with("Using ") || msg == "Context compacted")
+                        && t.activity.len() < 256
+                    {
+                        t.activity.push(msg.chars().take(180).collect());
+                    }
                     t.status = msg.clone();
                     self.publish(next);
                 }
@@ -383,7 +406,7 @@ impl Engine {
                 }
                 Update::Scan(id, rev, at, r) => s.scanned(id, rev, at, r),
                 Update::Action(id, r) => s.dispatched(id, r),
-                Update::Wire(_) | Update::Progress(..) => {
+                Update::Claude(..) | Update::Wire(_) | Update::Progress(..) => {
                     return Err("Unexpected progress update".into());
                 }
             }
@@ -428,6 +451,7 @@ impl Engine {
         );
     }
     fn tick(&mut self) {
+        self.settle_permissions();
         self.tick_bridges();
         let at = now();
         let elapsed = at - self.last_tick;
@@ -565,38 +589,91 @@ impl Engine {
         let running: Vec<_> = tasks
             .iter()
             .filter(|t| self.jobs.contains_key(&t.id))
-            .map(|t| t.stream)
             .collect();
-        if running.len() >= 2 {
+        if running.len() >= self.state.settings.concurrency {
             return;
         }
-        if let Some(t) = tasks
-            .iter()
-            .find(|t| t.status == "Queued" && !running.contains(&t.stream))
-        {
+        if let Some(t) = tasks.iter().find(|t| {
+            t.status == "Queued"
+                && if t.role == "Subagent" {
+                    running.iter().filter(|r| r.role == "Subagent").count()
+                        < self.state.settings.children.max(1)
+                        && !running.iter().any(|r| {
+                            t.session
+                                .as_ref()
+                                .is_some_and(|a| r.session.as_ref().is_some_and(|b| a.id == b.id))
+                        })
+                } else {
+                    !running
+                        .iter()
+                        .any(|r| r.stream == t.stream && r.role != "Subagent")
+                }
+        }) {
             let id = t.id;
-            if self.state.needs_consent(t) {
+            if self
+                .state
+                .stream(t.stream)
+                .is_some_and(|w| w.folders.is_empty() && !w.files.is_empty())
+                && self.state.needs_consent(t)
+            {
                 self.change(|s| s.file_consent(id));
                 return;
             }
-            let input = self.state.input(t);
+            let Some(amount) = self
+                .state
+                .available(t, at)
+                .filter(|_| t.role != "Subagent" || self.state.settings.children > 0)
+            else {
+                self.change(|s| {
+                    let detail = if s.settings.children == 0
+                        && s.tasks.iter().any(|a| a.id == id && a.role == "Subagent")
+                    {
+                        "Subagents are disabled"
+                    } else {
+                        "Claude daily spending limit reached"
+                    };
+                    s.complete(id, Err(detail.into()));
+                    Ok(())
+                });
+                return;
+            };
+            let task = t.clone();
+            let mut input = self.state.input(t);
+            input.settings.budget_usd = amount;
+            if let Some(w) = self.state.stream(t.stream) {
+                input.settings.tools.extend(w.overrides.clone());
+            }
             let sessions = self.sessions.clone();
             let sources = self.state.connections.clone();
             if self.change(|s| {
-                s.tasks
+                let row = s
+                    .tasks
                     .iter_mut()
                     .find(|t| t.id == id)
-                    .ok_or("Task missing")?
-                    .status = "Running".into();
+                    .ok_or("Task missing")?;
+                row.started = Some(at);
+                row.reserved = amount;
+                row.status = "Running".into();
                 Ok(())
             }) {
                 self.start(id, true, move |cancel, tx| {
                     Update::Turn(
                         id,
                         sources,
-                        Box::new(agents::run(input, &sessions, cancel, |status| {
-                            let _ = tx.try_send(Update::Progress(id, status));
-                        })),
+                        Box::new(
+                            if !matches!(task.role.as_str(), "Lead" | "Subagent")
+                                || !input
+                                    .streams
+                                    .iter()
+                                    .any(|w| w.folders.is_empty() && !w.files.is_empty())
+                            {
+                                claude::run(task, input, &sessions, cancel, tx)
+                            } else {
+                                agents::run(input, &sessions, cancel, |status| {
+                                    let _ = tx.try_send(Update::Progress(id, status));
+                                })
+                            },
+                        ),
                     )
                 });
             }

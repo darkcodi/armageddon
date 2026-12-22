@@ -3,7 +3,7 @@
 #![allow(dead_code)]
 
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use armageddon_proto::actions::ActionRequest;
 use armageddon_proto::{Event, Timestamp, Window};
@@ -63,6 +63,24 @@ quoted=$(printf '%s' "$answer" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')
 printf '{"type":"result","subtype":"success","is_error":false,"num_turns":0,"modelUsage":{},"total_cost_usd":0,"result":"armageddon-slack: %s"}\n' "$quoted"
 "#;
 
+/// Writes a program that a test can start at once. Only `cp` ever has it open for writing. This
+/// process would share its own handle with whatever another test starts at that moment, and the
+/// system doesn't run a program that is still open.
+pub fn program(path: &Path, text: &str) {
+    let draft = path.with_extension("draft");
+    std::fs::write(&draft, text).unwrap();
+    std::fs::set_permissions(&draft, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut copy = std::process::Command::new("/bin/cp");
+    assert!(
+        copy.arg("-p")
+            .arg(&draft)
+            .arg(path)
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
 pub struct Fake {
     pub dir: TempDir,
 }
@@ -70,9 +88,7 @@ pub struct Fake {
 impl Fake {
     pub fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("claude");
-        std::fs::write(&path, SCRIPT).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        program(&dir.path().join("claude"), SCRIPT);
         std::fs::create_dir(dir.path().join("work")).unwrap();
         Self { dir }
     }

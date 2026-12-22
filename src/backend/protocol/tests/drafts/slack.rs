@@ -1,5 +1,5 @@
 use super::*;
-use std::{fmt::Write as _, io::Read as _, os::unix::fs::PermissionsExt};
+use std::{fmt::Write as _, io::Read as _};
 
 const CHANNEL: &str = "C0PAY00001";
 const ME: (&str, &str) = ("U07ZED00001", "zed");
@@ -219,8 +219,7 @@ pub(super) fn settings(rt: &Runtime, place: &Arc<Mutex<Place>>, channels: &[&str
         serve(rt, place),
         std::env::current_exe().unwrap().display(),
     );
-    std::fs::write(&program, script).unwrap();
-    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::runtime::tests::program(&program, &script);
     json!({"channels": channels, "watch_mentions": true, "watch_dms": false, "interval_minutes": 60,
         "claude_path": program})
 }

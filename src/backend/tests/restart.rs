@@ -4,7 +4,7 @@ use rustix::process::{Pid, Signal, kill_process, kill_process_group, test_kill_p
 use std::{
     fs::{self, File, TryLockError},
     io::{BufRead, BufReader, Lines},
-    os::unix::{fs::PermissionsExt, process::ExitStatusExt},
+    os::unix::process::ExitStatusExt,
     path::{Path, PathBuf},
     process::{Child, ChildStdout, Command as Program, ExitStatus, Stdio},
 };
@@ -144,8 +144,7 @@ impl App {
         // Nothing of the developer's account, like in `isolated_cli`.
         let home = dir.join("home");
         fs::create_dir(&home).unwrap();
-        fs::write(home.join("claude"), AGENT).unwrap();
-        fs::set_permissions(home.join("claude"), fs::Permissions::from_mode(0o700)).unwrap();
+        crate::runtime::tests::program(&home.join("claude"), AGENT);
         let mut process = Program::new("python3")
             .args(["-I", "-c", START])
             .arg(std::env::current_exe().unwrap())

@@ -342,8 +342,6 @@ mod tests {
 
     #[tokio::test]
     async fn normal_exit_disarms_kill_on_drop_without_signalling_process_group() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         struct PidGuard(u32);
         impl Drop for PidGuard {
             fn drop(&mut self) {
@@ -355,16 +353,14 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let pid_file = dir.path().join("child.pid");
-        let script = dir.path().join("spawn-and-exit.sh");
-        std::fs::write(
-            &script,
-            format!(
-                "#!/bin/sh\nsleep 30 </dev/null >/dev/null 2>&1 &\necho $! > '{}'\nexit 0\n",
+        let script = crate::git::version::tests::script(
+            dir.path(),
+            "spawn-and-exit.sh",
+            &format!(
+                "sleep 30 </dev/null >/dev/null 2>&1 &\necho $! > '{}'\nexit 0",
                 pid_file.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        );
 
         let launch = LaunchSpec {
             program: script,

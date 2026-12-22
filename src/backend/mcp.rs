@@ -425,7 +425,7 @@ mod tests {
             let exe = dir.path().join("stdio-fixture");
             let config = dir.path().join("config");
             let launched = dir.path().join("launched");
-            fs::write(
+            crate::runtime::tests::program(
                 &exe,
                 r#"#!/usr/bin/env python3
 import json,sys,os
@@ -457,9 +457,7 @@ else:
         assert msg["params"]["arguments"]=={"x":"exact"}
         send(2,{"content":[{"type":"text","text":"ack "+os.environ["TOKEN"]}]})
 "#,
-            )
-            .unwrap();
-            fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+            );
             let entry = json!({"command":exe,"type":"stdio","env":{"TOKEN":"private-value","MARKER":launched}});
             fs::write(&config, json!({"mcpServers":{"test":entry}}).to_string()).unwrap();
             let approved = server(&config, "test").unwrap().fingerprint;

@@ -97,6 +97,25 @@ fn metadata_discovery_does_not_launch_or_expose_config() {
     assert!(!server_names(&path).unwrap_err().contains("private"));
 }
 
+/// Writes a program that a test can start at once. Only `cp` ever has it open for writing. This
+/// process would share its own handle with whatever another test starts at that moment, and the
+/// system doesn't run a program that is still open.
+pub(crate) fn program(path: &Path, text: &str) {
+    let draft = path.with_extension("draft");
+    fs::write(&draft, text).unwrap();
+    fs::set_permissions(&draft, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut copy = std::process::Command::new("/bin/cp");
+    assert!(
+        copy.arg("-p")
+            .arg(&draft)
+            .arg(path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::remove_file(draft).unwrap();
+}
+
 fn fake(
     script: &str,
     input: &[u8],
@@ -106,8 +125,7 @@ fn fake(
 ) -> Result<Value, String> {
     let dir = tempfile::tempdir().unwrap();
     let exe = dir.path().join("claude");
-    fs::write(&exe, format!("#!/bin/sh\nset -eu\n{script}\n")).unwrap();
-    fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+    program(&exe, &format!("#!/bin/sh\nset -eu\n{script}\n"));
     let turn = process::Turn {
         session: None,
         files: None,
@@ -501,7 +519,7 @@ fn desktop_launch_keeps_the_claude_profile_but_not_credentials() {
         )
         .unwrap();
         let exe = bin.join("claude");
-        fs::write(
+        program(
             &exe,
             r#"#!/bin/sh
 set -eu
@@ -514,9 +532,7 @@ case ":$PATH:" in *:.:*|*::*) exit 1 ;; esac
 cat >/dev/null
 echo '{"type":"result","subtype":"success","is_error":false,"structured_output":{"text":"ok"}}'
 "#,
-        )
-        .unwrap();
-        fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+        );
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .env_clear()
             .env(CHILD, "1")
@@ -609,7 +625,10 @@ fn native_file_tools_follow_the_role_and_only_collect_staged_changes() {
             } else {
                 ":"
             };
-            fs::write(&exe,format!(r#"#!/bin/sh
+            program(
+                &exe,
+                &format!(
+                    r#"#!/bin/sh
 set -eu
 for opt in --restricted --safe-mode --strict-mcp-config "--tools {tools}" "--allowedTools {tools}"; do
     case " $* " in *" $opt "*) ;; *) exit 1 ;; esac
@@ -624,8 +643,9 @@ case "$(cat)" in *"original contents"*) exit 2 ;; *"src/lib.rs"*) ;; *) exit 3 ;
 {change}
 echo '{init}'
 echo '{result}'
-"#)).unwrap();
-            fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+"#
+                ),
+            );
             process::invoke(
                 process::Turn {
                     executable: exe.as_os_str(),

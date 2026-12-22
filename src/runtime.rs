@@ -695,4 +695,4 @@ pub(crate) fn validate(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

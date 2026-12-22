@@ -205,14 +205,26 @@ pub async fn check(git: &Path) -> Result<GitVersion, VersionError> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt as _;
 
-    fn script(dir: &Path, name: &str, body: &str) -> std::path::PathBuf {
-        let path = dir.join(name);
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    /// A program that a test can start at once. Only `cp` ever has it open for writing. This
+    /// process would share its own handle with whatever another test starts at that moment, and
+    /// the system doesn't run a program that is still open.
+    pub(crate) fn script(dir: &Path, name: &str, body: &str) -> std::path::PathBuf {
+        let (draft, path) = (dir.join("draft"), dir.join(name));
+        std::fs::write(&draft, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&draft, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut copy = std::process::Command::new("/bin/cp");
+        assert!(
+            copy.arg("-p")
+                .arg(&draft)
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success()
+        );
         path
     }
 

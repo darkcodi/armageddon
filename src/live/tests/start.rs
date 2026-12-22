@@ -10,7 +10,6 @@ use std::{
     fs::{self, File},
     os::unix::fs::PermissionsExt,
     path::Path,
-    process,
     thread::{self, JoinHandle},
     time::Instant,
 };
@@ -123,23 +122,12 @@ fn daemon(dir: &Path, gone: &Path) -> JoinHandle<()> {
 /// A systemctl or launchctl that notes its calls in `calls`. `answer` is what
 /// it does with them, in shell.
 fn manager(place: &Path, agent: Option<&str>, answer: &str) -> Service {
-    let script = place.join("script");
-    fs::write(
-        &script,
-        format!(
-            "#!/bin/sh\ncd '{}'\necho \"$*\" >>calls\ncase \"$*\" in\n{answer}\nesac\n",
-            place.display()
-        ),
-    )
-    .unwrap();
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
-    // A program this process wrote itself can be busy while another test forks.
     let program = place.join("manager");
-    let copied = process::Command::new("/bin/cp")
-        .arg("-p")
-        .args([&script, &program])
-        .status();
-    assert!(copied.unwrap().success());
+    let text = format!(
+        "#!/bin/sh\ncd '{}'\necho \"$*\" >>calls\ncase \"$*\" in\n{answer}\nesac\n",
+        place.display()
+    );
+    crate::runtime::tests::program(&program, &text);
     Service {
         manager: program,
         file: place.join("service"),

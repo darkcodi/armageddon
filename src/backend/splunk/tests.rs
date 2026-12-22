@@ -299,12 +299,13 @@ fn expired_or_archived_destinations_never_fast_link() {
 // persistence and the Lead sample budget. No credentials or real providers.
 #[test]
 fn clustered_cli_round_trip() {
-    use std::{fs, os::unix::fs::PermissionsExt};
     const MARKER: &str = "ARMAGEDDON_SPLUNK_CHILD";
     let dir = tempfile::tempdir().unwrap();
     if std::env::var_os(MARKER).is_none() {
         let fixture = dir.path().join("claude");
-        fs::write(&fixture,r#"#!/usr/bin/env python3
+        crate::runtime::tests::program(
+            &fixture,
+            r#"#!/usr/bin/env python3
 import json,sys
 if "--version" in sys.argv: sys.exit()
 raw=json.loads(sys.stdin.readline())["message"]["content"].splitlines()[-2].encode() if "--input-format" in sys.argv else sys.stdin.buffer.read()
@@ -324,8 +325,8 @@ else:
 sid=sys.argv[sys.argv.index("--session-id")+1] if data["role"]=="Lead" else None
 if sid: print(json.dumps(dict(type="system",subtype="init",session_id=sid)))
 print(json.dumps(dict(type="result",subtype="success",is_error=False,session_id=sid,structured_output=out)))
-"#).unwrap();
-        fs::set_permissions(&fixture, fs::Permissions::from_mode(0o700)).unwrap();
+"#,
+        );
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .env_clear()
             .env("HOME", dir.path())

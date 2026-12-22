@@ -603,20 +603,16 @@ print(json.dumps(dict(num_turns=0,modelUsage={},result="armageddon-slack: "+json
 pub(super) fn isolated_cli(test: &str, script: &str, agent: &str) -> bool {
     // Keep changes to PATH and HOME in a new process. No model credentials,
     // MCP configuration or shell startup files from the developer's account.
-    use std::{fs, os::unix::fs::PermissionsExt};
+    use crate::runtime::tests::program;
     const MARKER: &str = "ARMAGEDDON_TEST_WORKFLOW_CHILD";
     if let Some(ran) = std::env::var_os(MARKER) {
-        fs::write(ran, "").unwrap();
+        std::fs::write(ran, "").unwrap();
         return true;
     }
     let dir = tempfile::tempdir().unwrap();
     let ran = dir.path().join("ran");
-    let agent_path = dir.path().join("agent");
-    fs::write(&agent_path, agent).unwrap();
-    fs::set_permissions(&agent_path, fs::Permissions::from_mode(0o700)).unwrap();
-    let fixture = dir.path().join("claude");
-    fs::write(&fixture, script).unwrap();
-    fs::set_permissions(&fixture, fs::Permissions::from_mode(0o700)).unwrap();
+    program(&dir.path().join("agent"), agent);
+    program(&dir.path().join("claude"), script);
     let status = std::process::Command::new(std::env::current_exe().unwrap())
         .env_clear()
         .env("HOME", dir.path())

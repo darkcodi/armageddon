@@ -3,7 +3,7 @@ use super::*;
 
 pub(super) struct Desk {
     /// The next answers to `/v1/actions`, `/v1/check` and `/v1/requests`.
-    action: (u16, Value),
+    pub action: (u16, Value),
     check: (u16, Value),
     request: (u16, Value),
     /// What it was asked, in order.
@@ -21,7 +21,7 @@ impl Site for Desk {
         })
     }
 }
-fn refusal(code: &str, message: &str) -> Value {
+pub(super) fn refusal(code: &str, message: &str) -> Value {
     json!({"error": {"code": code, "message": message}})
 }
 

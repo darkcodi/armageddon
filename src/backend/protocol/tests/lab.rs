@@ -17,6 +17,9 @@ def note(key, value):
     with open(home / "notes", "a") as f: f.write(json.dumps([key, value]) + "\n")
 sid = arg("--resume" if "--resume" in args else "--session-id")
 message = json.loads(sys.stdin.readline())["message"]["content"]
+if message == "/compact":
+    for subtype in ("init", "compact_boundary"): send(type="system", subtype=subtype, session_id=sid)
+    sys.exit(send(type="result", subtype="success", session_id=sid, is_error=False))
 data = json.loads(message.splitlines()[-2])
 role, first = data["role"], "bridge_result" not in data
 

@@ -353,7 +353,8 @@ fn an_arrival_without_news_costs_nothing_for_drafts_of_named_items() {
         ..Default::default()
     }));
     let start = std::time::Instant::now();
-    for id in drafts.end..drafts.end + 100 {
+    let arrivals = drafts.end..drafts.end + 2_000;
+    for id in arrivals.clone() {
         // Another merge request, or a comment on this one that has no news.
         let (iid, head) = if id % 2 == 0 { (7, "b") } else { (118, "a") };
         s.events.push(about(id, iid, head));
@@ -363,7 +364,7 @@ fn an_arrival_without_news_costs_nothing_for_drafts_of_named_items() {
     assert!(took < std::time::Duration::from_secs(5), "{took:?}");
     assert!(s.proposals.iter().all(|p| p.status == Status::Pending));
 
-    s.events.push(about(drafts.end + 100, 118, "b"));
+    s.events.push(about(arrivals.end, 118, "b"));
     s.review_changes(Some(&[s.events.len() - 1]));
     assert!(s.proposals.iter().all(|p| p.status == Status::Superseded));
 }

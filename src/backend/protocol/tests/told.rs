@@ -82,6 +82,13 @@ if data["task"] == "Approve": note("draft", draft({gl}, "change.approve", item="
         next(&mut lab, "Look");
         let said = next(&mut lab, "Approve");
         assert_eq!(approved(&lab), [SHA, &sha], "{role}: {said}");
+
+        // Compaction gives it nothing new to read.
+        pushed(&mut lab, 14);
+        lab.link("gitlab:version:pay/api!118:14");
+        next(&mut lab, "/compact");
+        let last = lab.app.state.tasks.last().unwrap();
+        assert!(last.compact && last.told.is_empty(), "{:?}", last.told);
         let mut sessions = lab.notes(role);
         sessions.dedup();
         assert_eq!(sessions.len(), 1, "{role}: {sessions:?}");

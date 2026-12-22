@@ -357,6 +357,7 @@ fn a_late_answer_about_an_old_action_stays_in_view_and_wakes_nobody() {
     assert!(!s.can_send_again(p));
     // That was days ago, so it says nothing about the merge request today.
     assert_eq!(s.events, events);
+    assert!(p.told.is_empty());
     assert!(s.tasks.is_empty());
 }
 

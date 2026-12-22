@@ -77,7 +77,7 @@ pub(super) fn finish(
 }
 
 /// A Lead that works on selected files has no tools. It proposes the action with its answer.
-fn reply(rig: &mut Rig, turn: Turn, kind: &str, body: &str, event: Id) -> Id {
+pub(super) fn reply(rig: &mut Rig, turn: Turn, kind: &str, body: &str, event: Id) -> Id {
     let before = rig.app.state.proposals.len();
     let output = AgentOutput {
         actions: vec![Action {

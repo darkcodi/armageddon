@@ -59,7 +59,7 @@ pub fn generate() -> Result<(), Box<dyn std::error::Error>> {
             ("workstream", Chat(checkout)),
             ("workstream-settings", Workspace(checkout)),
             ("sorting-hat", Chat(0)),
-            ("failed-turn", Chat(sdk)),
+            ("failed-turn", Chat(checkout)),
             ("sdk-release", Chat(sdk)),
             ("proposals", Queue),
             ("linked-events", Events(Some(checkout))),
@@ -127,7 +127,7 @@ pub fn generate() -> Result<(), Box<dyn std::error::Error>> {
             if name == "failed-turn" {
                 let task = domain::Task {
                     id: preview.next + 1,
-                    stream: sdk,
+                    stream: checkout,
                     role: "Lead".into(),
                     status: "Failed".into(),
                     result: "You've hit your limit · resets 9pm (Europe/Berlin)".into(),

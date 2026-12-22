@@ -107,6 +107,8 @@ pub fn plan<'a>(events: impl Iterator<Item = &'a Event>, sort: bool) -> Plan<'a>
         clusters.seed(norm.bucket, norm.tokens, vec![e]);
     }
     if !sort && selected.len() > LIMIT {
+        // By time: Splunk lists the newest alert first, so that one has the lowest ID.
+        selected.sort_by_key(|e| (e.data.at, e.id));
         selected.drain(..selected.len() - LIMIT);
     }
     let mut groups = Vec::new();

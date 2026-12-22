@@ -294,6 +294,7 @@ impl State {
                 let failure = r.failure();
                 self.notice = failure.clone();
                 self.message(t.stream, "System", failure, vec![], None);
+                self.tasks[i].ended = self.messages.last().map(|m| m.id);
             }
         }
         self.report_children();

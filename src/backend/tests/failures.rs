@@ -1,5 +1,6 @@
 //! What the person reads when Claude Code fails: its own words, for every role.
 use super::*;
+use crate::live::tests::failures::{SIZES, chat};
 use serde_json::json;
 
 // Fails as `failure.json` in its home says, for all roles or for the one named there.
@@ -328,4 +329,100 @@ fn a_reply_without_an_answer_is_not_called_a_sorting_decision_in_the_hats_chat()
         s.tasks.last().unwrap(),
         "Claude Code did not return a valid reply.",
     );
+}
+
+// Posts four drafts with its tools before it hits the limit in the same turn.
+const LATE: &str = r##"#!/usr/bin/env python3
+import json, pathlib, subprocess, sys
+args = sys.argv
+if "--version" in args:
+    print("2.1.354 (Claude Code)"); sys.exit()
+def arg(key): return args[args.index(key)+1]
+def send(**v): print(json.dumps(v), flush=True)
+sid = arg("--session-id")
+sys.stdin.readline()
+send(type="system", subtype="init", session_id=sid, model="test-model")
+server = json.loads(pathlib.Path(arg("--mcp-config")).read_text())["mcpServers"]["armageddon"]
+relay = subprocess.Popen([sys.executable, "-c", '''
+import os, socket, sys
+s = socket.socket(socket.AF_UNIX)
+s.connect(sys.argv[1])
+s.sendall((os.environ["RUN_SECRET"]+"\\n").encode())
+answers = s.makefile("rb")
+for line in sys.stdin:
+    s.sendall(line.encode())
+    print(answers.readline().decode(), end="", flush=True)
+''', server["args"][-1]], env={"RUN_SECRET": next(iter(server["env"].values()))},
+    stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+def rpc(i, method, **params):
+    print(json.dumps(dict(jsonrpc="2.0", id=i, method=method, params=params)), file=relay.stdin, flush=True)
+    return json.loads(relay.stdout.readline())["result"]
+rpc(1, "initialize", protocolVersion="2025-03-26", capabilities={}, clientInfo={"name": "mock", "version": "1"})
+for n in range(2, 6):
+    draft = dict(to="Maya", text=f"Send the notes for part {n}.")
+    assert not rpc(n, "tools/call", name="propose_promise", arguments=draft).get("isError")
+send(type="result", subtype="success", session_id=sid, is_error=True, num_turns=5,
+    result="You've hit your limit · resets 9pm (Europe/Berlin)")
+relay.stdin.close(); relay.wait()
+sys.exit(1)
+"##;
+const LIMIT: &str = "You've hit your limit · resets 9pm (Europe/Berlin)";
+
+#[test]
+fn a_lead_that_fails_after_its_drafts_says_why_below_them() {
+    if !isolated_cli(
+        "backend::tests::failures::a_lead_that_fails_after_its_drafts_says_why_below_them",
+        LATE,
+        "",
+    ) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, _) = Backend::open(Context::default(), dir.path()).unwrap();
+    submit(
+        &backend,
+        Command::Create {
+            name: "Release".into(),
+            first: String::new(),
+        },
+    );
+    let stream = wait_for(&backend, |s| !s.streams.is_empty()).streams[0].id;
+    let s = ask(&backend, stream, "Who is waiting for what?");
+    assert_eq!(s.proposals.len(), 4);
+    assert_told(&s, &s.tasks[0], LIMIT);
+    for size in SIZES {
+        chat(&s, stream, size).assert_in_its_row("Failed", LIMIT);
+    }
+    drop(backend);
+    let (_backend, s) = Backend::open(Context::default(), dir.path()).unwrap();
+    assert!(s.notice.is_empty());
+    for size in SIZES {
+        chat(&s, stream, size).assert_in_its_row("Failed", LIMIT);
+    }
+}
+
+#[test]
+fn subagents_that_fail_with_the_same_words_each_say_so_where_they_ended() {
+    let mut s = seeded();
+    let lead = s.queue(1, "Lead", "Check it".into(), vec![]).clone();
+    let [build, tests] = ["Check build", "Check tests"].map(|label| {
+        let look = armageddon_agents::SubagentCapability::ReadOnly;
+        s.delegate(&lead, label.into(), "Look".into(), look, None)
+            .unwrap()
+    });
+    for (task, label) in [(tests, "Check tests"), (build, "Check build")] {
+        s.complete(task, Err(LIMIT.into()));
+        for size in SIZES {
+            chat(&s, 1, size).assert_in_its_row(&format!("Failed  ·  {label}"), LIMIT);
+        }
+        for _ in 0..6 {
+            s.message(
+                1,
+                "Lead",
+                "Another part is ready.\n".repeat(6),
+                vec![],
+                None,
+            );
+        }
+    }
 }

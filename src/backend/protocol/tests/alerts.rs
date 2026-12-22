@@ -150,6 +150,12 @@ impl Splunk {
 
     /// The Sorting Hat's turn. Returns the titles and texts it was asked about.
     fn sort(&mut self, links: impl Fn(&Event) -> Vec<Id>) -> Vec<String> {
+        self.decide(|e| Routing {
+            links: links(e),
+            ..Default::default()
+        })
+    }
+    fn decide(&mut self, route: impl Fn(&Event) -> Routing) -> Vec<String> {
         let started = self.app.change(|s| s.begin_sort());
         assert!(started, "nothing to sort: {}", self.app.state.notice);
         let t = self.app.state.tasks.last().unwrap().clone();
@@ -165,9 +171,8 @@ impl Splunk {
             .map(|e| Routing {
                 event: e.id,
                 event_revision: e.revision,
-                links: links(e),
                 reason: "Checked".into(),
-                ..Default::default()
+                ..route(e)
             })
             .collect();
         crate::splunk::expand(input.log_groups, &mut routing);
@@ -380,4 +385,52 @@ fn all_alerts_reach_their_lead_when_log_lines_come_with_them() {
     assert_eq!((titles.len(), lines), (25, 1), "{titles:?}");
     assert!(titles.iter().any(|t| t.contains("db29")), "{titles:?}");
     assert!(prompt.contains("the last 25 of 30"), "{prompt}");
+}
+
+/// Splunk lists the newest alert first. So the newest one of a scan is saved first.
+#[test]
+fn a_lead_gets_the_newest_alerts_of_a_long_suggestion() {
+    for lines in [0, 1] {
+        let mut s = Splunk::watching(
+            &["owner:ops", "query:timeouts"],
+            json!({"alert_owners":["ops"],"queries":[{"name":"timeouts","query":"index=app timeout"}]}),
+        );
+        if lines > 0 {
+            s.log("ERROR timeout connecting to db shard 3");
+        }
+        for n in 0..40 {
+            s.fire(&format!("Disk full on db{n}"), 6);
+        }
+        s.scan();
+        while !s.waiting().is_empty() {
+            let known = s.app.state.proposals.last();
+            let key = known.and_then(Proposal::pending_stream_key);
+            let key = key.unwrap_or("new_disks".into());
+            s.decide(|_| Routing {
+                propose: "Disks".into(),
+                proposal_key: key.clone(),
+                ..Default::default()
+            });
+        }
+        let [p] = &s.app.state.proposals[..] else {
+            panic!("{:?}", s.app.state.proposals)
+        };
+        let accept = Command::Decide {
+            id: p.id,
+            revision: p.revision,
+            approve: true,
+        };
+        assert!(s.app.change(|state| state.command(accept)));
+
+        let t = s.app.state.tasks.last().unwrap();
+        assert_eq!((t.role.as_str(), t.log_wake), ("Lead", lines > 0));
+        assert!(t.prompt.contains("the last 25 of 40"), "{}", t.prompt);
+        let input = s.app.state.input(t);
+        let alerts = input.events.iter().filter(|e| !crate::splunk::is_log(e));
+        let titles: Vec<_> = alerts.map(|e| e.data.title.clone()).collect();
+        let newest: Vec<_> = (15..40).map(|n| format!("Disk full on db{n}")).collect();
+        assert_eq!(titles, newest);
+        let found: usize = input.log_groups.iter().map(|g| g.occurrences).sum();
+        assert_eq!(found, lines);
+    }
 }

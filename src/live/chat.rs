@@ -204,7 +204,7 @@ impl Desktop<'_> {
             } else if task.status == "Failed" {
                 failed.insert(task.failure());
             }
-            log.push((task.id, Entry::Task(task)));
+            log.push((self.s.stands_at(task), Entry::Task(task)));
         }
         // Completed subagents are already expandable in the task row, and a
         // failed turn says why in its own. Their message stays in history as
@@ -668,6 +668,7 @@ impl Desktop<'_> {
             a.w = w;
         }
         if !task.result.is_empty() && (open || !done) {
+            self.reasons.insert(task.id, a.y + 18.);
             a.y = para(&p, x + 41., a.y + 7., w - 51., &task.result, 15., t.ink) + 8.;
         }
         a.y += 13.;

@@ -138,13 +138,19 @@ impl State {
         // but bound the single Lead turn to the usual batch size.
         let mut prompt =
             "Review the new linked activity and report anything that needs attention.".to_owned();
+        let mut recent = events.clone();
         if events.len() > LIMIT {
             prompt.push_str(&format!(
                 " You have the last {LIMIT} of {} linked events.",
                 events.len()
             ));
+            // By time: the newest event of a scan can have the lowest ID.
+            recent.sort_by_key(|&id| {
+                let e = crate::splunk::event(&self.events, id);
+                (e.map(|e| e.data.at), id)
+            });
+            recent.drain(..events.len() - LIMIT);
         }
-        let recent = events[events.len().saturating_sub(LIMIT)..].to_vec();
         self.message(stream, "Wake", String::new(), events, None);
         let recheck = self.to_review(stream, &recent);
         self.queue(stream, "Lead", prompt, recent).recheck = recheck;

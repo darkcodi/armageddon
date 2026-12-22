@@ -4,7 +4,7 @@ use domain::{Delivery, Message, Workspace};
 mod away;
 mod characters;
 mod events;
-mod failures;
+pub(crate) mod failures;
 mod import;
 pub(crate) mod notices;
 mod start;

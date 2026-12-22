@@ -112,6 +112,8 @@ pub struct Live {
     tasks: BTreeSet<Id>,
     /// How each answer to a lookup begins, and whether all of it is open.
     answers: BTreeMap<Id, (String, bool)>,
+    /// The failed turn that the notice is about, and whether its row could be read.
+    told: Option<(Id, bool)>,
     limit: usize,
 }
 
@@ -119,6 +121,8 @@ struct Desktop<'a> {
     v: &'a mut Live,
     s: &'a State,
     send: &'a mut dyn FnMut(Command),
+    /// Where this page says why turns ended early.
+    reasons: BTreeMap<Id, f32>,
 }
 
 fn pending(q: &Proposal) -> bool {
@@ -154,6 +158,7 @@ impl Live {
             latest_batch: None,
             tasks: BTreeSet::new(),
             answers: BTreeMap::new(),
+            told: None,
             limit: 100,
         }
     }
@@ -285,6 +290,7 @@ impl Live {
             v: self,
             s: state,
             send,
+            reasons: BTreeMap::new(),
         }
         .show(ui);
     }
@@ -310,7 +316,12 @@ impl Desktop<'_> {
         self.header(ui, &t, side, w);
         t.rule(p, side, 68., w - side);
         let mut top = 69.;
-        if !self.s.notice.is_empty() && !self.told(screen) {
+        // The row of a failed turn says what the banner would, while it can be read.
+        let failed = self.failed(screen);
+        let told = self.v.told.filter(|(id, _)| failed == Some(*id));
+        let read = told.map(|(_, read)| read);
+        let banner = !self.s.notice.is_empty() && (failed.is_none() || read == Some(false));
+        if banner {
             let width = w - side - 160.;
             let galley = paragraph(p, &self.s.notice, width, 14., t.ink);
             let height = (galley.size().y + 22.).clamp(52., 120.);
@@ -348,7 +359,7 @@ impl Desktop<'_> {
         let viewport = rect(side + 1., top, w - side - 1., end - top);
         let mut child = ui.new_child(UiBuilder::new().max_rect(viewport).id_salt(screen));
         child.set_clip_rect(viewport);
-        ScrollArea::vertical()
+        let scroll = ScrollArea::vertical()
             .auto_shrink([false, false])
             .stick_to_bottom(chat)
             .show(&mut child, |ui| {
@@ -381,7 +392,21 @@ impl Desktop<'_> {
                     Guideline(id) => self.guideline(a, id),
                 }
                 a.ui.set_min_height((a.y - origin + 28.).max(1.));
+                origin
             });
+        if let Some(id) = failed {
+            let h = scroll.inner_rect.height();
+            let read = self.reasons.get(&id).is_some_and(|y| {
+                let y = y - scroll.inner - scroll.state.clamped_offset().y;
+                // Newer things push the row up in a chat and down among agents.
+                // If it left the other way, the person scrolled on.
+                (10.0..h - 10.).contains(&y) || read == Some(true) && chat == (y > h / 2.)
+            });
+            self.v.told = Some((id, read));
+            if read == banner {
+                ui.ctx().request_repaint();
+            }
+        }
         if chat
             && self.v.screen == screen
             && let Chat(id) = screen
@@ -413,11 +438,17 @@ impl Desktop<'_> {
         }
     }
 
-    /// The row of a failed turn on this page says what the banner would.
-    fn told(&self, screen: Screen) -> bool {
-        matches!(screen, Chat(id) | Agents(id) if self.s.tasks.iter().any(|t| {
-            t.stream == id && t.status == "Failed" && t.failure() == self.s.notice
-        }))
+    /// The failed turn that the notice is about, if it has a row on this page.
+    /// Others may have failed with the same words before, here or elsewhere.
+    fn failed(&self, screen: Screen) -> Option<Id> {
+        let (Chat(id) | Agents(id)) = screen else {
+            return None;
+        };
+        let tasks = self.s.tasks.iter();
+        let last = tasks
+            .filter(|t| t.status == "Failed" && t.failure() == self.s.notice)
+            .max_by_key(|t| self.s.stands_at(t))?;
+        (last.stream == id).then_some(last.id)
     }
 
     fn header(&mut self, ui: &mut Ui, t: &Theme, side: f32, w: f32) {

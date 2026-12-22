@@ -532,6 +532,9 @@ pub struct Task {
     pub activity: Vec<String>,
     #[serde(default)]
     pub bridge_reply: Option<Id>,
+    /// The message that says how it failed, which is where it ended.
+    #[serde(default)]
+    pub ended: Option<Id>,
     #[serde(default)]
     pub label: String,
     #[serde(default)]
@@ -702,6 +705,22 @@ impl State {
     }
     pub fn proposal(&self, id: Id) -> Option<&Proposal> {
         self.proposals.iter().find(|p| p.id == id)
+    }
+    /// Where a turn stands in its chat. A failed one takes the place of the
+    /// message about it, below everything that it did before.
+    pub fn stands_at(&self, t: &Task) -> Id {
+        if t.status != "Failed" {
+            return t.id;
+        }
+        t.ended.unwrap_or_else(|| {
+            // Earlier builds saved the same message, but not which one it is.
+            let text = t.failure();
+            let after = self.messages.partition_point(|m| m.id <= t.id);
+            let mut later = self.messages.iter().skip(after);
+            later
+                .find(|m| m.stream == t.stream && m.author == "System" && m.text == text)
+                .map_or(t.id, |m| m.id)
+        })
     }
     /// The bridge of a lookup or action.
     pub fn carrier(&self, p: &Proposal) -> Option<Id> {

@@ -426,19 +426,17 @@ impl State {
                 if first_scan {
                     self.events[idx].pending = true;
                 }
-                if c.wire.is_some() && !stale::edited(&self.events[idx], &data) {
-                    if stale::refresh(&mut self.events[idx], data, &mut self.next) {
-                        arrivals.push(idx);
-                    }
-                } else if c.wire.is_some() || stale::replacement(&self.events[idx], &data) {
+                let event = &mut self.events[idx];
+                if stale::edited(event, &data) {
                     self.next += 1;
-                    let event = &mut self.events[idx];
-                    if c.wire.is_some() && data.target["deleted"] == true {
+                    if data.target["deleted"] == true {
                         event.pending = false;
                     }
                     stale::refresh(event, data, &mut self.next);
                     event.revision += 1;
                     event.changed = self.next;
+                    arrivals.push(idx);
+                } else if stale::refresh(event, data, &mut self.next) {
                     arrivals.push(idx);
                 }
                 continue;

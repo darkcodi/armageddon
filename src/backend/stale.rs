@@ -4,38 +4,6 @@
 //! identifiers parsed from free text.
 use super::*;
 
-fn version(d: &Delivery) -> i64 {
-    // Notes can carry an MR/issue snapshot newer than the note itself.
-    d.target["state"]["updated"]
-        .as_str()
-        .and_then(|s| {
-            chrono::DateTime::parse_from_rfc3339(s)
-                .or_else(|_| chrono::DateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f%z"))
-                .ok()
-        })
-        .map_or_else(|| d.at.saturating_mul(1_000_000), |t| t.timestamp_micros())
-}
-
-// Some providers repeat an immutable delivery key with fresh mutable
-// metadata (MR head, issue assignment, Slack's latest reply). Exact replays
-// must remain inert, and an older backfill must never roll the state back.
-pub(super) fn replacement(old: &Event, new: &Delivery) -> bool {
-    let a = &old.data.target;
-    let b = &new.target;
-    if !a["object"].is_string()
-        || a["object"] != b["object"]
-        || b["state"].is_null()
-        || a["state"] == b["state"]
-    {
-        return false;
-    }
-    match old.source {
-        Source::Slack => providers::slack_changed(&old.data, new, true).is_some(),
-        Source::GitLab | Source::Jira | Source::Sentry => version(new) >= version(&old.data),
-        _ => false,
-    }
-}
-
 // A bridge repeats an event with whatever it reads along: reactions, reviewers, labels, the
 // latest reply. Only another text, or another place, is an edit.
 pub(super) fn edited(old: &Event, new: &Delivery) -> bool {
@@ -193,43 +161,6 @@ pub(super) struct Outdated {
     pub told: Option<Told>,
 }
 
-fn conflict(
-    base: &Event,
-    incoming: &Event,
-    thread: bool,
-    dependency: bool,
-) -> Option<&'static str> {
-    let a = &base.data;
-    let b = &incoming.data;
-    if a.target["v1"].is_object()
-        || base.id == incoming.id
-        || base.connection != incoming.connection
-        || !a.target["object"].is_string()
-        || a.target["object"] != b.target["object"]
-    {
-        return None;
-    }
-    if base.source == Source::Slack {
-        return providers::slack_changed(a, b, thread || dependency);
-    }
-    let before = &a.target["state"];
-    let after = &b.target["state"];
-    if version(b) < version(a) {
-        return None;
-    }
-    if base.source == Source::GitLab
-        && before["sha"].is_string()
-        && after["sha"].is_string()
-        && before["sha"] != after["sha"]
-    {
-        return Some("The merge request head changed");
-    }
-    if (before != after && !after.is_null()) || (b.at > a.at && (dependency || before.is_null())) {
-        return Some("New activity changed the evidence");
-    }
-    None
-}
-
 impl State {
     // Drafts of earlier versions don't say what they are written for. Their events still do,
     // because any change has outdated them until now.
@@ -258,71 +189,30 @@ impl State {
         }
     }
 
-    // At intake inspect only the arriving rows. At draft time, restart and
-    // dispatch also check evidence already present, including arrivals during
-    // a model turn. Source time orders observations, not scan or routing time.
-    pub(super) fn unsupported(
-        &self,
-        p: &Proposal,
-        observed: Id,
-        arrivals: Option<&[usize]>,
-    ) -> Option<Outdated> {
-        let Change::Action(kind) = &p.change else {
+    // What a draft answers or cites, if it isn't as it was at `observed`.
+    fn unsupported(&self, p: &Proposal, observed: Id) -> Option<Outdated> {
+        if !matches!(p.change, Change::Action(_)) {
             return None;
-        };
-        let by = |event: Id, why: String| {
+        }
+        p.events.iter().find_map(|&id| {
+            let why = match crate::splunk::event(&self.events, id) {
+                None => format!("Evidence event #{id} is unavailable."),
+                Some(e) if e.changed > observed => {
+                    format!("{} updated event #{id}.", e.source.name())
+                }
+                Some(_) => return None,
+            };
             Some(Outdated {
-                event: Some(event),
+                event: Some(id),
                 why,
                 told: None,
             })
-        };
-        // A named item has no event of its own. Then all of them are evidence.
-        for (i, &id) in (usize::from(p.item.is_some())..).zip(&p.events) {
-            let Some(base) = crate::splunk::event(&self.events, id) else {
-                return by(id, format!("Evidence event #{id} is unavailable."));
-            };
-            // MCP exposes message content without edit timestamps. An edit
-            // replaces the same delivery and invalidates every related draft.
-            if base.changed > observed
-                && (i > 0
-                    || kind == "message.reply"
-                    || base.source != Source::Slack
-                    || base.data.target["v1"].is_object()
-                    || base.data.target["state"]["content"].is_string())
-            {
-                return by(id, format!("{} updated event #{id}.", base.source.name()));
-            }
-            let check = |other: &Event| {
-                let why = conflict(base, other, kind == "message.reply", i > 0)?;
-                Some((
-                    other.id,
-                    format!(
-                        "{why} · {} event #{} supersedes evidence #{}.",
-                        other.source.name(),
-                        other.id,
-                        id
-                    ),
-                ))
-            };
-            let reason = match arrivals {
-                Some(indices) => indices
-                    .iter()
-                    .rev()
-                    .find_map(|&idx| check(&self.events[idx])),
-                None => self.events.iter().rev().find_map(check),
-            };
-            if let Some((event, why)) = reason {
-                return by(event, why);
-            }
-        }
-        None
+        })
     }
 
     // Everything that can stop a draft that was made at `observed`.
     pub(super) fn outdated(&self, p: &Proposal, observed: Id) -> Option<Outdated> {
-        self.new_commit(p)
-            .or_else(|| self.unsupported(p, observed, None))
+        self.new_commit(p).or_else(|| self.unsupported(p, observed))
     }
 
     // Ends the waiting drafts that what arrived has changed. None looks through everything.
@@ -332,15 +222,15 @@ impl State {
             let heads = rows.filter_map(|e| Some((topic(e), detail(&e.data, COMMIT)?.into())));
             heads.collect()
         });
-        self.review(arrivals, heads);
+        self.review(heads);
     }
     // The same for what a lookup or a refusal says.
     pub(super) fn learned(&mut self, told: &[Told]) {
         let heads = told.iter().filter(|t| t.field == COMMIT);
         let heads = heads.map(|t| (t.about.clone(), t.value.clone()));
-        self.review(Some(&[]), Some(heads.collect()));
+        self.review(Some(heads.collect()));
     }
-    fn review(&mut self, arrivals: Option<&[usize]>, heads: Option<Vec<((Id, String), String)>>) {
+    fn review(&mut self, heads: Option<Vec<((Id, String), String)>>) {
         // A merge request is only searched for its newest commit if another one has turned up,
         // and once for all of its drafts.
         let mut newest = HashMap::new();
@@ -360,7 +250,7 @@ impl State {
                 let new = new.filter(|(_, value, _)| *value != drafted)?;
                 Some(told::newer(self.writes_to(p)?, COMMIT, new, false))
             });
-            let why = new.or_else(|| self.unsupported(p, p.id, arrivals));
+            let why = new.or_else(|| self.unsupported(p, p.id));
             changes.extend(why.map(|why| (idx, why)));
         }
         for (idx, why) in changes {

@@ -302,16 +302,6 @@ pub(in crate::backend) fn delivery(mut e: p::Event, scan: Option<&p::RequestId>)
             "deleted": e.deleted,
             // Scan now is normal intake. Only an agent's read is private to that request.
             "requested": e.request_id.as_ref().is_some_and(|r|Some(r)!=scan),
-            "state": {
-                "kind": e.kind,
-                "deleted": e.deleted,
-                "object": subject,
-                "title": title,
-                "body": body,
-                "fields": value["fields"],
-                "destination": value["location"]["ref"],
-                "occurred_at": value["occurred_at"]
-            },
             "v1": value
         }),
         title,

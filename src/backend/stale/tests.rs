@@ -14,23 +14,31 @@ fn ingest(s: &mut State, connection: Id, data: Delivery) {
     );
 }
 
-fn slack(ts: &str, edit: &str, own: bool) -> Delivery {
+fn event(key: &str, item: &str, kind: &str, text: &str) -> Delivery {
     Delivery {
-        key: format!("C1/{ts}/{edit}"),
-        at: 10,
-        target: json!({"object":"C1/10.000001","channel":"C1","root":"10.000001","ts":ts,
-            "own":own,"state":{"ts":ts,"edit":(!edit.is_empty()).then_some(edit)}}),
+        key: key.into(),
+        at: 100,
+        target: json!({"object":item,"v1":{"kind":kind,"text":text}}),
         ..Default::default()
     }
 }
-
-fn mr(key: &str, at: Time, sha: &str) -> Delivery {
-    Delivery {
-        key: key.into(),
-        at,
-        target: json!({"object":"projects/1/merge_requests/1","state":{"sha":sha}}),
-        ..Default::default()
-    }
+fn slack(ts: &str, text: &str) -> Delivery {
+    let thread = "slack:thread:C1:10.000001";
+    event(
+        &format!("slack:msg:C1:{ts}"),
+        thread,
+        "message.channel",
+        text,
+    )
+}
+fn mr(note: &str, text: &str) -> Delivery {
+    let item = "gitlab:mr:pay/api!1";
+    event(
+        &format!("gitlab:note:{note}"),
+        item,
+        "change.commented",
+        text,
+    )
 }
 
 fn setup() -> State {
@@ -54,8 +62,8 @@ fn setup() -> State {
         });
     }
     s.next = 4;
-    ingest(&mut s, 2, slack("10.000001", "", false));
-    ingest(&mut s, 3, mr("a", 100, "abc"));
+    ingest(&mut s, 2, slack("10.000001", "Is it ready?"));
+    ingest(&mut s, 3, mr("a", "Ready"));
     for e in &mut s.events {
         e.links.push(1);
         e.pending = false;
@@ -90,15 +98,13 @@ fn cross_bridge_target_changes_cancel_countdowns_once_and_survive_restart() {
         s.proposal(countdown).unwrap().status,
         Status::Countdown(_)
     ));
-    ingest(&mut s, 4, mr("b", 120, "def"));
-    ingest(&mut s, 3, mr("old", 99, "def"));
-    ingest(&mut s, 3, mr("a", 100, "abc"));
-    let mut other = mr("other", 110, "def");
-    other.target["object"] = json!("projects/1/merge_requests/2");
-    ingest(&mut s, 3, other);
+    // Another account, another comment, and the same one again.
+    ingest(&mut s, 4, mr("a", "Not yet"));
+    ingest(&mut s, 3, mr("b", "Not yet"));
+    ingest(&mut s, 3, mr("a", "Ready"));
     assert!(s.tasks.is_empty());
-    ingest(&mut s, 3, mr("b", 120, "def"));
-    ingest(&mut s, 3, mr("b", 120, "def"));
+    ingest(&mut s, 3, mr("a", "Not yet"));
+    ingest(&mut s, 3, mr("a", "Not yet"));
     assert_eq!(s.tasks.len(), 1);
     assert_eq!(s.tasks[0].recheck, [pending, countdown]);
     let input = s.input(&s.tasks[0]);
@@ -108,7 +114,7 @@ fn cross_bridge_target_changes_cancel_countdowns_once_and_survive_restart() {
         let p = s.proposal(id).unwrap();
         assert_eq!(p.status, Status::Superseded);
         assert_eq!(p.revision, 2);
-        assert!(p.note.contains("head changed"));
+        assert_eq!(p.note, "GitLab updated event #6.");
         assert!(s.decide(id, 1, true).is_err());
     }
     let dir = tempfile::tempdir().unwrap();
@@ -123,13 +129,14 @@ fn cross_bridge_target_changes_cancel_countdowns_once_and_survive_restart() {
 }
 
 #[test]
-fn changed_head_on_a_replay_invalidates_without_duplicating_or_upgrading_an_old_turn() {
+fn an_edit_invalidates_without_duplicating_or_upgrading_an_old_turn() {
     let mut s = setup();
     let id = draft(&mut s, "First");
     let observed = s.next;
-    ingest(&mut s, 3, mr("a", 100, "def"));
+    ingest(&mut s, 3, mr("a", "Not yet"));
     assert_eq!(s.events.len(), 2);
     assert_eq!(s.proposal(id).unwrap().status, Status::Superseded);
+    assert_eq!(s.proposal(id).unwrap().changed_by, Some(6));
     assert_eq!(s.event(6).unwrap().revision, 2);
     s.connections[0]
         .policies
@@ -138,36 +145,17 @@ fn changed_head_on_a_replay_invalidates_without_duplicating_or_upgrading_an_old_
     late.observed = Some(observed);
     s.suggest_action(1, late, false, false).unwrap();
     assert_eq!(s.proposals.last().unwrap().status, Status::Superseded);
-    ingest(&mut s, 3, mr("a", 99, "abc"));
-    assert_eq!(s.event(6).unwrap().data.target["state"]["sha"], "def");
     assert_eq!(s.tasks.len(), 1);
-}
 
-#[test]
-fn new_evidence_during_drafting_blocks_automatic_send_and_review_is_manual() {
-    let mut s = setup();
-    let first = draft(&mut s, "Old proposal");
-    let observed = s.next;
-    ingest(&mut s, 3, mr("b", 101, "def"));
-    s.connections[0]
-        .policies
-        .insert("message.reply".into(), Policy::Always);
-    let mut late = action("Out of date");
-    late.observed = Some(observed);
-    s.suggest_action(1, late, false, false).unwrap();
-    assert_eq!(s.proposals.last().unwrap().status, Status::Superseded);
-    let newest = s.events.last_mut().unwrap();
-    newest.links.push(1);
-    let mut replacement = action("Recovered");
-    replacement.depends_on = vec![newest.id];
+    // What the review proposes instead waits all the same.
     let t = &s.tasks[0];
-    assert!(t.recheck.contains(&first));
+    assert!(t.recheck.contains(&id));
     let allowed = s.input(t).capabilities;
     s.complete(
         t.id,
         Ok(agents::Turn {
             output: AgentOutput {
-                actions: vec![replacement],
+                actions: vec![action("Recovered")],
                 ..Default::default()
             },
             allowed,
@@ -181,7 +169,7 @@ fn new_evidence_during_drafting_blocks_automatic_send_and_review_is_manual() {
 }
 
 #[test]
-fn slack_thread_replies_do_not_invalidate_reactions_but_edits_do() {
+fn another_message_in_the_thread_does_not_invalidate_a_reply_or_reaction_but_an_edit_does() {
     let mut s = setup();
     let reply = draft(&mut s, "Reply");
     let mut reaction = action("eyes");
@@ -189,12 +177,16 @@ fn slack_thread_replies_do_not_invalidate_reactions_but_edits_do() {
     reaction.depends_on.clear();
     s.suggest_action(1, reaction, false, false).unwrap();
     let react = s.proposals.last().unwrap().id;
-    ingest(&mut s, 2, slack("10.000002", "", true));
-    assert!(s.proposal(reply).unwrap().note.contains("already replied"));
-    assert_eq!(s.proposal(react).unwrap().status, Status::Pending);
-    ingest(&mut s, 2, slack("10.000001", "10.000003", false));
-    assert_eq!(s.proposal(react).unwrap().status, Status::Superseded);
-    assert!(s.proposal(react).unwrap().note.contains("edited"));
+    ingest(&mut s, 2, slack("10.000002", "Me too"));
+    for id in [reply, react] {
+        assert_eq!(s.proposal(id).unwrap().status, Status::Pending);
+    }
+    ingest(&mut s, 2, slack("10.000001", "Is it ready now?"));
+    for id in [reply, react] {
+        let p = s.proposal(id).unwrap();
+        assert_eq!(p.status, Status::Superseded);
+        assert_eq!(p.note, "Slack updated event #5.");
+    }
 }
 
 #[test]
@@ -274,10 +266,10 @@ fn dispatch_precondition_failures_prompt_review_but_attempted_outcomes_are_prese
         let id = draft(&mut s, body);
         s.decide(id, 1, true).unwrap();
         s.dispatched(id, result);
-        ingest(&mut s, 4, mr(body, 110, "def"));
+        ingest(&mut s, 3, mr("a", body));
         assert_eq!(s.proposal(id).unwrap().status, expected);
     }
-    ingest(&mut s, 3, mr("b", 110, "def"));
+    ingest(&mut s, 3, mr("a", "Not yet"));
     assert_eq!(s.proposals[1].status, Status::Sent);
     assert_eq!(s.proposals[2].status, Status::Unknown);
     assert_eq!(s.tasks.len(), 1);
@@ -370,37 +362,11 @@ fn an_arrival_without_news_costs_nothing_for_drafts_of_named_items() {
 }
 
 #[test]
-fn a_thread_summary_replay_cancels_a_reply_but_not_an_unrelated_reaction() {
-    let mut s = setup();
-    let reply = draft(&mut s, "Answer");
-    let mut reaction = action("eyes");
-    reaction.kind = "message.react".into();
-    s.suggest_action(1, reaction, false, false).unwrap();
-    let reaction = s.proposals.last().unwrap().id;
-    let mut refreshed = slack("10.000001", "", false);
-    refreshed.target["state"]["last"] = json!("10.000002");
-    ingest(&mut s, 2, refreshed.clone());
-    ingest(&mut s, 2, refreshed);
-    assert_eq!(s.events.len(), 2);
-    assert_eq!(s.proposal(reply).unwrap().status, Status::Superseded);
-    assert_eq!(s.proposal(reaction).unwrap().status, Status::Pending);
-    assert_eq!(s.tasks.len(), 1);
-}
-
-#[test]
-fn later_routing_and_read_followups_keep_the_review_requirement() {
+fn read_followups_keep_the_review_requirement() {
     let mut s = setup();
     let id = draft(&mut s, "Original");
-    ingest(&mut s, 3, mr("b", 120, "def"));
-    let event = s.events.last().unwrap().id;
-    assert_eq!(s.proposal(id).unwrap().changed_by, Some(event));
-    s.command(Command::Link {
-        event,
-        revision: 1,
-        remove: None,
-        add: Some(1),
-    })
-    .unwrap();
+    ingest(&mut s, 3, mr("a", "Not yet"));
+    let event = 6;
     let wake = s.tasks.last().unwrap();
     assert_eq!(wake.recheck, [id]);
     let turn = s.input(wake);
@@ -499,7 +465,7 @@ fn withdrawing_a_countdown_cannot_touch_system_or_decided_proposals() {
 fn delegated_review_cannot_turn_into_an_automatic_write() {
     let mut s = setup();
     let id = draft(&mut s, "Initial");
-    ingest(&mut s, 3, mr("b", 120, "def"));
+    ingest(&mut s, 3, mr("a", "Not yet"));
     s.complete(
         s.tasks[0].id,
         Ok(agents::Turn {
@@ -550,22 +516,6 @@ fn delegated_review_cannot_turn_into_an_automatic_write() {
         }),
     );
     assert_eq!(s.proposals.last().unwrap().status, Status::Pending);
-}
-
-#[test]
-fn slack_mcp_edit_supersedes_a_reaction_without_an_edit_timestamp() {
-    let mut s = setup();
-    s.events[0].data.target["state"]["content"] = json!("before");
-    let mut reaction = action("eyes");
-    reaction.kind = "message.react".into();
-    s.suggest_action(1, reaction, false, false).unwrap();
-    let mut edited = s.events[0].data.clone();
-    edited.target["state"]["content"] = json!("after");
-    ingest(&mut s, 2, edited.clone());
-    ingest(&mut s, 2, edited);
-    assert_eq!(s.events.len(), 2);
-    assert_eq!(s.events[0].revision, 2);
-    assert_eq!(s.proposals.last().unwrap().status, Status::Superseded);
 }
 
 #[test]

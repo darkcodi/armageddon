@@ -1,6 +1,6 @@
 //! Offline demo capabilities and comparison of historical delivery metadata.
 //! All live provider operations run in the managed bridges.
-use crate::domain::{Connection, Delivery, Source, Time};
+use crate::domain::{Connection, Source};
 use armageddon_proto::{SettingsGet, SettingsPut, error::Problem};
 use serde_json::{Map, Value};
 
@@ -34,69 +34,12 @@ pub fn outdated(why: &str) -> String {
     format!("{OUTDATED}{why}")
 }
 
-fn s<'a>(v: &'a Value, key: &str) -> &'a str {
-    v[key].as_str().unwrap_or_default()
-}
 /// A channel (C), a private group (G) or a DM (D).
 pub(crate) fn is_conversation_id(id: &str) -> bool {
     let mut bytes = id.bytes();
     matches!(bytes.next(), Some(b'C' | b'G' | b'D'))
         && (9..=20).contains(&id.len())
         && bytes.all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
-}
-
-// Slack message ids are decimal seconds. Never round two replies in the
-// same second together, or compare the numeric part lexicographically.
-fn instant(ts: &str) -> Option<(Time, u32)> {
-    let (seconds, fraction) = ts.split_once('.')?;
-    if fraction.len() > 9 || !fraction.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    Some((
-        seconds.parse().ok()?,
-        fraction.parse::<u32>().ok()? * 10u32.pow(9 - fraction.len() as u32),
-    ))
-}
-
-fn activity(state: &Value) -> Option<(Time, u32)> {
-    let ts = instant(s(state, "ts"))?;
-    Some(if state["edit"].is_null() {
-        ts
-    } else {
-        ts.max(instant(s(state, "edit"))?)
-    })
-}
-
-pub(crate) fn slack_changed(
-    base: &Delivery,
-    incoming: &Delivery,
-    thread: bool,
-) -> Option<&'static str> {
-    let a = &base.target;
-    let b = &incoming.target;
-    let before = &a["state"];
-    let after = &b["state"];
-    let anchor = activity(before)?;
-    if a["ts"] == b["ts"]
-        && (activity(after)? > anchor
-            || (before["content"].is_string() && before["content"] != after["content"]))
-    {
-        return Some("The Slack message was edited");
-    }
-    if thread {
-        if activity(after)? > anchor {
-            return Some(if b["own"] == true {
-                "You already replied in Slack"
-            } else {
-                "The Slack thread changed"
-            });
-        }
-        let last = instant(s(after, "last"));
-        if last > Some(anchor) && last > instant(s(before, "last")) {
-            return Some("The Slack thread has a new reply");
-        }
-    }
-    None
 }
 
 // Use the same contracts as the child processes for initial setup and edits.

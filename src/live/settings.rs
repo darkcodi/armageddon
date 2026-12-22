@@ -68,7 +68,11 @@ impl Desktop<'_> {
         }
         a.heading(
             "Workstream settings",
-            "Connect a local Git repository to prepare changes for review.",
+            if self.s.demo {
+                "Demo mode saves paths for this session without accessing your files."
+            } else {
+                "Connect a local Git repository to prepare changes for review."
+            },
         );
         a.field(
             "Repository folder",
@@ -100,7 +104,11 @@ impl Desktop<'_> {
         }
         a.y += 64.;
         if !s.folder.is_empty() && !changed {
-            a.note("When Edit is enabled, Coder can send the contents of these files to Claude Code. Use up to 32 tracked paths relative to the repository, one per line. Exclude secrets.");
+            a.note(if self.s.demo {
+                "Use up to 32 paths relative to the repository, one per line."
+            } else {
+                "When Edit is enabled, Coder can send the contents of these files to Claude Code. Use up to 32 tracked paths relative to the repository, one per line. Exclude secrets."
+            });
             a.y += 18.;
             a.field("Files for Coder", &mut self.v.files, "src/main.rs", 105.);
             let paths: Vec<String> = self
@@ -148,9 +156,13 @@ impl Desktop<'_> {
             "Set defaults for the Sorting Hat, Leads and delegated tasks.",
         );
         a.subhead("Claude Code");
-        a.note("Requires a signed-in Claude Code CLI on your PATH. Enabling it starts queued turns and automatic sorting while this window is open. Each turn can run for up to five minutes.");
-        a.y += 14.;
-        a.note("Claude receives workstream names, recent messages, event details and links, guidelines and permitted tool results. Events can include private messages and logs. Claude Code saves and resumes a separate Lead transcript for each workstream. Review watched sources before enabling.");
+        if self.s.demo {
+            a.note("Demo mode simulates sorting and replies locally. It never starts Claude Code, uses tools or spends the budget.");
+        } else {
+            a.note("Requires a signed-in Claude Code CLI on your PATH. Enabling it starts queued turns and automatic sorting while this window is open. Each turn can run for up to five minutes.");
+            a.y += 14.;
+            a.note("Claude receives workstream names, recent messages, event details and links, guidelines and permitted tool results. Events can include private messages and logs. Claude Code saves and resumes a separate Lead transcript for each workstream. Review watched sources before enabling.");
+        }
         a.y += 24.;
         label(
             &p,
@@ -227,7 +239,11 @@ impl Desktop<'_> {
             (self.send)(Command::Discover);
         }
         a.subhead("MCP servers");
-        a.note("Refresh reads names from ~/.claude.json without starting any servers. Ask lets agents propose calls. Approving a call runs the local stdio server with your user permissions. Only approve trusted servers.");
+        a.note(if self.s.demo {
+            "Refresh adds a sample server without reading your configuration."
+        } else {
+            "Refresh reads names from ~/.claude.json without starting any servers. Ask lets agents propose calls. Approving a call runs the local stdio server with your user permissions. Only approve trusted servers."
+        });
         a.y += 15.;
         for (name, policy) in &mut draft.permissions {
             let Some(server) = name.strip_prefix("mcp:") else {

@@ -340,6 +340,9 @@ impl<'a, T: Clone> IntoIterator for &'a mut Records<T> {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct State {
+    /// In-memory fixtures only. A stored profile can never enable demo mode.
+    #[serde(skip)]
+    pub demo: bool,
     pub next: Id,
     #[serde(skip)]
     pub streams: Records<Workspace>,

@@ -25,7 +25,7 @@ pub(super) fn secret(c: &Connection) -> Result<Zeroizing<String>, String> {
         .map_err(|_| "Unlock your OS credential store or replace this token in Settings.".into())
 }
 pub(super) const SCANNING: &str = "Scanning…";
-fn check(c: &Connection) -> Result<(), String> {
+fn check(c: &Connection, demo: bool) -> Result<(), String> {
     text(&c.name, 128)?;
     text(&c.address, 2048)?;
     if !(1..=60).contains(&c.interval) {
@@ -33,7 +33,7 @@ fn check(c: &Connection) -> Result<(), String> {
     }
     if c.source == Source::Custom {
         let file = std::path::Path::new(&c.address);
-        if !file.is_absolute() || !file.is_file() {
+        if !file.is_absolute() || (!demo && !file.is_file()) {
             return Err("Choose a local executable by absolute path".into());
         }
     } else {
@@ -91,7 +91,7 @@ impl State {
             Command::Connect { connection, secret } => {
                 let mut c = *connection;
                 let secret = Zeroizing::new(secret);
-                check(&c)?;
+                check(&c, self.demo)?;
                 c.account.clear();
                 c.last_scan = 0;
                 c.coverage.clear();
@@ -126,7 +126,7 @@ impl State {
                         }
                     }
                 }
-                if c.source != Source::Custom {
+                if !self.demo && c.source != Source::Custom {
                     if !secret.is_empty() {
                         if secret.len() > 16384 || secret.chars().any(char::is_control) {
                             return Err("Check the token for extra line breaks".into());

@@ -1,5 +1,4 @@
-//! Live workspace. Only transient view state and unconfirmed edits live here.
-//! The coordinator owns all records, including the current conversation drafts.
+//! Shared desktop UI. Both backends own their records and conversation drafts.
 use crate::art::*;
 use crate::domain::{
     self, Change, Command, Connection, Id, Policy, Proposal, Settings, Source, State, Status,
@@ -14,6 +13,7 @@ mod bridge;
 mod chat;
 mod events;
 mod layout;
+pub(crate) mod render;
 mod review;
 mod settings;
 
@@ -498,7 +498,18 @@ impl Desktop<'_> {
         p.rect_filled(rect(0., 0., w, h), 0, t.side);
         if full {
             icon(p, "logo", pos2(34., 34.), 29., t.orange);
-            label(p, 56., 34., "Armageddon", 18., "B", t.text);
+            label(
+                p,
+                56.,
+                34.,
+                "Armageddon",
+                if self.s.demo { 16. } else { 18. },
+                "B",
+                t.text,
+            );
+            if self.s.demo {
+                label(p, 167., 34., "Demo", 13., "B", t.orange);
+            }
             if ui
                 .interact(
                     rect(14., 12., 180., 44.),

@@ -1,13 +1,10 @@
-// Same scheduling rules as the old Categorizer's collector. All times are
-// seconds on the sample session's clock, driven by egui's monotonic time.
+//! Scheduling rules for pending Sorting Hat batches.
 pub(crate) const LIMIT: usize = 25;
 const DEBOUNCE: f64 = 20.;
 const COOLDOWN: f64 = 300.;
 const FAST_COOLDOWN: f64 = 30.;
 
 pub(crate) struct Pending {
-    pub id: usize,
-    pub target: usize,
     pub arrived: f64,
     pub fast_lane: bool,
 }
@@ -34,8 +31,6 @@ mod tests {
 
     fn event(arrived: f64) -> Pending {
         Pending {
-            id: 0,
-            target: 0,
             arrived,
             fast_lane: false,
         }

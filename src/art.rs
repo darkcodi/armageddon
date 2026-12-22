@@ -616,3 +616,51 @@ pub fn landscape(dark: bool) -> ColorImage {
     }
     img
 }
+
+#[test]
+fn gitlab_mark_has_separate_ears_and_a_gold_chin() {
+    let ctx = Context::default();
+    for size in [16., 20., 23., 24., 26.] {
+        let center = pos2(50., 50.);
+        let mut out = ctx.run_ui(RawInput::default(), |ui| {
+            icon(ui.painter(), "GitLab", center, size, Color32::WHITE);
+        });
+        out.textures_delta.clear();
+        let mut paths = vec![];
+        for shape in &out.shapes {
+            if let Shape::Path(path) = &shape.shape {
+                // Every filled polygon sent to egui must be convex.
+                let mut points = path.points.iter().cycle().take(path.points.len() + 2);
+                let mut a = *points.next().unwrap();
+                let mut b = *points.next().unwrap();
+                let mut turns = vec![];
+                for &c in points {
+                    turns.push((b - a).rot90().dot(c - b));
+                    a = b;
+                    b = c;
+                }
+                assert!(turns.iter().all(|&v| v >= -0.001) || turns.iter().all(|&v| v <= 0.001));
+                paths.push(path);
+            }
+        }
+        let color_at = |x: f32, y: f32| {
+            let point = center + vec2(x, y) * size;
+            paths
+                .iter()
+                .rev()
+                .find(|path| {
+                    let edges = path.points.iter().zip(path.points.iter().cycle().skip(1));
+                    let mut sides = edges.map(|(&a, &b)| (b - a).rot90().dot(point - a));
+                    sides.clone().all(|v| v >= 0.) || sides.all(|v| v <= 0.)
+                })
+                .map(|path| path.fill)
+        };
+        assert_eq!(color_at(0., -0.35), None);
+        for sign in [-1., 1.] {
+            assert_eq!(color_at(0.31 * sign, -0.35), Some(rgb(0xe24329)));
+            assert_eq!(color_at(0.36 * sign, 0.04), Some(rgb(0xfc6d26)));
+        }
+        assert_eq!(color_at(0., 0.), Some(rgb(0xe24329)));
+        assert_eq!(color_at(0., 0.39), Some(rgb(0xfca326)));
+    }
+}

@@ -10,7 +10,9 @@ Use a recent stable Rust toolchain on Linux or macOS. Linux supports Wayland and
 cargo run --locked
 ```
 
-The first launch opens an empty workspace. You can create a workstream, write messages and save guidelines without connecting a service. To explore the original fictional session, run `cargo run --locked -- --demo`. See the [demo walkthrough and preview renderer](docs/DEMO.md).
+The first launch opens an empty workspace. You can create a workstream, write messages and save guidelines without connecting a service.
+
+Run `cargo run --locked -- --demo` to explore the same UI with the original fictional session. Demo mode runs entirely in memory, simulates external actions and leaves your profile untouched. See the [demo walkthrough and preview renderer](docs/DEMO.md).
 
 1. Open **Settings → Bridges**, add a source and inspect **Coverage** after the first scan. You can also try the [local example](#local-bridge-example) without any account.
 2. Open **Events** to inspect deliveries. Use **+** beside Workstreams to create a destination, then link an event. A delivery can belong to several workstreams.

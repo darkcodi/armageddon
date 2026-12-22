@@ -651,3 +651,81 @@ fn outdated_and_withdrawn_proposals_explain_the_change_without_approval_controls
         );
     }
 }
+
+#[test]
+fn demo_uses_workspace_controls_and_round_trips_commands() {
+    let mut demo = crate::backend::demo::Demo::new();
+    let mut h = Harness::new(demo.state().clone());
+    let sync = |h: &mut Harness, demo: &mut crate::backend::demo::Demo| {
+        for command in h.commands.drain(..) {
+            demo.submit(command);
+        }
+        h.state = demo.state().clone();
+        h.frame(vec![]);
+    };
+    assert_eq!(h.live.screen, Chat(h.state.streams[0].id));
+    h.label("Edit");
+    let id = h.state.proposals[0].id;
+    h.live.edits.get_mut(&id).unwrap().body = "Demo reply".into();
+    h.label("Save draft");
+    sync(&mut h, &mut demo);
+    h.label("Proposals");
+    h.label("Reply in a thread");
+    h.label("Approve");
+    sync(&mut h, &mut demo);
+    assert_eq!(h.state.proposal(id).unwrap().status, Status::Sent);
+    assert_eq!(h.state.proposal(id).unwrap().body, "Demo reply");
+    h.label("All proposals");
+    h.label("Create workstream");
+    h.label("Merge into…");
+    let choices = h.frame(vec![]);
+    let destination = choices
+        .iter()
+        .find(|(text, pos)| text == "Billing exports" && pos.x > 264.)
+        .unwrap()
+        .1;
+    h.click(destination);
+    sync(&mut h, &mut demo);
+    let invoice = h
+        .state
+        .proposals
+        .iter()
+        .find(|q| q.change == Change::Create)
+        .unwrap();
+    assert_eq!(invoice.status, Status::Approved);
+    assert_eq!(
+        h.state.stream(invoice.stream).unwrap().name,
+        "Billing exports"
+    );
+    h.label("The Sorting Hat");
+    h.label("Sort now");
+    sync(&mut h, &mut demo);
+    assert!(!h.state.events.iter().any(|e| e.pending));
+}
+
+#[test]
+fn demo_bridge_form_connects_without_collecting_a_token() {
+    let mut demo = crate::backend::demo::Demo::new();
+    let mut h = Harness::new(demo.state().clone());
+    h.label("Settings");
+    let rows = h.frame(vec![]);
+    let add = rows
+        .iter()
+        .rev()
+        .find(|(text, _)| text == "GitLab")
+        .unwrap()
+        .1;
+    h.click(add);
+    assert_eq!(h.live.screen, Bridge(0));
+    let labels = h.frame(vec![]);
+    assert!(labels.iter().any(|(text, _)| text == "No token needed"));
+    h.label("Connect and scan");
+    assert!(matches!(h.commands.last(),Some(Command::Connect{secret,..}) if secret.is_empty()));
+    demo.submit(h.commands.pop().unwrap());
+    h.state = demo.state().clone();
+    h.frame(vec![]);
+    let saved = h.state.connections.last().unwrap();
+    assert_eq!(h.live.screen, Bridge(saved.id));
+    assert!(saved.credential.is_empty());
+    assert!(!saved.coverage.is_empty());
+}

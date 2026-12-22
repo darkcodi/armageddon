@@ -3,7 +3,7 @@
 //! its own id, revision, links, and review history in the local workspace.
 pub(crate) mod cluster;
 use crate::domain::*;
-use crate::sorting::schedule::LIMIT;
+use crate::schedule::LIMIT;
 pub(crate) use cluster::NormalizedEvent as Pattern;
 use cluster::{DrainClusterer, extract_sample_host, normalize_event};
 use serde::{Deserialize, Serialize};

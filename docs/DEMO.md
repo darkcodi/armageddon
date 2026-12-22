@@ -1,36 +1,23 @@
-# Offline design preview
+# Offline demo
 
-Run `cargo run --locked -- --demo` to explore the original fictional session. This mode keeps all changes in memory and contacts no bridges, credentials, agents or network services. Closing the window resets the session. The following walkthrough applies to demo mode only.
+Run `cargo run --locked -- --demo` or launch `armageddon --demo`. Look for **Demo** in the sidebar and **Offline demo** in the window title.
 
-1. Open **Checkout timeouts**. Select **1 event from Sentry, 1 event from Slack, 1 event from Splunk woke Lead** to see why the alert, question and scheduled scan belong together. Click a row to expand it. Hover over a row and click the broken chain at the right to unlink it from this workstream. Other links stay intact, and you can reassign the event in the sidebar’s **Events** list. Return to the conversation and expand **Investigator** or **Coder**.
-2. Edit the Slack reply and save the draft. It still needs a decision. Open **Proposals** and review the same draft there. Approve or reject it, then check the conversation. Nothing is sent.
-3. Open **Events** in the sidebar for individual deliveries, newest first. Choose a workstream in the right column to move an event or select **Unlink**. Select **Unlinked** to assign one. Click the event text to read the full message and use **Add workstream** to keep more than one link. Assigning a suggested event to an existing workstream makes its creation proposal outdated.
-4. Use the **+** next to Workstreams to start your own. The **+** inside the composer references a linked event. Sending a message adds it to that stream. The sample doesn't generate replies.
-5. Open **Settings**. Its sections take the place of the workstream list until you choose **Back to workspace**. Under **Bridges**, open **Splunk** and try **Scan now**. The simulated scan updates the latest window for each watched scope and leaves earlier gaps visible. In **GitLab → Settings**, use **Add project** to enter a path such as `acme/web`. Save it to see the project in **Coverage**. Your merge requests and reviews are always included. In **Slack → Settings**, enter channel IDs from Slack’s channel details. The preview displays new channels by ID. Mentions and direct messages have separate switches. You can also pause a bridge or add a custom one. Custom executables never start, so they have no declared scopes, actions or requests.
-6. Open **Slack → Actions**. Set a countdown for thread replies or confirm **Always allow** for reactions. **Requests** controls what agents can read. Each change stays with that bridge for the session. Existing proposals keep their review state.
-7. In **MCP & Tools**, set Edit to **Ask** and change a server permission. **Refresh** simulates discovering another server without reading `~/.claude.json`. An orange dot marks unsaved edits. Choose **Discard** to undo edits or **Save changes** (Ctrl+S or ⌘S) to keep the new defaults for this session.
-8. Under **Guidelines**, edit the billing instruction. The pending update in **Billing exports** becomes outdated and cannot overwrite your change.
-9. Choose **Back to workspace**. Open **SDK release 2.4** and scroll up through the morning’s release checks. Select a wake to see the events in that batch. The back arrow returns to your place in the conversation. **Events** in the header shows all 16 linked deliveries.
-10. Open **The Sorting Hat** directly below **Events** in the sidebar. Expand a batch, then an event to see the delivery and the original decision. Select a destination to open the workstream or review a proposal. Use **+** to reference any event in a message. The Hat keeps its own draft and messages for the session.
-11. Watch **Next batch** count down or choose **Sort now**. The sample opens at 09:46, two minutes after the last run. At 09:49 the Hat links the GitLab comment to **Webhook retries** and the Slack report to **Checkout timeouts**, even if you’re on another page. Assign an event in **Events** before then to handle it yourself.
+The demo uses the same screens and commands as a live workspace. Its in-memory backend starts with the original Acme session and discards changes when you close the window. It never opens your profile, accesses the credential store, starts Claude Code or runs external tools. Replies and scans are simulated. Approving a message or push records a simulated result without sending anything.
 
-Use the moon or sun beside Settings to switch appearance. Collapse the sidebar to keep just the workstream characters. The window opens at 1220 × 850 and supports resizing down to 960 × 650.
+## Walkthrough
 
-## Interaction design
-
-**A workstream is the unit of attention.** Each one has a persistent Lead, a conversation, linked events and delegated tasks. Its character stays the same across the sidebar, thread and review queue. Orange dots mark decisions awaiting review. The count includes suggestions that have no workstream yet.
-
-**The Sorting Hat** groups incoming events into links, proposals and skipped deliveries. The first event starts a 20-second wait. Later arrivals leave that deadline in place. Automatic runs are at least five minutes apart, shortened to 30 seconds for a batch with a direct message, mention or assignment. A batch that fills to 25 events after the cooldown can run immediately. The countdown uses the same deadline as the automatic sort. The preview simulates routing locally.
-
-**A single event can belong to multiple workstreams.** Each affected Lead wakes once for its group. The thread keeps a compact entry that opens the source evidence. The Events list retains every delivery, including duplicates. Updating a link also changes the workstream’s event count, linked events and available message references.
-
-**The Lead is the point of contact.** It can investigate without guidelines. Subagents return bounded results in expandable rows. The Agents view collects the task details. The composer remains available while a task runs.
-
-**Proposals** groups pending decisions under Workstreams, Guidelines and Actions. Empty sections disappear. Approving the archive proposal removes Search relevance from the sidebar. You can still open its conversation and linked events from Reviewed.
-
-**Each approval covers one specific change.** A reply identifies its thread and exact text. A push identifies the repository, merge request and destination branch. The Lead summarizes the changes above the card. A guideline edit shows both versions. Saving a draft changes what is up for review. A decision made in either view updates the same proposal. In production, a changed target or draft should require fresh approval, and execution success or failure should be recorded separately.
+1. **Checkout timeouts** opens with a Slack reply ready for review. Edit it, save the draft, then open **Proposals → Reply in a thread**. Approve or reject the draft and return to the conversation to see the result. Scroll up to inspect the events that woke the Lead and expand the Investigator and Coder tasks.
+2. Open **The Sorting Hat**. The session starts two minutes after the last batch. Choose **Sort now** or wait three minutes, even on another page. The GitLab comment goes to **Webhook retries** and the Slack report to **Checkout timeouts**. Assign either event manually before the batch to override that decision.
+3. In **Proposals**, open **Create workstream** for the invoice PDF failures. Choose **Approve** to create a workstream or **Merge into…** to link the Sentry evidence to an existing one. You can also review the proposed GitLab push, archive Search relevance or compare the billing guidelines.
+4. In **Events**, expand a delivery to inspect its contents. Use the workstream menu to move or unlink it. The **Unlinked** menu lets you **Send to Sorting Hat**. A manually removed link stays excluded from automatic sorting.
+5. Open **SDK release 2.4**. Scroll through the morning’s checks and select a wake to inspect the original evidence. **Events** in the header shows all 16 linked deliveries. Use **+** in the composer to reference an event in a message. The Lead gives a scripted reply.
+6. In **Settings → Bridges**, open **Splunk → Coverage** and try **Scan now** to see simulated scan recovery. Try adding a GitLab watch such as `acme/web` on a new line under **Settings**. Tokens are disabled and custom executables never run.
+7. In **MCP & Tools**, try **Refresh** to discover a sample server. Switching off automatic analysis pauses simulated replies and sorting. The budget setting has no cost in the demo.
+8. Under **Guidelines**, edit the billing instruction. The pending update in **Billing exports** becomes outdated and cannot overwrite the change.
 
 ## Preview index
+
+Run `cargo run --locked -- --previews` from the repository root to generate the images below in `previews/`. The headless renderer uses the same desktop UI and demo data in both themes.
 
 | View | Light | Dark |
 | --- | --- | --- |
@@ -58,7 +45,3 @@ Use the moon or sun beside Settings to switch appearance. Collapse the sidebar t
 | Custom bridge | [View](../previews/custom.png) | [View](../previews/custom-dark.png) |
 | MCP & Tools | [View](../previews/mcp-tools.png) | [View](../previews/mcp-tools-dark.png) |
 | Guidelines | [View](../previews/guidelines.png) | [View](../previews/guidelines-dark.png) |
-
-## Implementation
-
-Rust and egui with native window decorations, Wayland and X11 support on Linux, and the native macOS backend. The same UI code produces the 2× previews via a small headless renderer. Pass `--previews` to the binary to regenerate the images in the working directory. Font files are static instances of Adwaita Sans, included under the [SIL Open Font License](../fonts/LICENSE).

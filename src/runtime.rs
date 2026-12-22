@@ -333,10 +333,7 @@ fn context(input: &AgentInput, resume_after: Option<Id>) -> Result<Vec<u8>, Stri
         .filter(|m| resume_after.is_none_or(|id| m.id > id && m.author != "Lead"))
         .take(24)
         .map(|m| {
-            let events = &m.events[m
-                .events
-                .len()
-                .saturating_sub(crate::sorting::schedule::LIMIT)..];
+            let events = &m.events[m.events.len().saturating_sub(crate::schedule::LIMIT)..];
             json!({"author":m.author,"at":m.at,"text":clip(&m.text,4096),"events":events})
         })
         .collect();

@@ -4,6 +4,7 @@ mod agents;
 mod bridges;
 mod code;
 mod custom;
+pub(crate) mod demo;
 mod mcp;
 mod routing;
 mod shell;

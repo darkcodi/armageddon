@@ -4,7 +4,7 @@ use events::source_icon;
 use zeroize::Zeroizing;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum Tab {
+pub(super) enum Tab {
     #[default]
     Coverage,
     Settings,
@@ -14,7 +14,7 @@ enum Tab {
 
 #[derive(Default)]
 pub(super) struct BridgeEdit {
-    tab: Tab,
+    pub(super) tab: Tab,
     connection: Connection,
     scopes: String,
     interval: String,
@@ -34,7 +34,7 @@ impl BridgeEdit {
         }
     }
 
-    fn create(source: Source) -> Self {
+    pub(super) fn create(source: Source) -> Self {
         let mut edit = Self::from_connection(&Connection {
             source,
             name: if source == Source::Custom {
@@ -90,7 +90,7 @@ impl BridgeEdit {
         a.y += 68.;
     }
 
-    fn edit(&mut self, a: &mut Page, busy: bool) -> Option<Command> {
+    fn edit(&mut self, a: &mut Page, busy: bool, demo: bool) -> Option<Command> {
         let (t, p) = (a.t, a.ui.painter().clone());
         let c = &mut self.connection;
         let fresh = c.id == 0;
@@ -164,7 +164,11 @@ impl BridgeEdit {
                 &p,
                 a.end(),
                 a.y + 10.,
-                "Stored in your OS credential store",
+                if demo {
+                    "Offline demo · Token disabled"
+                } else {
+                    "Stored in your OS credential store"
+                },
                 13.,
                 t.muted,
             );
@@ -177,13 +181,16 @@ impl BridgeEdit {
             );
             inner.set_clip_rect(a.ui.clip_rect().intersect(r));
             let mut response = TextEdit::singleline(&mut *self.secret)
+                .interactive(!demo)
                 .password(true)
                 .margin(0)
                 .frame(Frame::NONE)
                 .font(font(16., "R"))
                 .text_color(t.text)
                 .desired_width(a.w - 24.)
-                .hint_text(if fresh {
+                .hint_text(if demo {
+                    "No token needed"
+                } else if fresh {
                     "Enter token"
                 } else {
                     "Leave blank to keep current token"
@@ -192,7 +199,11 @@ impl BridgeEdit {
             response.state.clear_undoer();
             a.y += 99.;
         }
-        a.note(help);
+        a.note(if demo && custom {
+            "Use any absolute path. Demo mode simulates scans without running the executable."
+        } else {
+            help
+        });
         a.y += 14.;
         if !custom {
             a.field(
@@ -248,7 +259,7 @@ impl BridgeEdit {
         let ready = interval.is_some()
             && !c.address.trim().is_empty()
             && !c.name.trim().is_empty()
-            && (!fresh || custom || !self.secret.trim().is_empty())
+            && (demo || !fresh || custom || !self.secret.trim().is_empty())
             && (c.source != Source::Jira || !c.username.trim().is_empty());
         if !fresh {
             a.note("Saving these settings invalidates pending approvals for this bridge.");
@@ -402,7 +413,11 @@ impl Desktop<'_> {
             if self.v.confirm && !c.enabled && custom {
                 a.note(&c.address);
                 a.y += 10.;
-                a.note("This executable runs with your full local user permissions and can access your files. Only enable it if you trust it.");
+                a.note(if self.s.demo {
+                    "Demo mode simulates this bridge without running the executable."
+                } else {
+                    "This executable runs with your full local user permissions and can access your files. Only enable it if you trust it."
+                });
                 a.y += 12.;
                 if a.action("Trust and enable", "", "main") {
                     (self.send)(Command::Enable(id, true));
@@ -445,7 +460,7 @@ impl Desktop<'_> {
             a.note("Bridge disconnected.");
             return;
         }
-        if let Some(command) = self.v.bridge.edit(a, self.v.pending.is_some()) {
+        if let Some(command) = self.v.bridge.edit(a, self.v.pending.is_some(), self.s.demo) {
             self.v.pending = Some(Pending::Connect(
                 id,
                 saved.map_or(self.s.next, |c| c.revision),
@@ -456,7 +471,11 @@ impl Desktop<'_> {
             a.rule();
             a.y += 18.;
             if self.v.bridge.disconnect {
-                a.note("Remove the connection and its stored credential? Past deliveries remain in Events.");
+                a.note(if self.s.demo {
+                    "Remove this demo connection? Past deliveries remain in Events."
+                } else {
+                    "Remove the connection and its stored credential? Past deliveries remain in Events."
+                });
                 a.y += 15.;
                 if a.action("Confirm disconnect", "", "outline") {
                     self.v.pending = Some(Pending::Disconnect(id));

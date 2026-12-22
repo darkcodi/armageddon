@@ -8,50 +8,96 @@ const HEIGHT: usize = 850;
 const SCALE: usize = 2;
 
 pub fn generate() {
-    use Screen::*;
+    use crate::backend::demo::Demo;
+    use bridge::Tab;
     std::fs::create_dir_all("previews").unwrap();
+    let mut state = Demo::new().state().clone();
+    let stream = |name: &str| state.streams.iter().find(|w| w.name == name).unwrap().id;
+    let checkout = stream("Checkout timeouts");
+    let sdk = stream("SDK release 2.4");
+    let connection = |source| {
+        Bridge(
+            state
+                .connections
+                .iter()
+                .find(|c| c.source == source)
+                .unwrap()
+                .id,
+        )
+    };
+    let review = |change| {
+        Review(
+            state
+                .proposals
+                .iter()
+                .find(|p| p.change == change)
+                .unwrap()
+                .id,
+        )
+    };
+    let reply = state
+        .proposals
+        .iter()
+        .find(|p| matches!(p.change, Change::Action(_)))
+        .unwrap();
     for dark in [false, true] {
+        state.settings.dark = dark;
         let ctx = Context::default();
-        let mut app = Concept::new(&ctx);
-        app.dark = dark;
+        setup(&ctx);
+        let mut app = Live::new(&ctx);
+        app.sync(&state);
         let mut textures = HashMap::new();
         for (name, screen) in [
-            ("workstream", Thread),
-            ("sorting-hat", SortingHat),
-            ("sdk-release", Thread),
+            ("workstream", Chat(checkout)),
+            ("sorting-hat", Chat(0)),
+            ("sdk-release", Chat(sdk)),
             ("proposals", Queue),
-            ("linked-events", Events),
-            ("reference", Attach),
-            ("agents", Agents),
-            ("events", AllEvents),
-            ("relink", AllEvents),
-            ("guidelines", Rules),
+            ("linked-events", Events(Some(checkout))),
+            ("reference", Attach(checkout)),
+            ("agents", Agents(checkout)),
+            ("events", Events(None)),
+            ("relink", Events(None)),
+            ("guidelines", Guidelines),
             ("bridges", Bridges),
             ("mcp-tools", Tools),
-            ("bridge-coverage", Bridge(0)),
-            ("bridge-settings", Bridge(1)),
-            ("bridge-projects", Bridge(0)),
-            ("bridge-actions", Bridge(0)),
-            ("bridge-requests", Bridge(3)),
+            ("bridge-coverage", connection(Source::GitLab)),
+            ("bridge-settings", connection(Source::Slack)),
+            ("bridge-projects", connection(Source::GitLab)),
+            ("bridge-actions", connection(Source::GitLab)),
+            ("bridge-requests", connection(Source::Splunk)),
             ("new", New),
-            ("custom", Bridge(5)),
-            ("guideline-proposal", Review(2)),
-            ("push", Review(1)),
-            ("suggestion", Review(3)),
-            ("guideline-update", Review(4)),
-            ("edit", Thread),
+            ("custom", Bridge(0)),
+            ("guideline-proposal", review(Change::Guideline(0))),
+            ("push", review(Change::Push)),
+            ("suggestion", review(Change::Create)),
+            (
+                "guideline-update",
+                review(Change::Guideline(state.guidelines.last().unwrap().id)),
+            ),
+            ("edit", Chat(checkout)),
         ] {
-            app.m.active = if name == "sdk-release" { 2 } else { 0 };
-            app.m.go(screen);
-            app.m.bridge_page.tab = match name {
-                "bridge-settings" | "bridge-projects" => bridges::Tab::Settings,
-                "bridge-actions" => bridges::Tab::Actions,
-                "bridge-requests" => bridges::Tab::Requests,
-                _ => bridges::Tab::Coverage,
-            };
+            app.go(screen);
+            if let Bridge(id) = screen {
+                app.bridge = if id == 0 {
+                    BridgeEdit::create(Source::Custom)
+                } else {
+                    BridgeEdit::from_connection(state.connection(id).unwrap())
+                };
+                app.bridge.tab = match name {
+                    "bridge-settings" | "bridge-projects" | "custom" => Tab::Settings,
+                    "bridge-actions" => Tab::Actions,
+                    "bridge-requests" => Tab::Requests,
+                    _ => Tab::Coverage,
+                };
+            }
             if name == "edit" {
-                app.m.editing = true;
-                app.m.value = app.m.proposals[0].draft.clone();
+                app.edits.insert(
+                    reply.id,
+                    TextEditState {
+                        revision: reply.revision,
+                        body: reply.body.clone(),
+                    },
+                );
             }
             let last = if name == "relink" { 18 } else { 2 };
             for round in 0..=last {
@@ -70,7 +116,7 @@ pub fn generate() {
                     input.events.push(Event::PointerGone);
                 }
                 if name == "relink" && (round == 1 || round == 2) {
-                    let pos = pos2(1040., 434.);
+                    let pos = pos2(1040., 333.);
                     input.events = vec![
                         Event::PointerMoved(pos),
                         Event::PointerButton {
@@ -81,7 +127,7 @@ pub fn generate() {
                         },
                     ];
                 }
-                let mut out = ctx.run_ui(input, |ui| app.show(ui));
+                let mut out = ctx.run_ui(input, |ui| app.show(ui, &state, &mut |_| {}));
                 for (&id, deltas) in &out.textures_delta.set {
                     for delta in deltas {
                         let ImageData::Color(im) = &delta.image;

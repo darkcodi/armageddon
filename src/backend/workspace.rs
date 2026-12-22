@@ -1,5 +1,5 @@
 use super::*;
-use crate::sorting::schedule::{LIMIT, Pending, deadline};
+use crate::schedule::{LIMIT, Pending, deadline};
 
 pub(super) fn text(input: &str, max: usize) -> Result<String, String> {
     if input.trim().is_empty() || input.len() > max || input.contains('\0') {
@@ -255,7 +255,7 @@ impl State {
             Folder(id, path) => {
                 if !path.is_empty()
                     && (!std::path::Path::new(&path).is_absolute()
-                        || !std::path::Path::new(&path).is_dir())
+                        || (!self.demo && !std::path::Path::new(&path).is_dir()))
                 {
                     return Err("Select an absolute path to a local repository".into());
                 }
@@ -374,7 +374,12 @@ impl State {
                 self.settings = settings;
             }
             Discover => {
-                for server in crate::runtime::discover()? {
+                let servers = if self.demo {
+                    vec!["notion".to_owned()]
+                } else {
+                    crate::runtime::discover()?
+                };
+                for server in servers {
                     self.settings
                         .tools
                         .entry(format!("mcp:{server}"))
@@ -502,8 +507,6 @@ impl State {
             .selected
             .iter()
             .map(|e| Pending {
-                id: e.id as usize,
-                target: 0,
                 arrived: e.received as f64,
                 fast_lane: e.data.urgent,
             })

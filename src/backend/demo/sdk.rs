@@ -1,16 +1,17 @@
 // Earlier turns in the release workstream. Each wake also seeds the Events list.
-use crate::model::{Event, Turn, Turn::*};
+use super::fixtures::{Sample, Turn, Turn::*};
+use crate::domain::Source::*;
 
-pub const HISTORY: &[Turn] = &[
+pub(super) const HISTORY: &[Turn] = &[
     Wake(&[
-        Event(
-            "Jira",
+        Sample(
+            Jira,
             "07:48",
             "SDK-91  ·  Prepare the 2.4 candidate",
             "Cut a release candidate from the stable branch before the morning review.",
         ),
-        Event(
-            "GitLab",
+        Sample(
+            GitLab,
             "07:50",
             "Pipeline #7302  ·  acme/sdk",
             "The release branch passed all 312 tests on Python 3.12.",
@@ -32,8 +33,8 @@ pub const HISTORY: &[Turn] = &[
         "07:57",
         "The default in the client is still 100. The new example explicitly asks for 25 so the reader sees a second page. I’ll try the billing job with its existing settings.",
     ),
-    Wake(&[Event(
-        "Slack",
+    Wake(&[Sample(
+        Slack,
         "08:02",
         "Priya Rao in #sdk",
         "I can share the billing sandbox. There are 237 invoices for April and a few have the same timestamp.",
@@ -55,14 +56,14 @@ pub const HISTORY: &[Turn] = &[
         "Yes. Three invoices are enough. Give the last two the same creation time and ask for two per page. The iterator uses the last timestamp to request the next page, so it skips the third invoice. The server also supplies a cursor that distinguishes the two.",
     ),
     Wake(&[
-        Event(
-            "GitLab",
+        Sample(
+            GitLab,
             "08:15",
             "Alex Kim on !418",
             "The cursor fix is ready for review. The iterator now passes next_cursor back unchanged.",
         ),
-        Event(
-            "Jira",
+        Sample(
+            Jira,
             "08:16",
             "SDK-104  ·  Missing invoices",
             "Added a reproduction with tied timestamps at a page boundary.",
@@ -85,14 +86,14 @@ pub const HISTORY: &[Turn] = &[
         "I stopped after the first invoice and counted one request. The next page is fetched only when the caller asks for an item beyond the current page.",
     ),
     Wake(&[
-        Event(
-            "GitLab",
+        Sample(
+            GitLab,
             "08:26",
             "Pipeline #7319  ·  Python 3.9 failed",
             "Importing the new iterator fails during test collection on Python 3.9.",
         ),
-        Event(
-            "Slack",
+        Sample(
+            Slack,
             "08:27",
             "Jon Lee in #sdk",
             "Two internal tools are still on 3.9. Can we keep the same Python support window for 2.4?",
@@ -114,8 +115,8 @@ pub const HISTORY: &[Turn] = &[
         "08:34",
         "I built a wheel and installed it in a clean environment outside the repository. The quickstart and invoice export both ran. The type checker did miss something, though. It treats the installed package as untyped.",
     ),
-    Wake(&[Event(
-        "GitLab",
+    Wake(&[Sample(
+        GitLab,
         "08:37",
         "Pipeline #7328  ·  Compatibility matrix",
         "Python 3.9 through 3.13 passed on the latest revision of !418.",
@@ -135,14 +136,14 @@ pub const HISTORY: &[Turn] = &[
         "I’ve added a wheel check to my working notes. We’re waiting for a fresh build with the marker. After that I can run the billing job against the packaged client and finish the upgrade notes.",
     ),
     Wake(&[
-        Event(
-            "GitLab",
+        Sample(
+            GitLab,
             "08:49",
             "Merge request !421  ·  Package metadata",
             "Include py.typed in the wheel and check for it after installation.",
         ),
-        Event(
-            "GitLab",
+        Sample(
+            GitLab,
             "08:51",
             "Build #7334  ·  2.4.0rc1",
             "Candidate wheel built with !418 and !421. Available in the staging registry.",
@@ -165,14 +166,14 @@ pub const HISTORY: &[Turn] = &[
         "Each request gets its own timeout. A ten-page export can take longer than five seconds overall. I’ll put that next to the iterator example and show how to override it for one request.",
     ),
     Wake(&[
-        Event(
-            "Slack",
+        Sample(
+            Slack,
             "09:05",
             "Maya Chen in #sdk",
             "The migration draft says list_invoices now returns an iterator. Do existing callers need to change?",
         ),
-        Event(
-            "Jira",
+        Sample(
+            Jira,
             "09:06",
             "SDK-108  ·  Review upgrade guide",
             "Explain which pagination method to use for single-page views and full exports.",
@@ -195,14 +196,14 @@ pub const HISTORY: &[Turn] = &[
         "I’ve kept the notes local and added the tested range of Python 3.9 through 3.13. I’ll wait for the staging smoke test before recommending a release.",
     ),
     Wake(&[
-        Event(
-            "Splunk",
+        Sample(
+            Splunk,
             "09:18",
             "Staging smoke test  ·  Slow invoice export",
             "Export took 6.4 seconds. The second page was retried after a temporary service error.",
         ),
-        Event(
-            "GitLab",
+        Sample(
+            GitLab,
             "09:20",
             "Pipeline #7344  ·  Staging smoke test",
             "All 237 invoice IDs matched the baseline after a retry.",
@@ -222,8 +223,8 @@ pub const HISTORY: &[Turn] = &[
         "09:29",
         "I replayed the same response sequence against the old billing job. Both versions retried page two once and returned identical rows. The delay came from the retry wait that was already in 2.3.",
     ),
-    Wake(&[Event(
-        "Slack",
+    Wake(&[Sample(
+        Slack,
         "09:33",
         "Priya Rao in #sdk",
         "I checked the staged CSV against April’s ledger. All rows and totals match.",

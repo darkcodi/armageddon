@@ -525,6 +525,25 @@ impl Desktop<'_> {
         if q.change == Change::Create && q.events.len() > 1 {
             b.note(&format!("{} related events", q.events.len()));
             b.y += 15.;
+        } else if let Some((name, url)) = self.s.comment_mr(q) {
+            let name = visible(&p, &name, false);
+            if let Some(url) = url {
+                let mut link = b.ui.new_child(
+                    UiBuilder::new()
+                        .id_salt(("mr", url.as_str()))
+                        .max_rect(rect(left, b.y, width, 22.))
+                        .layout(Layout::left_to_right(Align::Center)),
+                );
+                link.style_mut().wrap_mode = Some(TextWrapMode::Truncate);
+                link.visuals_mut().hyperlink_color = t.orange;
+                link.hyperlink_to(
+                    RichText::new(name).font(font(14., "M")).color(t.orange),
+                    url,
+                );
+            } else {
+                fit(&p, left, b.y + 11., &name, width, 14., "M", t.muted);
+            }
+            b.y += 32.;
         } else if !q.target.is_empty() {
             let target = if matches!(q.change, Change::Permission(_)) {
                 domain::format_permission_target(&q.target)

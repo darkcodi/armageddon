@@ -772,6 +772,53 @@ impl State {
         name.unwrap_or_else(|| "Name unknown".into())
     }
 
+    /// A compact destination for comment cards. Use the structured target, never a
+    /// URL found in the draft, the formatted target text or supporting evidence.
+    pub(crate) fn comment_mr(&self, q: &Proposal) -> Option<(String, Option<url::Url>)> {
+        let target = self.review_target(q)?;
+        let gitlab_bridge::requests::Target::Mr { path, iid } =
+            gitlab_bridge::requests::Target::parse(&target.subject)?
+        else {
+            return None;
+        };
+        let (title, raw) = if let Some(item) = &q.item {
+            (item.title.clone(), item.url.clone())
+        } else {
+            let e = self.event(q.target_event()?)?;
+            if v1(e)["subject"] == target.subject {
+                let title = v1(e)["subject_title"].as_str().unwrap_or(&e.data.title);
+                (title.to_owned(), e.data.url.clone())
+            } else {
+                // The target of a pipeline comment is its MR, not the pipeline.
+                self.heading(target.bridge, &target.subject)
+                    .unwrap_or_default()
+            }
+        };
+        let mut label = format!("{path}!{iid}");
+        let title = title.strip_prefix(&format!("!{iid} ")).unwrap_or(&title);
+        if q.reply.is_none() && !title.trim().is_empty() {
+            label.push_str(" · ");
+            label.push_str(&event::line(title, 300));
+        }
+
+        // A comment or a version may have a note anchor or a diff query.
+        let url = url::Url::parse(&raw)
+            .ok()
+            .filter(ingest::safe)
+            .and_then(|mut url| {
+                let route = url.path().trim_end_matches('/');
+                let mr = route.strip_suffix("/diffs").unwrap_or(route).to_owned();
+                if !mr.ends_with(&format!("/{path}/-/merge_requests/{iid}")) {
+                    return None;
+                }
+                url.set_path(&mr);
+                url.set_query(None);
+                url.set_fragment(None);
+                Some(url)
+            });
+        Some((label, url))
+    }
+
     /// The lines of a card that say where it goes.
     pub(in crate::backend) fn target_text(&self, c: &Connection, p: &Proposal) -> String {
         let kind = kind(p);

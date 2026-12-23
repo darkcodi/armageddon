@@ -240,6 +240,7 @@ pub fn generate() -> Result<(), Box<dyn std::error::Error>> {
                     source: Source::GitLab,
                     data: domain::Delivery {
                         key: note.into(),
+                        url: format!("{}/web/-/merge_requests/312#note_40718", c.address),
                         title: title.into(),
                         body: "Is it intentional that each retry opens a fresh connection instead of reusing the pooled one?".into(),
                         target: serde_json::json!({
@@ -330,10 +331,10 @@ pub fn generate() -> Result<(), Box<dyn std::error::Error>> {
                         connection: gitlab,
                         id: mr_ref.into(),
                         title: title.into(),
-                        url: format!("{}/acme/web/-/merge_requests/312", c.address),
+                        url: format!("{}/web/-/merge_requests/312", c.address),
                     }),
                     target: format!(
-                        "{} · {} · {}\n{title}\n{}/acme/web/-/merge_requests/312\n{mr_ref}\n{sha}",
+                        "{} · {} · {}\n{title}\n{}/web/-/merge_requests/312\n{mr_ref}\n{sha}",
                         c.name, c.address, c.account, c.address
                     ),
                     payload: serde_json::json!({

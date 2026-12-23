@@ -91,7 +91,7 @@ hyper.workspace = true
 hyper-util.workspace = true
 chrono = "=0.4.45"
 crossbeam-channel = "=0.5.17"
-eframe = { version = "=0.38.0", default-features = false, features = ["glow", "default_fonts", "clipboard", "wayland", "x11"] }
+eframe = { version = "=0.38.0", default-features = false, features = ["glow", "default_fonts", "clipboard", "links", "wayland", "x11"] }
 egui_system_font_provider = "=0.38.0"
 keyring = "=4.2.0"
 libc = "=0.2.191"

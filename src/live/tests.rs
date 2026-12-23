@@ -18,6 +18,7 @@ struct Harness {
     live: Live,
     state: State,
     commands: Vec<Command>,
+    opened_urls: Vec<String>,
     size: Vec2,
     /// The keys held down in each frame.
     modifiers: Modifiers,
@@ -33,6 +34,7 @@ impl Harness {
             live,
             state,
             commands: Vec::new(),
+            opened_urls: Vec::new(),
             size: vec2(1220., 850.),
             modifiers: Modifiers::NONE,
         };
@@ -52,6 +54,11 @@ impl Harness {
                 .show(ui, &self.state, &mut |command| self.commands.push(command))
         });
         output.textures_delta.clear();
+        for cmd in output.platform_output.commands {
+            if let OutputCommand::OpenUrl(open) = cmd {
+                self.opened_urls.push(open.url);
+            }
+        }
         output
             .shapes
             .into_iter()

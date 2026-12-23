@@ -34,7 +34,7 @@ pub(super) fn page(ui: &mut Ui, phase: &Phase, dark: bool) -> Option<Choice> {
     text.sections[0].format.line_height = Some(26.);
     let text = p.layout_job(text);
     let mut y = area.top() + area.height() * 0.36;
-    icon(p, "logo", pos2(mid, y), 44., t.orange);
+    logo(ui.ctx(), p, pos2(mid, y), 44.);
     y += 50.;
     let height = text.size().y;
     p.galley(pos2(mid, y), text, t.text);

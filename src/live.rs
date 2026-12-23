@@ -567,7 +567,7 @@ impl Desktop<'_> {
         let full = w > 100.;
         p.rect_filled(rect(0., 0., w, h), 0, t.side);
         if full {
-            icon(p, "logo", pos2(34., 34.), 29., t.orange);
+            logo(ui.ctx(), p, pos2(34., 34.), 29.);
             label(
                 p,
                 56.,

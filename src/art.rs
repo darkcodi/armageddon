@@ -40,11 +40,6 @@ pub fn icon(p: &Painter, k: &str, at: Pos2, size: f32, c: Color32) {
             path(&[(3., 12.), (20., 12.)]);
             path(&[(14., 6.), (20., 12.), (14., 18.)]);
         }
-        "logo" => {
-            fill(&[(0., 21.), (10., 3.), (15., 3.), (5., 21.)], c);
-            fill(&[(8., 21.), (16.5, 6.), (16.5, 15.), (13., 21.)], c);
-            fill(&[(16.5, 6.), (24., 21.), (19., 21.), (16.5, 15.)], c);
-        }
         "plus" | "attach" => {
             path(&[(4., 12.), (20., 12.)]);
             path(&[(12., 4.), (12., 20.)])
@@ -616,6 +611,55 @@ pub fn landscape(dark: bool) -> ColorImage {
         }
     }
     img
+}
+
+pub fn logo(ctx: &Context, p: &Painter, at: Pos2, size: f32) {
+    let id = Id::NULL.with("armageddon::logo");
+    let texture = ctx.data(|d| d.get_temp::<TextureHandle>(id)).or_else(|| {
+        let image = app_icon()?;
+        let texture = ctx.load_texture("armageddon-logo", image, TextureOptions::LINEAR);
+        ctx.data_mut(|d| d.insert_temp(id, texture.clone()));
+        Some(texture)
+    });
+    let Some(texture) = texture else {
+        return;
+    };
+    // The 1024px app icon canvas holds an 824px rounded tile centered on it.
+    let rect = Rect::from_center_size(at, Vec2::splat(size * (1024. / 824.)));
+    p.image(
+        texture.id(),
+        rect,
+        Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)),
+        Color32::WHITE,
+    );
+}
+
+fn app_icon() -> Option<ColorImage> {
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon/256.png")).ok()?;
+    Some(ColorImage::from_rgba_unmultiplied(
+        [icon.width as usize, icon.height as usize],
+        &icon.rgba,
+    ))
+}
+
+#[test]
+fn app_logo_uses_the_comet_icon_texture() {
+    let ctx = Context::default();
+    let mut out = ctx.run_ui(RawInput::default(), |ui| {
+        logo(ui.ctx(), ui.painter(), pos2(50., 50.), 32.);
+    });
+    assert!(out.shapes.iter().any(
+        |shape| matches!(&shape.shape, Shape::Mesh(mesh) if mesh.texture_id != TextureId::default())
+    ));
+    let image = app_icon().unwrap();
+    assert_eq!(image.resolution(), [256, 256]);
+    // Dark rounded tile near top-left inside the 100..924 tile area.
+    let tile = image[(64, 64)];
+    assert!(tile.a() == 255 && tile.r() < 60 && tile.g() < 60 && tile.b() < 60);
+    // Bright orange/gold flame plume near the center of the comet.
+    let flame = image[(132, 118)];
+    assert!(flame.a() == 255 && flame.r() > 200 && flame.g() > 90 && flame.b() < 100);
+    out.textures_delta.clear();
 }
 
 #[test]

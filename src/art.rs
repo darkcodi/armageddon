@@ -11,16 +11,15 @@ pub fn stroke(p: &Painter, points: Vec<Pos2>, width: f32, c: Color32) {
 pub fn icon(p: &Painter, k: &str, at: Pos2, size: f32, c: Color32) {
     let a = |x: f32, y: f32| at + vec2(x - 12., y - 12.) * size / 24.;
     let d = size / 24.;
-    let path =
-        |v: &[(f32, f32)]| stroke(p, v.iter().map(|(x, y)| a(*x, *y)).collect(), 1.85 * d, c);
+    let path = |v: &[(f32, f32)]| stroke(p, v.iter().map(|(x, y)| a(*x, *y)).collect(), 1.8 * d, c);
     let circle = |x, y, r: f32| {
         p.circle_stroke(a(x, y), r * d, (1.8 * d, c));
     };
-    let frame = |x, y, w, h, r| {
+    let frame = |x, y, w, h, r: f32| {
         p.rect_stroke(
             Rect::from_min_max(a(x, y), a(w, h)),
-            r,
-            Stroke::new(d * 1.7, c),
+            (r * d).round().max(1.) as u8,
+            Stroke::new(1.8 * d, c),
             StrokeKind::Middle,
         );
     };
@@ -57,7 +56,7 @@ pub fn icon(p: &Painter, k: &str, at: Pos2, size: f32, c: Color32) {
                         )
                     })
                     .collect();
-                stroke(p, points, 1.85 * d, c);
+                stroke(p, points, 1.8 * d, c);
             }
         }
         "arrow" => path(&[(9., 6.), (15., 12.), (9., 18.)]),
@@ -118,7 +117,7 @@ pub fn icon(p: &Painter, k: &str, at: Pos2, size: f32, c: Color32) {
             (23., 12.),
         ]),
         "sidebar" => {
-            frame(2., 4., 22., 20., 3);
+            frame(2., 4., 22., 20., 3.);
             path(&[(9., 4.), (9., 20.)]);
         }
         "agents" => {
@@ -194,13 +193,28 @@ pub fn icon(p: &Painter, k: &str, at: Pos2, size: f32, c: Color32) {
             circle(10., 10., 7.);
             path(&[(15., 15.), (21., 21.)]);
         }
+        "question" => {
+            circle(12., 12., 9.);
+            path(&[
+                (9.2, 9.2),
+                (9.6, 7.7),
+                (11., 6.9),
+                (12.8, 6.9),
+                (14.3, 7.8),
+                (14.7, 9.2),
+                (14.1, 10.6),
+                (12., 11.9),
+                (12., 13.6),
+            ]);
+            p.circle_filled(a(12., 16.9), 1.1 * d, c);
+        }
         "Archive" => {
-            frame(2., 4., 22., 8., 1);
+            frame(2., 4., 22., 8., 1.5);
             path(&[(4., 8.), (4., 20.), (20., 20.), (20., 8.)]);
             path(&[(9., 12.), (15., 12.)]);
         }
         "Guideline" => {
-            frame(4., 3., 20., 21., 2);
+            frame(4., 3., 20., 21., 2.5);
             path(&[(8., 8.), (16., 8.)]);
             path(&[(8., 12.), (16., 12.)]);
             path(&[(8., 16.), (13., 16.)]);
@@ -275,7 +289,7 @@ pub fn icon(p: &Painter, k: &str, at: Pos2, size: f32, c: Color32) {
         }
         "GitLab" => gitlab(p, at, size),
         _ => {
-            frame(2., 4., 22., 20., 3);
+            frame(2., 4., 22., 20., 3.);
             path(&[(5., 8.), (9., 12.), (5., 16.)]);
             path(&[(11., 16.), (17., 16.)]);
         }
@@ -640,6 +654,57 @@ fn app_icon() -> Option<ColorImage> {
         [icon.width as usize, icon.height as usize],
         &icon.rgba,
     ))
+}
+
+#[test]
+fn question_icon_and_scaled_frames_stay_consistent() {
+    let ctx = Context::default();
+    let mut out = ctx.run_ui(RawInput::default(), |ui| {
+        icon(
+            ui.painter(),
+            "question",
+            pos2(50., 50.),
+            26.,
+            Color32::WHITE,
+        );
+    });
+    out.textures_delta.clear();
+    assert!(
+        out.shapes
+            .iter()
+            .any(|s| matches!(&s.shape, Shape::Circle(c) if c.fill == Color32::TRANSPARENT))
+    );
+    assert!(
+        out.shapes
+            .iter()
+            .any(|s| matches!(&s.shape, Shape::Circle(c) if c.fill == Color32::WHITE))
+    );
+    assert!(
+        out.shapes
+            .iter()
+            .any(|s| matches!(&s.shape, Shape::Path(_)))
+    );
+
+    let radius_for = |size| {
+        let mut out = ctx.run_ui(RawInput::default(), |ui| {
+            icon(
+                ui.painter(),
+                "sidebar",
+                pos2(50., 50.),
+                size,
+                Color32::WHITE,
+            );
+        });
+        out.textures_delta.clear();
+        out.shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Rect(r) => Some(r.corner_radius.nw),
+                _ => None,
+            })
+            .unwrap()
+    };
+    assert!(radius_for(40.) > radius_for(16.));
 }
 
 #[test]

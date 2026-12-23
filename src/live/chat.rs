@@ -240,7 +240,7 @@ impl Desktop<'_> {
         log.sort_unstable_by_key(|(key, _)| *key);
         let skip = log.len().saturating_sub(self.v.limit);
         if skip > 0 {
-            if a.action("Show earlier activity", "back", "outline") {
+            if a.action("Show earlier activity", "up", "outline") {
                 self.v.limit += 100;
             }
             a.y += 60.;
@@ -342,7 +342,7 @@ impl Desktop<'_> {
                 t.muted,
             );
             right(&p, a.end() - 24., y + 18., &timestamp(m.at), 13., t.subtle);
-            icon(&p, "arrow", pos2(a.end() - 8., y + 18.), 15., t.subtle);
+            icon(&p, "arrow", pos2(a.end() - 8., y + 18.), 16., t.subtle);
             a.y += 36.;
         } else if m.author == "You" {
             let g = paragraph(&p, &m.text, w * 0.84, 16., t.text);
@@ -451,7 +451,7 @@ impl Desktop<'_> {
             if open { "down" } else { "arrow" },
             pos2(a.end() - 12., y + 22.),
             16.,
-            t.muted,
+            t.subtle,
         );
         a.y += 52.;
         if open {

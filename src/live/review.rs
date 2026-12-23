@@ -196,13 +196,20 @@ impl Desktop<'_> {
             if let Some(task) = child {
                 detail.push_str(&format!("   ·   {}", task.label));
             }
-            if !a.row(
-                &format!("question-{id}"),
-                "question",
+            let preview = plain_text(
                 question
                     .lines()
                     .find(|l| !l.trim().is_empty())
                     .unwrap_or("Question"),
+            );
+            if !a.row(
+                &format!("question-{id}"),
+                "question",
+                if preview.is_empty() {
+                    "Question"
+                } else {
+                    &preview
+                },
                 &detail,
                 "Needs answer",
                 a.t.orange,
@@ -260,7 +267,7 @@ impl Desktop<'_> {
                     .rev()
                     .find(|m| m.stream == q.stream && m.id < q.id && m.author == "Lead")
             {
-                a.note(&m.text);
+                a.y = markdown(a.ui.painter(), a.t, a.x, a.y, a.w, &m.text, 15., a.t.muted);
                 a.y += 24.;
             }
         } else {

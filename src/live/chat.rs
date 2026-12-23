@@ -396,7 +396,11 @@ impl Desktop<'_> {
             };
             fit(&p, x + 45., y + 14., name, w - 218., 16., "B", t.text);
             right(&p, end, y + 14., &timestamp(m.at), 13., t.subtle);
-            a.y = para(&p, x + 45., y + 37., w - 45., text, 16., t.text);
+            a.y = if matches!(m.author.as_str(), "Hat" | "Lead" | "Question" | "Subagent") {
+                markdown(&p, t, x + 45., y + 37., w - 45., text, 16., t.text)
+            } else {
+                para(&p, x + 45., y + 37., w - 45., text, 16., t.text)
+            };
             self.evidence(a, &m.events);
         }
         a.y += 25.;
@@ -476,7 +480,7 @@ impl Desktop<'_> {
                 a.rule();
                 a.y += 7.;
                 self.evidence(a, &[r.event]);
-                a.y = para(&p, a.x + 33., a.y + 6., a.w - 55., &r.reason, 15., t.ink) + 9.;
+                a.y = markdown(&p, t, a.x + 33., a.y + 6., a.w - 55., &r.reason, 15., t.ink) + 9.;
                 for (screen, name) in r
                     .links
                     .iter()
@@ -645,7 +649,7 @@ impl Desktop<'_> {
                 let top = a.y;
                 if let Some(q) = &task.question {
                     a.y += 10.;
-                    a.note(q);
+                    a.y = markdown(&p, t, a.x, a.y, a.w, q, 15., t.muted);
                 }
                 a.y += 12.;
                 let body = self.v.followups.entry(task.id).or_default();
@@ -675,7 +679,11 @@ impl Desktop<'_> {
         }
         if !task.result.is_empty() && (open || !done) {
             self.reasons.insert(task.id, a.y + 18.);
-            a.y = para(&p, x + 41., a.y + 7., w - 51., &task.result, 15., t.ink) + 8.;
+            a.y = if task.status == "Failed" {
+                para(&p, x + 41., a.y + 7., w - 51., &task.result, 15., t.ink)
+            } else {
+                markdown(&p, t, x + 41., a.y + 7., w - 51., &task.result, 15., t.ink)
+            } + 8.;
         }
         a.y += 13.;
     }

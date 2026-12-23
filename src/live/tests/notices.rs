@@ -298,3 +298,13 @@ fn a_narrow_sidebar_marks_settings() {
     h.state.troubled.clear();
     assert!(h.look().dots.is_empty());
 }
+
+/// Commands from opening a review and repainting it before any answer arrives.
+pub(crate) fn review_commands(s: &State, id: Id) -> Vec<Command> {
+    let mut h = Harness::new(s.clone());
+    h.live.go(Review(id));
+    h.commands.clear();
+    h.look();
+    h.look();
+    h.commands
+}

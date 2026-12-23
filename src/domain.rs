@@ -562,6 +562,37 @@ pub struct Item {
     pub url: String,
 }
 
+/// Multiple inline cards can share the same patch, but never across bridge
+/// configurations or commits.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ReviewTarget {
+    pub bridge: Id,
+    pub base: u64,
+    pub subject: String,
+    pub head_sha: Option<String>,
+}
+
+impl ReviewTarget {
+    pub fn matches_head(&self, sha: &str) -> bool {
+        self.head_sha.as_deref().is_none_or(|head| head == sha)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReviewDiff {
+    pub target: ReviewTarget,
+    pub request: armageddon_proto::RequestId,
+    pub state: DiffState,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum DiffState {
+    Loading { until: Time },
+    Ready(std::sync::Arc<armageddon_proto::requests::ChangeDiffResult>),
+    HeadChanged,
+    Unavailable,
+}
+
 /// The review comment that an answer goes under.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -853,6 +884,9 @@ pub struct State {
     pub batches: Records<Batch>,
     #[serde(skip)]
     pub proposals: Records<Proposal>,
+    /// Display only. Never an agent lookup, approval prerequisite or stored record.
+    #[serde(skip)]
+    pub review_diffs: Vec<ReviewDiff>,
     #[serde(skip)]
     pub tasks: Records<Task>,
     #[serde(skip)]
@@ -1030,6 +1064,11 @@ impl Waiting<'_> {
 pub const BULK_EVENTS: usize = 1000;
 
 pub enum Command {
+    ReviewDiff {
+        id: Id,
+        revision: u64,
+        explicit: bool,
+    },
     ConnectBuiltin {
         source: Source,
         name: String,

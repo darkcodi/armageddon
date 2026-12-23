@@ -1,5 +1,5 @@
 //! GitLab-style rendering for `change.comment` proposals, including inline diff
-//! context when a comment targets a file and line from a prior `change.diff`.
+//! context from a prior lookup or a read for this review.
 use super::*;
 use armageddon_proto::{
     RepoPath,
@@ -176,58 +176,108 @@ fn clip_parent_text(text: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(clipped)
 }
 
-/// Finds a validated diff excerpt for `pos` from a completed `change.diff`
-/// lookup matching the same connection, merge request, and head commit.
-pub(super) fn find_diff_excerpt(s: &State, q: &Proposal, pos: &Position) -> Option<DiffExcerpt> {
-    let connection_id = s.carrier(q)?;
-    let target_event = q.target_event().and_then(|id| s.event(id));
-    let subject = q
-        .item
-        .as_ref()
-        .map(|item| item.id.as_str())
-        .or_else(|| target_event.and_then(|e| e.data.target["v1"]["subject"].as_str()))?;
-    let expected_sha = expected_head_sha(q, target_event);
+fn excerpt(
+    diff: &ChangeDiffResult,
+    target: &domain::ReviewTarget,
+    pos: &Position,
+) -> Option<DiffExcerpt> {
+    if !target.matches_head(diff.head_sha.as_str()) {
+        return None;
+    }
+    let selection = review_diff::locate(&diff.files, pos).ok()??;
+    extract_hunk_excerpt(selection.file, pos)
+}
 
+/// Prefer a completed agent lookup, including one that arrived while the card was open.
+fn find_diff_excerpt(
+    s: &State,
+    target: &domain::ReviewTarget,
+    pos: &Position,
+) -> Option<DiffExcerpt> {
     for p in s.proposals.iter().rev() {
         if p.status != Status::Sent || !matches!(&p.change, Change::Read(k) if k == "change.diff") {
             continue;
         }
         let wire = &p.payload["wire"];
-        if wire["bridge"].as_u64() != Some(connection_id)
-            || wire["request"]["params"]["ref"].as_str() != Some(subject)
+        if wire["bridge"].as_u64() != Some(target.bridge)
+            || wire["request"]["params"]["ref"].as_str() != Some(&target.subject)
         {
             continue;
         }
         let result = &wire["outcome"]["result"];
-        let Ok(diff) = serde_json::from_value::<ChangeDiffResult>(result.clone()) else {
-            continue;
-        };
-        if let Some(sha) = expected_sha
-            && diff.head_sha.as_str() != sha
+        if result["head_sha"]
+            .as_str()
+            .is_some_and(|sha| target.matches_head(sha))
+            && let Ok(diff) = serde::Deserialize::deserialize(result)
+            && let Some(found) = excerpt(&diff, target, pos)
         {
-            continue;
-        }
-        if let Ok(Some(selection)) = review_diff::locate(&diff.files, pos)
-            && let Some(excerpt) = extract_hunk_excerpt(selection.file, pos)
-        {
-            return Some(excerpt);
+            return Some(found);
         }
     }
     None
 }
 
-fn expected_head_sha<'a>(
-    q: &'a Proposal,
-    target_event: Option<&'a domain::Event>,
-) -> Option<&'a str> {
-    let basis = &q.payload["binding"]["basis"];
-    let state = q
-        .target_event()
-        .map_or(&basis["item"], |id| &basis[id.to_string()]);
-    state["head_sha"]
-        .as_str()
-        .or_else(|| target_event.and_then(|e| e.data.target["v1"]["fields"]["head_sha"].as_str()))
-        .filter(|sha| !sha.is_empty())
+impl Desktop<'_> {
+    pub(super) fn comment_excerpt(
+        &mut self,
+        b: &mut Page,
+        q: &Proposal,
+        pos: &Position,
+    ) -> Option<DiffExcerpt> {
+        use domain::DiffState;
+        let target = self.s.review_target(q)?;
+        if let Some(found) = find_diff_excerpt(self.s, &target, pos) {
+            return Some(found);
+        }
+        let cached = self
+            .s
+            .review_diffs
+            .iter()
+            .find(|d| d.target == target)
+            .map(|d| &d.state);
+        if let Some(DiffState::Ready(diff)) = cached {
+            let found = excerpt(diff, &target, pos);
+            if found.is_none() {
+                b.note("This line isn’t in the diff.");
+                b.y += 8.;
+            }
+            return found;
+        }
+        let policy = self.s.review_permission(q)?;
+        let request = |explicit| Command::ReviewDiff {
+            id: q.id,
+            revision: q.revision,
+            explicit,
+        };
+        let at = domain::now();
+        let button = match cached {
+            Some(DiffState::Loading { until }) if *until > at => {
+                b.ui.ctx()
+                    .request_repaint_after(Duration::from_secs((*until - at) as u64));
+                b.note("Loading diff…");
+                b.y += 8.;
+                return None;
+            }
+            Some(DiffState::HeadChanged) => {
+                b.note("The current diff is for a different commit.");
+                b.y += 8.;
+                return None;
+            }
+            Some(_) => "Retry loading diff",
+            None if policy == Policy::Always && self.v.requested_diffs.insert(target) => {
+                (self.send)(request(false));
+                return None;
+            }
+            None => "Load diff",
+        };
+        if b.t
+            .ghost_button(b.ui, b.x, b.y, BTN_SM, button, Some(Icon::Code))
+        {
+            (self.send)(request(true));
+        }
+        b.y += BTN_SM + 6.;
+        None
+    }
 }
 
 fn extract_hunk_excerpt(file: &DiffFile, pos: &Position) -> Option<DiffExcerpt> {
@@ -940,7 +990,7 @@ mod tests {
         };
         let draft = parse_comment(&q).unwrap();
         let pos = draft.position.as_ref().unwrap();
-        let excerpt = find_diff_excerpt(&s, &q, pos).unwrap();
+        let excerpt = find_diff_excerpt(&s, &s.review_target(&q).unwrap(), pos).unwrap();
         assert_eq!(excerpt.path, "src/checkout/retry.rs");
         assert_eq!(excerpt.rows.len(), 4);
         assert!(excerpt.rows.last().unwrap().target);
@@ -954,7 +1004,7 @@ mod tests {
         // Stale commit must not show code from a different head_sha.
         q.payload["binding"]["basis"]["item"]["head_sha"] =
             json!("ffffffffffffffffffffffffffffffffffffffff");
-        assert!(find_diff_excerpt(&s, &q, pos).is_none());
+        assert!(find_diff_excerpt(&s, &s.review_target(&q).unwrap(), pos).is_none());
     }
 
     #[test]
@@ -991,7 +1041,7 @@ mod tests {
         };
         let draft = parse_comment(&q).unwrap();
         let pos = draft.position.as_ref().unwrap();
-        let excerpt = find_diff_excerpt(&s, &q, pos).unwrap();
+        let excerpt = find_diff_excerpt(&s, &s.review_target(&q).unwrap(), pos).unwrap();
         assert_eq!(excerpt.rows.len(), 2);
         let target = excerpt.rows.last().unwrap();
         assert!(target.target);

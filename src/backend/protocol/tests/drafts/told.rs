@@ -1314,3 +1314,122 @@ fn a_ticket_move_that_starts_the_turn_is_known() {
     assert!(rig.card(card).target.ends_with("Done"));
     goes_out(&mut rig, card, Policy::Always);
 }
+
+#[test]
+fn inline_review_loads_code_without_an_agent_diff_or_another_turn() {
+    use crate::live::tests::notices::{card, review_commands};
+    let (mut rig, lab, asked) = asked();
+    let id = rig.look_up("object", "Lead", asked, "change.comment", LINE);
+    let before = rig.app.state.clone();
+    let commands = review_commands(&before, id);
+    let [
+        Command::ReviewDiff {
+            id: pid,
+            revision,
+            explicit: false,
+        },
+    ] = commands.as_slice()
+    else {
+        panic!("opening the card should request its diff once");
+    };
+    assert_eq!(*pid, id);
+    rig.app.review_diff(id, revision + 1, false);
+    assert!(rig.app.state.review_diffs.is_empty());
+    rig.app.review_diff(id, *revision, false);
+    let request = rig.app.state.review_diffs[0].request.clone();
+    rig.app.review_diff(id, *revision, false);
+    assert_eq!(rig.app.state.review_diffs.len(), 1);
+    assert_eq!(rig.app.state.review_diffs[0].request, request);
+    rig.wait(|s| !matches!(s.review_diffs[0].state, DiffState::Loading { .. }));
+    let s = &rig.app.state;
+    assert_eq!(s.proposals, before.proposals);
+    assert_eq!(s.tasks, before.tasks);
+    assert_eq!(s.messages, before.messages);
+    assert!(
+        serde_json::to_value(s.as_ref())
+            .unwrap()
+            .get("review_diffs")
+            .is_none()
+    );
+    assert!(review_commands(s, id).is_empty());
+    let view = card(s, id);
+    assert!(
+        view.page()
+            .iter()
+            .any(|line| line.contains("while true { send() }")),
+        "{:?}",
+        view.page()
+    );
+    assert!(lab.lock().unwrap().writes.is_empty());
+    assert_eq!(rig.approve(id), Status::Sent);
+}
+
+#[test]
+fn inline_review_respects_read_permission_and_rejects_a_different_head() {
+    use crate::live::tests::notices::{card, press, review_commands};
+    let (mut rig, lab, asked) = asked();
+    let turn = rig.begin("Lead", asked);
+    let next = rig.ask(&turn, OBJECT, json!({"event": asked}));
+    let turn = rig.start(next);
+    let draft = named(&rig, "change.comment", "gitlab:mr:pay/api!118", LINE);
+    let id = proposed(&mut rig, &turn, draft);
+    let rev = rig.card(id).revision;
+    permit(&mut rig, "change.diff", Policy::Never);
+    assert!(review_commands(&rig.app.state, id).is_empty());
+    rig.app.review_diff(id, rev, true);
+    assert!(rig.app.state.review_diffs.is_empty());
+    permit(&mut rig, "change.diff", Policy::Ask);
+    assert!(review_commands(&rig.app.state, id).is_empty());
+    rig.app.review_diff(id, rev, false);
+    assert!(rig.app.state.review_diffs.is_empty());
+    let cmd = press(&rig.app.state, id, "Load diff");
+    assert!(matches!(cmd, Command::ReviewDiff { explicit: true, .. }));
+    lab.lock().unwrap().push(0, NEXT);
+    rig.app.review_diff(id, rev, true);
+    rig.wait(|s| !matches!(s.review_diffs[0].state, DiffState::Loading { .. }));
+    assert!(matches!(
+        rig.app.state.review_diffs[0].state,
+        DiffState::HeadChanged
+    ));
+    assert_eq!(rig.status(id), Status::Pending);
+    let view = card(&rig.app.state, id);
+    assert!(view.page().contains(&"Line 2"));
+    assert!(
+        view.page()
+            .contains(&"The current diff is for a different commit.")
+    );
+    assert!(!view.page().iter().any(|line| line.contains("while true")));
+    assert!(review_commands(&rig.app.state, id).is_empty());
+    assert!(lab.lock().unwrap().writes.is_empty());
+}
+
+#[test]
+fn inline_review_reuses_a_matching_lookup_but_fetches_after_a_push() {
+    use crate::live::tests::notices::{card, review_commands};
+    let (mut rig, lab, asked) = asked();
+    let turn = rig.begin("Lead", asked);
+    let next = rig.ask(&turn, DIFF, json!({"event": asked}));
+    let turn = rig.start(next);
+    let first = rig.propose(&turn, "change.comment", LINE, &[asked]);
+    assert!(review_commands(&rig.app.state, first).is_empty());
+    assert!(
+        card(&rig.app.state, first)
+            .page()
+            .iter()
+            .any(|line| line.contains("while true"))
+    );
+
+    lab.lock().unwrap().push(0, NEXT);
+    rig.scan();
+    let second = rig.look_up("object", "Lead", asked, "change.comment", LINE);
+    assert!(matches!(
+        review_commands(&rig.app.state, second).as_slice(),
+        [Command::ReviewDiff { id, explicit: false, .. }] if *id == second
+    ));
+    assert!(
+        !card(&rig.app.state, second)
+            .page()
+            .iter()
+            .any(|line| line.contains("while true"))
+    );
+}

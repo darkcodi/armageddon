@@ -566,8 +566,7 @@ impl Desktop<'_> {
             .as_ref()
             .and_then(|d| d.position.as_ref())
             .or_else(|| reply_ctx.as_ref().and_then(|r| r.position.as_ref()));
-        let comment_excerpt =
-            comment_pos.and_then(|pos| comment::find_diff_excerpt(self.s, q, pos));
+        let comment_excerpt = comment_pos.and_then(|pos| self.comment_excerpt(&mut b, q, pos));
         let slack_ctx = slack::slack_kind(q).map(|k| slack::resolve_context(self.s, q, k));
         let editing = self.v.edits.get_mut(&q.id);
         if let Some(edit) = editing {

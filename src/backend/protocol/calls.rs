@@ -126,7 +126,10 @@ fn rejected(key: &p::IdempotencyKey, e: &CallError) -> Option<Outcome> {
         error: Some(detail(e).cloned().unwrap_or_else(none)),
     }))
 }
-async fn read(client: Arc<BridgeClient>, req: PreparedRequest) -> Result<Option<Outcome>, String> {
+pub(super) async fn read(
+    client: Arc<BridgeClient>,
+    req: PreparedRequest,
+) -> Result<Option<Outcome>, String> {
     match client
         .send_request(&req, Duration::from_secs(120), &TokioPacer::start())
         .await
@@ -139,7 +142,7 @@ async fn read(client: Arc<BridgeClient>, req: PreparedRequest) -> Result<Option<
         }
     }
 }
-fn validate(schema: Option<&Value>, data: &Value) -> Result<(), String> {
+pub(super) fn validate(schema: Option<&Value>, data: &Value) -> Result<(), String> {
     if let Some(schema) = schema {
         let compiled = schema::compile(schema).map_err(|_| "Invalid bridge schema")?;
         if let Some(what) = schema::first_problem(&compiled, data) {
@@ -352,6 +355,20 @@ impl State {
         })
     }
 }
+pub(super) fn declared_request(
+    h: &p::Hello,
+    kind: &str,
+    params: Value,
+) -> Result<p::RequestCall, String> {
+    let decl = h
+        .request_kinds
+        .iter()
+        .find(|d| d.kind.as_str() == kind)
+        .ok_or("Unsupported read")?;
+    validate(decl.params_schema.as_ref(), &params)?;
+    request(kind, params)
+}
+
 fn envelope(s: &State, c: &Connection, row: &Proposal) -> Result<Value, String> {
     let h = live(c)?;
     let data = &s.destination(row)?;
@@ -359,13 +376,7 @@ fn envelope(s: &State, c: &Connection, row: &Proposal) -> Result<Value, String> 
     match &row.change {
         Change::Read(kind) => {
             let params = parameters(row, kind, data)?;
-            let decl = h
-                .request_kinds
-                .iter()
-                .find(|d| d.kind.as_str() == kind)
-                .ok_or("Unsupported read")?;
-            validate(decl.params_schema.as_ref(), &params)?;
-            let call = request(kind, params)?;
+            let call = declared_request(h, kind, params)?;
             wire["key"] = json!(call.request_id);
             wire["request"] = json!(call);
         }
@@ -814,6 +825,11 @@ pub(super) fn outcome(s: &mut State, id: Id, out: Outcome) -> Result<(), Code> {
             };
         }
         return Ok(());
+    }
+    if let Outcome::Request(r) = &out
+        && let Some(result) = review::outcome(s, id, r)
+    {
+        return result;
     }
     let row = s
         .proposals

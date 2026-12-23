@@ -316,6 +316,7 @@ impl Engine {
                     }
                     Ok(Command::BridgeSettings(id,rev,put))=>self.configure(id,rev,*put),
                     Ok(Command::Scan(id))=>self.scan_bridge(id),
+                    Ok(Command::ReviewDiff { id, revision, explicit })=>self.review_diff(id,revision,explicit),
                     Ok(c)=>{self.change(|s|s.command(c));}
                     Err(_)=>break
                 },

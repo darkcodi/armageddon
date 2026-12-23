@@ -13,6 +13,7 @@ pub(super) enum Push {
     Settings(u64, Option<p::SettingsGet>),
     Configured(u64, Result<p::SettingsPutReply, String>),
     ScanFailed,
+    ReviewReply(p::RequestId, Result<Option<p::Outcome>, String>),
     Checked(Id),
     Reply(Id, Result<Option<p::Outcome>, String>),
     /// What a proposal cites has changed: the proposal, the event and what its bridge says.
@@ -412,6 +413,13 @@ pub(super) fn apply(s: &mut State, id: Id, push: Push) -> Result<Value, ApiError
             }
             return Ok(json!(response));
         }
+        Push::ReviewReply(request, result) => match result {
+            Ok(None) => {} // The bridge will push the outcome.
+            Ok(Some(p::Outcome::Request(r))) if r.request_id == request => {
+                let _ = calls::outcome(s, id, p::Outcome::Request(r));
+            }
+            _ => review::failed(s, id, &request),
+        },
         Push::Reply(pid, result) => match result {
             Ok(Some(outcome)) => {
                 let key = match &outcome {

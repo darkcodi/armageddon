@@ -115,6 +115,8 @@ pub struct Live {
     confirm: bool,
     composers: BTreeMap<Id, Composer>,
     edits: BTreeMap<Id, TextEditState>,
+    /// Suppress repeated automatic requests while the coordinator catches up.
+    requested_diffs: BTreeSet<domain::ReviewTarget>,
     rule: TextEditState,
     rule_name: String,
     rule_scope: GuidelineScope,
@@ -185,6 +187,7 @@ impl Live {
             confirm: false,
             composers: BTreeMap::new(),
             edits: BTreeMap::new(),
+            requested_diffs: BTreeSet::new(),
             rule: TextEditState::default(),
             rule_name: String::new(),
             rule_scope: GuidelineScope::lead_and_subagents(),
@@ -245,6 +248,7 @@ impl Live {
             self.bridge.secrets.clear();
         }
         self.screen = next;
+        self.requested_diffs.clear();
         self.expanded = None;
         self.limit = 100;
         self.confirm = false;

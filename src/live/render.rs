@@ -301,30 +301,25 @@ pub fn generate() -> Result<(), Box<dyn std::error::Error>> {
                     "             Ok(resp) => return Ok(resp),\n",
                     "             Err(err) if attempt + 1 < MAX_RETRIES => continue,\n",
                 );
-                preview.proposals.push(Proposal {
-                    id: state.next + 3,
-                    stream: checkout,
-                    change: Change::Read("change.diff".into()),
-                    status: Status::Sent,
-                    payload: serde_json::json!({
-                        "wire": {
-                            "bridge": gitlab,
-                            "request": { "kind": "change.diff", "params": { "ref": mr_ref } },
-                            "outcome": {
-                                "result": {
-                                    "head_sha": sha,
-                                    "base_sha": "0000000000000000000000000000000000000000",
-                                    "files": [{
-                                        "path": "src/checkout/retry.rs",
-                                        "old_path": null,
-                                        "status": "modified",
-                                        "diff": diff
-                                    }]
-                                }
-                            }
-                        }
-                    }),
-                    ..Default::default()
+                // This card loaded the diff itself. The reply preview above uses a past lookup.
+                let result = serde_json::from_value(serde_json::json!({
+                    "head_sha": sha,
+                    "base_sha": "0000000000000000000000000000000000000000",
+                    "files": [{
+                        "path": "src/checkout/retry.rs",
+                        "status": "modified",
+                        "diff": diff
+                    }]
+                }))?;
+                preview.review_diffs.push(domain::ReviewDiff {
+                    target: domain::ReviewTarget {
+                        bridge: gitlab,
+                        base: 0,
+                        subject: mr_ref.into(),
+                        head_sha: Some(sha.into()),
+                    },
+                    request: "req_01JFAX7Z9Y8X7W6V5U4T3S2R1Q".parse()?,
+                    state: domain::DiffState::Ready(std::sync::Arc::new(result)),
                 });
                 let cause = state.events.iter().find(|e| e.links.contains(&checkout));
                 preview.proposals.push(Proposal {

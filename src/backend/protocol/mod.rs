@@ -5,6 +5,7 @@ mod builtin;
 mod calls;
 mod ingest;
 mod leftovers;
+mod review;
 mod runner;
 mod schema;
 mod server;

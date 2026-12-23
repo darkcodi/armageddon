@@ -233,10 +233,14 @@ fn sdk_and_desktop_exchange_settings_coverage_reads_and_one_approved_write() {
             )
         }));
         let row = app.state.proposals.last().unwrap();
-        assert_eq!(row.status, Status::Pending);
-        assert_eq!(writes.load(Ordering::SeqCst), 0);
         let (pid, rev) = (row.id, row.revision);
-        assert!(app.change(|s| s.decide(pid, rev, true)));
+        if read {
+            assert_eq!(row.status, Status::Sending);
+        } else {
+            assert_eq!(row.status, Status::Pending);
+            assert_eq!(writes.load(Ordering::SeqCst), 0);
+            assert!(app.change(|s| s.decide(pid, rev, true)));
+        }
         app.tick();
         pump(&mut app, &rx, |s| {
             s.proposal(pid).unwrap().status != Status::Sending

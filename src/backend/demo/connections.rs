@@ -37,10 +37,6 @@ pub(super) fn seed(s: &mut State, at: Time) {
                 .filter(|w| !w.0.starts_with('@'))
                 .map(|w| w.0.into())
                 .collect(),
-            policies: reads
-                .iter()
-                .map(|key| (key.clone(), Policy::Always))
-                .collect(),
             actions,
             reads,
             ..Default::default()

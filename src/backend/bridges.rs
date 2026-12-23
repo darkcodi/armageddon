@@ -701,7 +701,7 @@ impl State {
         // not the same twice.
         let in_review = force_review;
         let force_review = force_review || draft.outside || again;
-        draft.status = match c.policies.get(&action.kind).copied().unwrap_or_default() {
+        draft.status = match c.policy(&action.kind, read) {
             _ if force_review && !read => Status::Pending,
             Policy::Always => Status::Sending,
             Policy::Countdown(n) if !read => Status::Countdown(now() + n as Time),

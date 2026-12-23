@@ -114,6 +114,15 @@ pub struct Connection {
 }
 
 impl Connection {
+    /// Effective policy for an operation kind. Requests default to [`Policy::Always`];
+    /// actions default to [`Policy::Ask`].
+    pub fn policy(&self, kind: &str, read: bool) -> Policy {
+        self.policies
+            .get(kind)
+            .copied()
+            .unwrap_or(if read { Policy::Always } else { Policy::Ask })
+    }
+
     // The registration mode is local, unlike a provider's self-reported name or system.
     pub fn builtin(&self) -> Option<Source> {
         match self.wire.as_ref().map(|w| w.mode) {

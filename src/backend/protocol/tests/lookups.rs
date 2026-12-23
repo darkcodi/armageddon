@@ -88,6 +88,7 @@ fn a_finished_lookup_can_be_made_again() {
     }
     let mut lab = Lab::new(World::review());
     let (gl, event) = (lab.gitlab, lab.link("gitlab:note:pay/api!118:902"));
+    lab.permit_lookups(Policy::Ask);
     lab.plan(&format!(
         r##"
 def look(why): return call(tool("bridge_read", {gl}, "object"), params=dict(event={event}, body=""), why=why)
@@ -184,6 +185,7 @@ fn what_a_stopped_turn_asked_for_can_be_asked_again() {
         }
         let mut lab = Lab::new(World::review());
         let event = lab.link("gitlab:note:pay/api!118:902");
+        lab.permit_lookups(Policy::Ask);
         lab.plan(&format!(
             r##"
 if "bridge_results" in data: return note("answer", answers()[0]["result"]["title"])
@@ -223,17 +225,15 @@ fn two_agents_can_look_up_the_same_item() {
     lab.plan(&format!(
         r##"
 if not first: return note("answer", role)
+if (home / role).exists(): return
+(home / role).write_text("")
 note("look", read({gl}, "object", event={event}, body=""))
 if role == "Lead": note("spawned", call("spawn_subagent", label="Look", task="Look too", capability="read_only"))
 "##
     ));
     lab.say("Look");
     let cards = lab.settle(|_| None);
-    assert_eq!(cards.len(), 2, "{:?}", lab.notes("look"));
-    for card in &cards {
-        lab.decide(card, true);
-    }
-    lab.settle(|_| None);
+    assert!(cards.is_empty(), "{cards:#?}");
     let mut answered = lab.notes("answer");
     answered.sort();
     assert_eq!(answered, ["Lead", "Subagent"]);

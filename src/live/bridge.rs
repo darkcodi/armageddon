@@ -498,7 +498,7 @@ impl Desktop<'_> {
             if i > 0 {
                 a.rule();
             }
-            let current = c.policies.get(kind).copied().unwrap_or_default();
+            let current = c.policy(kind, requests);
             let control = match current {
                 Policy::Never => 0,
                 Policy::Ask => 1,
@@ -541,7 +541,10 @@ impl Desktop<'_> {
                             "30".into()
                         };
                     }
-                    3 => self.v.bridge.permission = Some((kind.clone(), Policy::Always)),
+                    3 if current != Policy::Always => {
+                        self.v.bridge.permission = Some((kind.clone(), Policy::Always))
+                    }
+                    3 => {}
                     _ => (self.send)(Command::Policy(
                         c.id,
                         kind.clone(),

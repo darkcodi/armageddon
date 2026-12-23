@@ -115,8 +115,8 @@ fn start(app: &mut Engine, event: Id, (kind, body): (&str, &str), role: Option<&
         s.suggest_action(stream, read, true, false)?;
         let p = s.proposals.last_mut().ok_or("Not proposed")?;
         p.requester = requester;
-        let (id, revision) = (p.id, p.revision);
-        s.decide(id, revision, true)
+        assert_eq!(p.status, Status::Sending);
+        Ok(())
     });
     assert!(asked, "{}", app.state.notice);
     app.tick();

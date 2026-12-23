@@ -1999,3 +1999,94 @@ fn only_the_user_can_compact_a_saved_session() {
     s.command(cmd()).unwrap();
     assert!(s.tasks.last().unwrap().compact);
 }
+
+#[test]
+fn requests_default_to_always_allow_across_all_bridges() {
+    for source in Source::BUILT_INS {
+        let (actions, reads) = crate::providers::capabilities(source);
+        let c = Connection {
+            source,
+            actions: actions.clone(),
+            reads: reads.clone(),
+            ..Default::default()
+        };
+        assert!(!reads.is_empty(), "{source:?} should declare reads");
+        for kind in &reads {
+            assert_eq!(c.policy(kind, true), Policy::Always);
+        }
+        for kind in &actions {
+            assert_eq!(c.policy(kind, false), Policy::Ask);
+        }
+    }
+
+    let mut s = State::default();
+    let stream = s.id();
+    s.streams.push(Workspace {
+        id: stream,
+        name: "Work".into(),
+        ..Default::default()
+    });
+    let cid = s.id();
+    s.connections.push(Connection {
+        id: cid,
+        source: Source::Protocol,
+        name: "Custom".into(),
+        enabled: true,
+        actions: vec!["x.custom.act".into()],
+        reads: vec!["x.custom.read".into()],
+        ..Default::default()
+    });
+    let event = s.id();
+    s.events.push(Event {
+        id: event,
+        connection: cid,
+        source: Source::Protocol,
+        links: vec![stream],
+        ..Default::default()
+    });
+
+    // Unset request defaults to Always allow -> Sending immediately.
+    s.suggest_action(
+        stream,
+        Action {
+            event,
+            kind: "x.custom.read".into(),
+            ..Default::default()
+        },
+        true,
+        false,
+    )
+    .unwrap();
+    assert_eq!(s.proposals.last().unwrap().status, Status::Sending);
+
+    // Unset action still defaults to Ask -> Pending.
+    s.suggest_action(
+        stream,
+        Action {
+            event,
+            kind: "x.custom.act".into(),
+            ..Default::default()
+        },
+        false,
+        false,
+    )
+    .unwrap();
+    assert_eq!(s.proposals.last().unwrap().status, Status::Pending);
+
+    // Explicit Ask override on a request holds it for review.
+    s.command(Command::Policy(cid, "x.custom.read".into(), Policy::Ask))
+        .unwrap();
+    s.proposals.clear();
+    s.suggest_action(
+        stream,
+        Action {
+            event,
+            kind: "x.custom.read".into(),
+            ..Default::default()
+        },
+        true,
+        false,
+    )
+    .unwrap();
+    assert_eq!(s.proposals.last().unwrap().status, Status::Pending);
+}

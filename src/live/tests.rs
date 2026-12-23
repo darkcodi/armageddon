@@ -553,6 +553,50 @@ fn always_allow_requires_confirmation() {
 }
 
 #[test]
+fn requests_default_to_always_allow_in_bridge_settings() {
+    let mut s = state();
+    for (id, mode, name, kind) in [
+        (
+            7,
+            domain::BridgeMode::Builtin(Source::GitLab),
+            "Reviews",
+            "object",
+        ),
+        (8, domain::BridgeMode::Command, "Custom", "x.custom.lookup"),
+    ] {
+        s.connections.push(Connection {
+            id,
+            source: Source::Protocol,
+            wire: Some(Box::new(domain::Registration {
+                mode,
+                online: true,
+                ..Default::default()
+            })),
+            name: name.into(),
+            reads: vec![kind.into()],
+            ..Default::default()
+        });
+    }
+    let mut h = Harness::new(s);
+    h.label("Settings");
+    for (id, name, kind) in [(7, "Reviews", "object"), (8, "Custom", "x.custom.lookup")] {
+        h.label(name);
+        h.label("Requests");
+        // Already Always allow by default, so clicking it does not prompt to confirm.
+        h.label("Always allow");
+        let labels = h.frame(vec![]);
+        assert!(!labels.iter().any(|(s, _)| s == "Confirm always allow"));
+        assert!(h.commands.is_empty());
+        // Switching to Ask overrides the default.
+        h.label("Ask");
+        assert!(
+            matches!(h.commands.pop(), Some(Command::Policy(cid, k, Policy::Ask)) if cid == id && k == kind)
+        );
+        h.label("Bridges");
+    }
+}
+
+#[test]
 fn staged_builtin_tool_grants_save_in_one_command() {
     let mut h = Harness::new(state());
     h.size.y = 1800.;

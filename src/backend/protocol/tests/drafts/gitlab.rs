@@ -616,7 +616,7 @@ fn an_old_commit_that_arrives_late_changes_nothing() {
     let args = json!({"params": {"event": asked, "body": ""}, "why": "To see it all"});
     rig.call(&turn, vec![("bridge_read__*__thread", args)]);
     let read = rig.app.state.proposals.last().unwrap().id;
-    assert_eq!(rig.approve(read), Status::Sent, "{}", rig.card(read).note);
+    assert_eq!(rig.sent(read), Status::Sent, "{}", rig.card(read).note);
     let heads = |s: &State| {
         let events = s.events.iter();
         let is_old = |e: &&Event| e.data.target["v1"]["fields"]["head_sha"] == old;

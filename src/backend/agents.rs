@@ -12,11 +12,12 @@ impl State {
         sources: &[Connection],
         reply: &AgentOutput,
     ) -> Result<(), String> {
-        for a in reply
+        for (read, a) in reply
             .actions
             .iter()
-            .chain(&reply.reads)
-            .filter(|a| a.event != 0 || a.aim.item.is_some())
+            .map(|a| (false, a))
+            .chain(reply.reads.iter().map(|a| (true, a)))
+            .filter(|(_, a)| a.event != 0 || a.aim.item.is_some())
         {
             let bridge = match &a.aim.item {
                 Some(item) => Some(item.connection),
@@ -29,7 +30,7 @@ impl State {
                     .is_some_and(|(before, after)| {
                         before.revision == after.revision
                             && before.account == after.account
-                            && before.policies.get(&a.kind) == after.policies.get(&a.kind)
+                            && before.policy(&a.kind, read) == after.policy(&a.kind, read)
                     })
             });
             let same_evidence = a.depends_on.iter().all(|&id| {

@@ -503,6 +503,7 @@ fn a_target_that_cannot_be_used_is_refused_with_a_reason() {
     });
     let [before, elsewhere, partner] = old.map(|e| e.id);
     lab.permit(gl, "thread", Policy::Never);
+    lab.permit(jira, "object", Policy::Ask);
     let mr = r#"item="gitlab:mr:pay/api!118""#;
     let rows = [
         // (the call, what the answer has to say)
@@ -722,6 +723,7 @@ fn a_pipeline_without_a_merge_request_is_refused_at_once() {
         )],
     );
     let event = lab.link("gitlab:pipeline:pay/api#78:");
+    lab.permit(gl, "object", Policy::Ask);
     lab.plan(&format!(
         r##"
 for kind in ["thread", "change.diff"]:
@@ -861,9 +863,17 @@ note("look", read({splunk}, table, body=json.dumps(dict(asks, limit=11))))
             "{args}: {answer}"
         );
     }
-    assert_eq!(cards.len(), 2, "{:?}", lab.notes("look"));
+    assert!(cards.is_empty(), "{cards:#?}");
+    let reads: Vec<_> = lab
+        .app
+        .state
+        .proposals
+        .iter()
+        .filter(|p| matches!(p.change, Change::Read(_)))
+        .collect();
+    assert_eq!(reads.len(), 2, "{:?}", lab.notes("look"));
     assert_eq!(lab.last("schema"), r#"["query"]"#);
-    assert!(cards[0].body.contains("stats count by host"));
+    assert!(reads[0].body.contains("stats count by host"));
     let seen = seen.lock().unwrap();
     let asked: Vec<_> = seen.iter().map(|(_, r)| r["params"].clone()).collect();
     let query = "index=main error | stats count by host";

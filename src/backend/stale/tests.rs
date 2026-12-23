@@ -445,7 +445,7 @@ fn read_followups_keep_the_review_requirement() {
         }),
     );
     let read = s.proposals.last().unwrap().id;
-    s.decide(read, 1, true).unwrap();
+    assert_eq!(s.proposal(read).unwrap().status, Status::Sending);
     s.dispatched(read, Ok("Recovered".into()));
     let task = s.tasks.last().unwrap();
     assert_eq!(task.recheck, [id]);

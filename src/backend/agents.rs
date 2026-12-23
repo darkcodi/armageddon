@@ -217,10 +217,7 @@ impl State {
             guidelines: self
                 .guidelines
                 .iter()
-                .filter(|g| {
-                    g.sorting
-                        .is_none_or(|sorting| sorting == matches!(t.role.as_str(), "Sort" | "Hat"))
-                })
+                .filter(|g| g.scope.matches_role(&t.role))
                 .cloned()
                 .collect(),
             settings: self.settings.clone(),

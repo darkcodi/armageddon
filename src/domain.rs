@@ -353,13 +353,132 @@ pub struct Correction {
     pub links: Vec<Id>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GuidelineScope {
+    pub lead: bool,
+    pub subagents: bool,
+    pub sorting_hat: bool,
+}
+
+impl Default for GuidelineScope {
+    fn default() -> Self {
+        Self::lead_and_subagents()
+    }
+}
+
+impl GuidelineScope {
+    pub const fn all() -> Self {
+        Self {
+            lead: true,
+            subagents: true,
+            sorting_hat: true,
+        }
+    }
+
+    pub const fn lead_and_subagents() -> Self {
+        Self {
+            lead: true,
+            subagents: true,
+            sorting_hat: false,
+        }
+    }
+
+    #[cfg(test)]
+    pub const fn lead_only() -> Self {
+        Self {
+            lead: true,
+            subagents: false,
+            sorting_hat: false,
+        }
+    }
+
+    #[cfg(test)]
+    pub const fn subagents_only() -> Self {
+        Self {
+            lead: false,
+            subagents: true,
+            sorting_hat: false,
+        }
+    }
+
+    pub const fn sorting_hat() -> Self {
+        Self {
+            lead: false,
+            subagents: false,
+            sorting_hat: true,
+        }
+    }
+
+    pub const fn from_legacy_sorting(sorting: Option<bool>) -> Self {
+        match sorting {
+            None => Self::all(),
+            Some(false) => Self::lead_and_subagents(),
+            Some(true) => Self::sorting_hat(),
+        }
+    }
+
+    pub const fn is_empty(self) -> bool {
+        !self.lead && !self.subagents && !self.sorting_hat
+    }
+
+    pub fn matches_role(self, role: &str) -> bool {
+        match role {
+            "Lead" => self.lead,
+            "Subagent" => self.subagents,
+            "Sort" | "Hat" => self.sorting_hat,
+            _ => false,
+        }
+    }
+
+    pub fn summary(self) -> String {
+        if self.lead && self.subagents && self.sorting_hat {
+            return "All".into();
+        }
+        let mut parts = Vec::with_capacity(3);
+        if self.lead {
+            parts.push("Lead");
+        }
+        if self.subagents {
+            parts.push("Subagents");
+        }
+        if self.sorting_hat {
+            parts.push("Sorting Hat");
+        }
+        parts.join(" · ")
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Guideline {
-    #[serde(default)]
-    pub sorting: Option<bool>,
+    pub scope: GuidelineScope,
     pub id: Id,
     pub text: String,
     pub revision: u64,
+}
+
+impl<'de> Deserialize<'de> for Guideline {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Raw {
+            scope: Option<GuidelineScope>,
+            #[serde(default)]
+            sorting: Option<bool>,
+            id: Id,
+            text: String,
+            revision: u64,
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        let scope = raw
+            .scope
+            .unwrap_or_else(|| GuidelineScope::from_legacy_sorting(raw.sorting));
+        Ok(Self {
+            scope,
+            id: raw.id,
+            text: raw.text,
+            revision: raw.revision,
+        })
+    }
 }
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -941,7 +1060,7 @@ pub enum Command {
         approve: bool,
     }, // reject on countdown cancels. For unknown approve means verified sent
     Guideline {
-        sorting: Option<bool>,
+        scope: GuidelineScope,
         id: Id,
         revision: u64,
         text: Option<String>,

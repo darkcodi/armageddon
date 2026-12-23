@@ -241,7 +241,7 @@ fn mcp_requires_an_exact_ask_key_and_reviewable_payload() {
 fn guideline_changes_must_cite_the_current_revision() {
     let mut input = fixture("Lead");
     input.guidelines.push(crate::domain::Guideline {
-        sorting: None,
+        scope: crate::domain::GuidelineScope::all(),
         id: 12,
         revision: 3,
         text: "Old".into(),

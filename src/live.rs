@@ -1,8 +1,8 @@
 //! Shared desktop UI. Both backends own their records and conversation drafts.
 use crate::art::*;
 use crate::domain::{
-    self, Change, Command, Condition, Connection, Id, ModelSettings, Policy, Proposal, Settings,
-    Source, State, Status, Waiting,
+    self, Change, Command, Condition, Connection, GuidelineScope, Id, ModelSettings, Policy,
+    Proposal, Settings, Source, State, Status, Waiting,
 };
 use crate::ui::Theme;
 use crate::ui::*;
@@ -101,7 +101,7 @@ pub struct Live {
     composers: BTreeMap<Id, Composer>,
     edits: BTreeMap<Id, TextEditState>,
     rule: TextEditState,
-    rule_scope: Option<bool>,
+    rule_scope: GuidelineScope,
     followups: BTreeMap<Id, String>,
     tools: Option<BTreeMap<String, Policy>>,
     models: Option<ModelSettings>,
@@ -161,7 +161,7 @@ impl Live {
             composers: BTreeMap::new(),
             edits: BTreeMap::new(),
             rule: TextEditState::default(),
-            rule_scope: None,
+            rule_scope: GuidelineScope::lead_and_subagents(),
             followups: Default::default(),
             tools: None,
             models: None,

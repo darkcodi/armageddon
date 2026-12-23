@@ -273,6 +273,72 @@ impl Theme {
         }
         clicked
     }
+    pub fn checkbox(
+        &self,
+        ui: &Ui,
+        x: f32,
+        y: f32,
+        key: &str,
+        name: &str,
+        checked: &mut bool,
+    ) -> f32 {
+        let p = ui.painter();
+        let text_w = measure(p, name, 14., "M");
+        let w = 12. + 18. + 8. + text_w + 14.;
+        let r = rect(x, y, w, BTN_MD);
+        let a = ui
+            .interact(r, ui.scope_id().with(key), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
+        if a.clicked() {
+            *checked = !*checked;
+        }
+        let over = a.hovered() || a.has_focus();
+        let fill = if over {
+            self.hover
+        } else if *checked {
+            self.pop
+        } else {
+            self.side
+        };
+        if *checked && !self.dark && !over {
+            p.add(
+                epaint::Shadow {
+                    offset: [0, 1],
+                    blur: 3,
+                    spread: 0,
+                    color: Color32::from_black_alpha(12),
+                }
+                .as_shape(r, RADIUS_MD),
+            );
+        }
+        p.rect(r, RADIUS_MD, fill, (1., self.line), StrokeKind::Inside);
+        if a.has_focus() {
+            p.rect_stroke(r, RADIUS_MD, (1.5, self.orange), StrokeKind::Inside);
+        }
+        let box_r = rect(x + 12., r.center().y - 9., 18., 18.);
+        if *checked {
+            p.rect_filled(box_r, RADIUS_SM, rgb(0xd14111));
+            icon(p, Icon::Check, box_r.center(), 13., Color32::WHITE);
+        } else {
+            p.rect(
+                box_r,
+                RADIUS_SM,
+                self.bg,
+                (1.5, if over { self.muted } else { self.line }),
+                StrokeKind::Inside,
+            );
+        }
+        label(
+            p,
+            x + 38.,
+            r.center().y,
+            name,
+            14.,
+            "M",
+            if *checked { self.text } else { self.muted },
+        );
+        w
+    }
     pub fn rule(&self, p: &Painter, x: f32, y: f32, w: f32) {
         p.hline(x..=x + w, y, (1., self.line));
     }

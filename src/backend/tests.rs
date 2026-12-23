@@ -359,7 +359,7 @@ fn approval_is_checked_again_after_policy_and_connection_changes() {
 fn stale_guideline_cannot_overwrite_a_newer_edit() {
     let mut s = State::default();
     s.command(Command::Guideline {
-        sorting: None,
+        scope: GuidelineScope::all(),
         id: 0,
         revision: 0,
         text: Some("Original".into()),
@@ -372,7 +372,7 @@ fn stale_guideline_cannot_overwrite_a_newer_edit() {
         ..Default::default()
     });
     s.command(Command::Guideline {
-        sorting: None,
+        scope: GuidelineScope::all(),
         id: 1,
         revision: 1,
         text: Some("Manual".into()),
@@ -2013,27 +2013,93 @@ fn permission_is_not_an_editable_or_replayable_action() {
 #[test]
 fn scoped_guidance_is_only_sent_to_the_matching_agent() {
     let mut s = seeded();
-    for sorting in [Some(true), Some(false), None] {
+    let scopes = [
+        GuidelineScope::lead_only(),
+        GuidelineScope::subagents_only(),
+        GuidelineScope::lead_and_subagents(),
+        GuidelineScope::sorting_hat(),
+        GuidelineScope {
+            lead: true,
+            subagents: false,
+            sorting_hat: true,
+        },
+        GuidelineScope::all(),
+    ];
+    for scope in scopes {
         s.command(Command::Guideline {
-            sorting,
+            scope,
             id: 0,
             revision: 0,
-            text: Some(format!("Scope {sorting:?}")),
+            text: Some(format!("Scope {}", scope.summary())),
         })
         .unwrap();
     }
-    for role in ["Lead", "Subagent", "Sort", "Hat"] {
+    for (role, expected) in [("Lead", 4), ("Subagent", 3), ("Sort", 3), ("Hat", 3)] {
         let input = s.input(&Task {
             role: role.into(),
             stream: 1,
             ..Default::default()
         });
-        assert_eq!(input.guidelines.len(), 2);
-        assert!(input.guidelines.iter().all(|g| {
-            g.sorting
-                .is_none_or(|v| v == matches!(role, "Sort" | "Hat"))
-        }));
+        assert_eq!(input.guidelines.len(), expected, "role {role}");
+        assert!(input.guidelines.iter().all(|g| g.scope.matches_role(role)));
     }
+}
+
+#[test]
+fn empty_guideline_scope_is_rejected_and_legacy_sorting_deserializes() {
+    let mut s = State::default();
+    let empty = GuidelineScope {
+        lead: false,
+        subagents: false,
+        sorting_hat: false,
+    };
+    assert!(
+        s.command(Command::Guideline {
+            scope: empty,
+            id: 0,
+            revision: 0,
+            text: Some("No target".into()),
+        })
+        .is_err()
+    );
+    s.command(Command::Guideline {
+        scope: GuidelineScope::lead_only(),
+        id: 0,
+        revision: 0,
+        text: Some("Lead only".into()),
+    })
+    .unwrap();
+    let p = s.propose(Proposal {
+        change: Change::Guideline(1),
+        base: 1,
+        body: "Lead only revised".into(),
+        payload: serde_json::json!("general"),
+        ..Default::default()
+    });
+    s.decide(p, 1, true).unwrap();
+    assert_eq!(s.guidelines[0].scope, GuidelineScope::lead_only());
+    // Removing a guideline ignores scope.
+    s.command(Command::Guideline {
+        scope: empty,
+        id: 1,
+        revision: 2,
+        text: None,
+    })
+    .unwrap();
+    assert!(s.guidelines.is_empty());
+
+    let legacy_all: Guideline =
+        serde_json::from_str(r#"{"sorting":null,"id":1,"text":"a","revision":1}"#).unwrap();
+    assert_eq!(legacy_all.scope, GuidelineScope::all());
+    let legacy_omitted: Guideline =
+        serde_json::from_str(r#"{"id":2,"text":"b","revision":1}"#).unwrap();
+    assert_eq!(legacy_omitted.scope, GuidelineScope::all());
+    let legacy_general: Guideline =
+        serde_json::from_str(r#"{"sorting":false,"id":3,"text":"c","revision":1}"#).unwrap();
+    assert_eq!(legacy_general.scope, GuidelineScope::lead_and_subagents());
+    let legacy_hat: Guideline =
+        serde_json::from_str(r#"{"sorting":true,"id":4,"text":"d","revision":1}"#).unwrap();
+    assert_eq!(legacy_hat.scope, GuidelineScope::sorting_hat());
 }
 
 #[test]

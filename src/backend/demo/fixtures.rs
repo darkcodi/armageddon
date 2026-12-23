@@ -58,14 +58,20 @@ pub(super) fn seed(start: Time) -> Result<State, &'static str> {
             ..Default::default()
         });
     }
-    for text in [
-        "Link Sentry alerts and Slack reports about the same checkout release to one workstream.",
-        "When you investigate a production incident, include the last deploy and the tests you ran in your update.",
-        EXPORT_RULE,
+    for (scope, text) in [
+        (
+            GuidelineScope::sorting_hat(),
+            "Link Sentry alerts and Slack reports about the same checkout release to one workstream.",
+        ),
+        (
+            GuidelineScope::lead_and_subagents(),
+            "When you investigate a production incident, include the last deploy and the tests you ran in your update.",
+        ),
+        (GuidelineScope::all(), EXPORT_RULE),
     ] {
         let id = s.id();
         s.guidelines.push(Guideline {
-            sorting: None,
+            scope,
             id,
             text: text.into(),
             revision: 1,

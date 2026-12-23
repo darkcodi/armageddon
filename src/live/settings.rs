@@ -356,7 +356,7 @@ impl Desktop<'_> {
 
     pub(super) fn guidelines(&mut self, a: &mut Page) {
         if a.action("New guideline", Some(Icon::Plus), ButtonStyle::Secondary) {
-            self.v.rule_scope = Some(false);
+            self.v.rule_scope = GuidelineScope::lead_and_subagents();
             self.v.rule = TextEditState::default();
             self.v.go(Guideline(0));
         }
@@ -367,14 +367,16 @@ impl Desktop<'_> {
         let (p, t) = (a.ui.painter().clone(), a.t);
         for g in &self.s.guidelines {
             let text = paragraph(&p, &g.text, a.w - 110., 16., t.ink);
-            let height = text.size().y + 54.;
+            let scope = g.scope.summary();
+            let text_h = text.size().y;
+            let height = text_h + 74.;
             a.rule();
             if t.hit(
                 a.ui,
                 rect(a.x - 9., a.y + 2., a.w + 18., height - 4.),
                 &format!("guideline-{}", g.id),
             ) {
-                self.v.rule_scope = g.sorting;
+                self.v.rule_scope = g.scope;
                 self.v.rule = TextEditState {
                     revision: g.revision,
                     body: g.text.clone(),
@@ -389,6 +391,15 @@ impl Desktop<'_> {
                 t.muted,
             );
             p.galley(pos2(a.x + 41., a.y + 27.), text, t.ink);
+            label(
+                &p,
+                a.x + 41.,
+                a.y + 27. + text_h + 15.,
+                &scope,
+                13.,
+                "M",
+                t.muted,
+            );
             icon(&p, Icon::Edit, pos2(a.end() - 13., a.y + 39.), 17., t.muted);
             a.y += height;
         }
@@ -406,22 +417,45 @@ impl Desktop<'_> {
             },
             "",
         );
-        if let Some(scope) = a.t.segments(
-            a.ui,
-            "Guideline scope",
-            a.end(),
-            a.y,
-            self.v.rule_scope,
-            [
-                (None, "All", 66.),
-                (Some(false), "Lead & subagents", 157.),
-                (Some(true), "Sorting Hat", 116.),
-            ]
-            .into_iter(),
-        ) {
-            self.v.rule_scope = scope;
+        label(
+            a.ui.painter(),
+            a.x,
+            a.y + 10.,
+            "Applies to",
+            15.,
+            "M",
+            a.t.text,
+        );
+        a.y += 31.;
+        let mut x = a.x;
+        for (key, name, flag) in [
+            ("scope-lead", "Lead", &mut self.v.rule_scope.lead),
+            (
+                "scope-subagents",
+                "Subagents",
+                &mut self.v.rule_scope.subagents,
+            ),
+            (
+                "scope-sorting-hat",
+                "Sorting Hat",
+                &mut self.v.rule_scope.sorting_hat,
+            ),
+        ] {
+            x += a.t.checkbox(a.ui, x, a.y, key, name, flag) + 10.;
         }
-        a.y += 54.;
+        a.y += BTN_MD + 22.;
+        if self.v.rule_scope.is_empty() {
+            label(
+                a.ui.painter(),
+                a.x,
+                a.y - 6.,
+                "Select at least one role.",
+                13.,
+                "M",
+                a.t.warning_text,
+            );
+            a.y += 18.;
+        }
         let edit = &mut self.v.rule;
         a.field("Instruction", &mut edit.body, "When…", 170.);
         if id != 0 && self.v.confirm {
@@ -433,7 +467,7 @@ impl Desktop<'_> {
             if a.action("Confirm removal", None, confirm_style) {
                 self.v.pending = Some(Pending::Rule(id, edit.revision));
                 (self.send)(Command::Guideline {
-                    sorting: self.v.rule_scope,
+                    scope: self.v.rule_scope,
                     id,
                     revision: edit.revision,
                     text: None,
@@ -446,14 +480,18 @@ impl Desktop<'_> {
             if a.action(
                 "Save guideline",
                 None,
-                primary(!edit.body.trim().is_empty() && self.v.pending.is_none()),
+                primary(
+                    !edit.body.trim().is_empty()
+                        && !self.v.rule_scope.is_empty()
+                        && self.v.pending.is_none(),
+                ),
             ) {
                 self.v.pending = Some(Pending::Rule(
                     id,
                     if id == 0 { self.s.next } else { edit.revision },
                 ));
                 (self.send)(Command::Guideline {
-                    sorting: self.v.rule_scope,
+                    scope: self.v.rule_scope,
                     id,
                     revision: edit.revision,
                     text: Some(edit.body.trim().to_owned()),

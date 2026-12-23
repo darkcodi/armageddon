@@ -180,7 +180,7 @@ fn failed_edits_are_atomic_and_stale_reviews_cannot_overwrite_changes() {
         .unwrap()
         .clone();
     demo.submit(Command::Guideline {
-        sorting: None,
+        scope: GuidelineScope::all(),
         id: rule.id,
         revision: rule.revision,
         text: Some("New billing instruction".into()),

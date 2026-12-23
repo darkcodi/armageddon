@@ -70,6 +70,7 @@ pub fn generate() -> Result<(), Box<dyn std::error::Error>> {
             ("events", Events(None)),
             ("relink", Events(None)),
             ("guidelines", Guidelines),
+            ("guideline-edit", Guideline(guideline)),
             ("bridges", Bridges),
             ("bridge-list", Bridges),
             ("bridge-custom", Bridge(0)),
@@ -130,6 +131,15 @@ pub fn generate() -> Result<(), Box<dyn std::error::Error>> {
                 };
                 preview.notice = task.failure();
                 preview.tasks.push(task);
+            }
+            if let Guideline(id) = screen
+                && let Some(g) = state.guidelines.iter().find(|g| g.id == id)
+            {
+                app.rule_scope = g.scope;
+                app.rule = TextEditState {
+                    revision: g.revision,
+                    body: g.text.clone(),
+                };
             }
             if screen == Bridge(0) {
                 app.bridge = match name {

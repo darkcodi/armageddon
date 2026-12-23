@@ -1294,3 +1294,40 @@ fn overlapping_old_and_managed_connections_share_a_single_provider_row() {
     assert!(h.frame(vec![]).iter().any(|(s, _)| s == "Reconnect GitLab"));
     assert!(h.commands.is_empty());
 }
+
+#[test]
+fn guideline_role_checkboxes_default_to_lead_and_subagents_and_require_one() {
+    let mut h = Harness::new(state());
+    h.live.go(Guidelines);
+    h.label("New guideline");
+    assert_eq!(h.live.screen, Guideline(0));
+    assert_eq!(h.live.rule_scope, GuidelineScope::lead_and_subagents());
+    h.live.rule.body = "Prefer concise replies.".into();
+
+    // Unchecking both default roles disables saving and shows a hint.
+    h.label("Lead");
+    h.label("Subagents");
+    assert!(h.live.rule_scope.is_empty());
+    assert!(
+        h.frame(vec![])
+            .iter()
+            .any(|(s, _)| s == "Select at least one role.")
+    );
+    h.label("Save guideline");
+    assert!(h.commands.is_empty());
+
+    // Selecting Lead only enables saving with that exact scope.
+    h.label("Lead");
+    assert_eq!(h.live.rule_scope, GuidelineScope::lead_only());
+    h.label("Save guideline");
+    assert_eq!(h.commands.len(), 1);
+    assert!(matches!(
+        &h.commands[0],
+        Command::Guideline {
+            scope,
+            id: 0,
+            revision: 0,
+            text: Some(text),
+        } if *scope == GuidelineScope::lead_only() && text == "Prefer concise replies."
+    ));
+}

@@ -227,15 +227,18 @@ impl State {
         id: Id,
         revision: u64,
         value: Option<String>,
-        sorting: Option<bool>,
+        scope: GuidelineScope,
     ) -> Result<(), String> {
         if let Some(v) = &value {
             text(v, 16_384)?;
+            if scope.is_empty() {
+                return Err("Select at least one role for the guideline".into());
+            }
         }
         if id == 0 {
             let id = self.id();
             self.guidelines.push(Guideline {
-                sorting,
+                scope,
                 id,
                 revision: 1,
                 text: value.ok_or("Missing guideline")?,
@@ -247,7 +250,7 @@ impl State {
                 .find(|g| g.id == id && g.revision == revision)
                 .ok_or("The guideline has changed")?;
             if let Some(v) = value {
-                g.sorting = sorting;
+                g.scope = scope;
                 g.text = v;
                 g.revision += 1;
             } else {
@@ -438,8 +441,8 @@ impl State {
                 id,
                 revision,
                 text,
-                sorting,
-            } => self.guideline(id, revision, text, sorting)?,
+                scope,
+            } => self.guideline(id, revision, text, scope)?,
             Edit { id, revision, body } => {
                 if !self.reopen(id, revision)? {
                     return Ok(());
@@ -814,12 +817,15 @@ impl State {
             }
             Change::Archive => self.archive(p.stream)?,
             Change::Guideline(g) => {
-                let scope = p.payload.as_str().map(|v| v == "categorizer").or_else(|| {
-                    self.guidelines
-                        .iter()
-                        .find(|r| r.id == g)
-                        .and_then(|r| r.sorting)
-                });
+                let existing = self.guidelines.iter().find(|r| r.id == g).map(|r| r.scope);
+                let scope = match p.payload.as_str() {
+                    Some("categorizer") => GuidelineScope::sorting_hat(),
+                    Some(_) => match existing {
+                        Some(s) if (s.lead || s.subagents) && !s.sorting_hat => s,
+                        _ => GuidelineScope::lead_and_subagents(),
+                    },
+                    None => existing.unwrap_or_default(),
+                };
                 self.guideline(g, p.base, Some(p.body), scope)?;
             }
             Change::Route(links) => {

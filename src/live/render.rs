@@ -68,6 +68,7 @@ pub fn generate() -> Result<(), Box<dyn std::error::Error>> {
             ("answer-events", Events(Some(sdk))),
             ("agents", Agents(checkout)),
             ("events", Events(None)),
+            ("events-bridge", Events(None)),
             ("bulk-events", Events(None)),
             ("bulk-unlink", Events(Some(checkout))),
             ("relink", Events(None)),
@@ -427,6 +428,13 @@ pub fn generate() -> Result<(), Box<dyn std::error::Error>> {
                     body: "{\n  \"command\": \"rm -r build/\u{202e}gol 日本\"\n}".into(),
                     ..Default::default()
                 });
+            }
+            if name == "events-bridge" {
+                app.from = preview
+                    .connections
+                    .iter()
+                    .find(|c| c.source == Source::GitLab)
+                    .map(|c| c.id);
             }
             if name.starts_with("bulk") {
                 let stream = if name == "bulk-unlink" {

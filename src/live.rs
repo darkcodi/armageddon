@@ -135,6 +135,8 @@ pub struct Live {
     selected: BTreeSet<Id>,
     /// The event last ticked, where a shift-click range starts.
     anchor: Option<Id>,
+    /// The bridge whose events the Events page shows, or every bridge's.
+    from: Option<Id>,
     /// What a bulk command was sent for, and the notice before it. Clears the selection once done.
     bulk: Option<(Vec<(Id, u64)>, String)>,
 }
@@ -191,6 +193,7 @@ impl Live {
             limit: 100,
             selected: BTreeSet::new(),
             anchor: None,
+            from: None,
             bulk: None,
         }
     }
@@ -215,6 +218,7 @@ impl Live {
         self.confirm = false;
         self.selected.clear();
         self.anchor = None;
+        self.from = None;
         self.bulk = None;
     }
 
@@ -666,6 +670,10 @@ impl Desktop<'_> {
                 }
             }
         }
+        if let Events(stream) = screen {
+            end = self.bridge_filter(ui, t, end, stream);
+        }
+        let p = ui.painter();
         fit(p, x, 34., title, end - x - 10., 19., "B", t.text);
     }
 

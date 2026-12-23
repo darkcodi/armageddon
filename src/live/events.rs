@@ -13,6 +13,26 @@ pub(super) fn newest(s: &State, matches: impl Fn(&&Event) -> bool) -> Vec<&Event
     events
 }
 
+/// The bridges that the events of a list came through, in the order they were connected, each
+/// with its kind and name. A bridge removed since is still named, by its kind.
+pub(super) fn bridges(s: &State, stream: Option<Id>) -> Vec<(Id, Source, String)> {
+    let mut seen = BTreeMap::new();
+    for e in s
+        .events
+        .iter()
+        .filter(|e| stream.is_none_or(|id| e.links.contains(&id)))
+    {
+        seen.entry(e.connection).or_insert(e.source);
+    }
+    seen.into_iter()
+        .map(|(id, source)| match s.connection(id) {
+            Some(c) if !c.name.trim().is_empty() => (id, c.source, c.name.clone()),
+            Some(c) => (id, c.source, c.source.name().to_owned()),
+            None => (id, source, format!("{} (removed)", source.name())),
+        })
+        .collect()
+}
+
 impl Live {
     /// Once the coordinator has applied a bulk command, the selection has served. If it refused,
     /// the notice says why and the same events stay chosen.
@@ -43,15 +63,34 @@ impl Desktop<'_> {
             a.y += 26.;
             a.subhead("Events that woke Lead");
         }
-        let matches = |e: &&Event| match (stream, wake) {
-            (_, Some(_)) => evidence.is_some_and(|m| m.events.contains(&e.id)),
-            (Some(id), _) => e.links.contains(&id),
-            _ => true,
+        // What woke a Lead is shown whole; a list can be narrowed to one bridge.
+        let from = self.v.from.filter(|_| wake.is_none());
+        let matches = |e: &&Event| {
+            from.is_none_or(|id| e.connection == id)
+                && match (stream, wake) {
+                    (_, Some(_)) => evidence.is_some_and(|m| m.events.contains(&e.id)),
+                    (Some(id), _) => e.links.contains(&id),
+                    _ => true,
+                }
         };
         let mut events = newest(self.s, matches).into_iter().peekable();
         if events.peek().is_none() {
             a.y += 50.;
-            if stream.is_none() {
+            if from.is_some() {
+                a.heading(
+                    "No events from this bridge",
+                    "Choose another bridge, or show the events of every bridge.",
+                );
+                if t.button(
+                    a.ui,
+                    rect(x, a.y, 136., BTN_MD),
+                    "All bridges",
+                    Some(Icon::Events),
+                    ButtonStyle::Secondary,
+                ) {
+                    self.choose_bridge(None);
+                }
+            } else if stream.is_none() {
                 a.heading(
                     "No events yet",
                     "Connect a bridge and run a scan to see incoming activity here.",
@@ -249,6 +288,129 @@ impl Desktop<'_> {
             }
             a.y += 45.;
         }
+    }
+
+    /// Show the events of one bridge, or of all. What was picked or opened among the others
+    /// would act out of sight, so it is let go.
+    fn choose_bridge(&mut self, from: Option<Id>) {
+        if self.v.from == from {
+            return;
+        }
+        self.v.from = from;
+        self.v.selected.clear();
+        self.v.anchor = None;
+        self.v.expanded = None;
+        self.v.limit = 100;
+    }
+
+    /// The header button that narrows an Events list to one bridge. Where the room to its left
+    /// ends.
+    pub(super) fn bridge_filter(
+        &mut self,
+        ui: &Ui,
+        t: &Theme,
+        right: f32,
+        stream: Option<Id>,
+    ) -> f32 {
+        let bridges = bridges(self.s, stream);
+        let chosen = self
+            .v
+            .from
+            .map(|id| match bridges.iter().find(|(b, _, _)| *b == id) {
+                Some((_, source, name)) => (Some(*source), name.clone()),
+                None => (
+                    self.s.connection(id).map(|c| c.source),
+                    self.s
+                        .connection(id)
+                        .map_or_else(|| "Removed bridge".to_owned(), |c| c.name.clone()),
+                ),
+            });
+        if bridges.is_empty() && chosen.is_none() {
+            return right;
+        }
+        let p = ui.painter();
+        let (glyph, name) = match &chosen {
+            Some((source, name)) => (
+                Some(source.map_or(Icon::Custom, source_icon)),
+                name.as_str(),
+            ),
+            None => (None, "All bridges"),
+        };
+        let text = measure(p, name, 14., "M").min(180.);
+        let width = text + if glyph.is_some() { 74. } else { 50. };
+        let r = rect(right - width, 16., width, BTN_MD);
+        let response = ui
+            .interact(r, ui.scope_id().with("bridge-filter"), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text("Show the events of one bridge");
+        let popup = Popup::from_toggle_button_response(&response).align(RectAlign::BOTTOM_END);
+        let over = response.hovered() || response.has_focus() || popup.is_open();
+        p.rect_filled(r, RADIUS_MD, if over { t.hover } else { t.pop });
+        let edge = if chosen.is_some() { t.orange } else { t.line };
+        p.rect_stroke(r, RADIUS_MD, (1., edge), StrokeKind::Inside);
+        if response.has_focus() {
+            p.rect_stroke(r, RADIUS_MD, (1.5, t.orange), StrokeKind::Inside);
+        }
+        let mut left = r.left() + 14.;
+        if let Some(glyph) = glyph {
+            icon(p, glyph, pos2(left + 9., r.center().y), 17., t.text);
+            left += 24.;
+        }
+        fit(p, left, r.center().y, name, text + 1., 14., "M", t.text);
+        icon(
+            p,
+            Icon::Down,
+            pos2(r.right() - 17., r.center().y),
+            14.,
+            t.subtle,
+        );
+        let frame = Frame::popup(ui.style())
+            .inner_margin(6)
+            .fill(t.pop)
+            .stroke((1., t.line))
+            .corner_radius(RADIUS_LG);
+        let mut picked = None;
+        popup.width(248.).frame(frame).show(|ui| {
+            ui.set_width(236.);
+            ui.spacing_mut().item_spacing.y = 0.;
+            let all = [(None, None, "All bridges")];
+            let rows = bridges
+                .iter()
+                .map(|(id, source, name)| (Some(*id), Some(*source), name.as_str()));
+            ScrollArea::vertical().max_height(306.).show(ui, |ui| {
+                for (id, source, name) in all.into_iter().chain(rows) {
+                    let (_, r) = ui.allocate_space(vec2(236., 34.));
+                    let key = format!("bridge-filter-{}", id.map_or(-1, |id| id as i64));
+                    if t.hit(ui, r, &key) {
+                        picked = Some(id);
+                    }
+                    let (p, cy) = (ui.painter(), r.center().y);
+                    let mut left = r.left() + 10.;
+                    if let Some(source) = source {
+                        icon(p, source_icon(source), pos2(left + 9., cy), 17., t.text);
+                        left += 25.;
+                    }
+                    let weight = if id == self.v.from { "M" } else { "R" };
+                    fit(
+                        p,
+                        left,
+                        cy,
+                        name,
+                        r.right() - left - 32.,
+                        14.,
+                        weight,
+                        t.text,
+                    );
+                    if id == self.v.from {
+                        icon(p, Icon::Check, pos2(r.right() - 16., cy), 15., t.orange);
+                    }
+                }
+            });
+        });
+        if let Some(from) = picked {
+            self.choose_bridge(from);
+        }
+        r.left() - 8.
     }
 
     fn link(&mut self, e: &Event, remove: Option<Id>, add: Option<Id>) {

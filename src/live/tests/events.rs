@@ -508,6 +508,68 @@ fn choose(h: &mut Harness, name: &str) {
 }
 
 #[test]
+fn the_events_list_narrows_to_one_bridge() {
+    let mut h = bulk();
+    for (id, source, name) in [
+        (1, Source::GitLab, "Web GitLab"),
+        (2, Source::Slack, "Team Slack"),
+    ] {
+        h.state.connections.push(Connection {
+            id,
+            source,
+            name: name.into(),
+            ..Default::default()
+        });
+    }
+    // 9 came through Slack, 10 through a bridge removed since, 11 through GitLab.
+    for (id, connection, source) in [
+        (9, 2, Source::Slack),
+        (10, 3, Source::Jira),
+        (11, 1, Source::GitLab),
+    ] {
+        let e = h.state.events.iter_mut().find(|e| e.id == id).unwrap();
+        (e.connection, e.source) = (connection, source);
+    }
+    let samples = |h: &mut Harness| -> Vec<String> {
+        let drawn = texts(h);
+        drawn
+            .into_iter()
+            .filter(|t| t.starts_with("Sample"))
+            .collect()
+    };
+    assert_eq!(samples(&mut h), ["Sample 11", "Sample 10", "Sample 9"]);
+    tick(&mut h, "Sample 11");
+    h.label("All bridges");
+    assert_drawn(
+        &texts(&mut h),
+        &["Web GitLab", "Team Slack", "Jira (removed)"],
+    );
+    choose(&mut h, "Team Slack");
+    assert_eq!(h.live.from, Some(2));
+    assert_eq!(samples(&mut h), ["Sample 9"]);
+    // What was picked among the others would act out of sight.
+    assert!(!texts(&mut h).iter().any(|t| t.ends_with("selected")));
+    h.label("Team Slack");
+    choose(&mut h, "Jira (removed)");
+    assert_eq!(samples(&mut h), ["Sample 10"]);
+    // A workstream's own list narrows the same way, to the bridges of its events.
+    h.live.go(Events(Some(5)));
+    assert_eq!(h.live.from, None);
+    h.label("All bridges");
+    let drawn = texts(&mut h);
+    assert_drawn(&drawn, &["Web GitLab"]);
+    assert!(!drawn.iter().any(|t| t == "Team Slack"));
+    choose(&mut h, "Web GitLab");
+    assert_eq!(samples(&mut h), ["Sample 11"]);
+    // Once nothing of the bridge is left, the way back is at hand.
+    h.state.events.retain(|e| e.id != 11);
+    assert_drawn(&texts(&mut h), &["No events from this bridge"]);
+    h.label("All bridges");
+    assert_eq!(h.live.from, None);
+    assert_drawn(&texts(&mut h), &["No linked events"]);
+}
+
+#[test]
 fn picked_events_link_to_one_workstream_together() {
     let mut h = bulk();
     assert!(!texts(&mut h).iter().any(|t| t.ends_with("selected")));

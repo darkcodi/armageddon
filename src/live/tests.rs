@@ -299,6 +299,26 @@ fn models_and_parallel_sessions_have_their_own_page_without_spending_controls() 
 }
 
 #[test]
+fn fable_can_be_selected_independently_for_each_role() {
+    for (row, role) in ["Sort", "Lead", "Subagent"].into_iter().enumerate() {
+        let mut h = Harness::new(state());
+        h.size = vec2(960., 650.);
+        h.label("Settings");
+        h.label("Models & Sessions");
+        let pos = h
+            .frame(vec![])
+            .into_iter()
+            .filter_map(|(name, pos)| (name == "Fable").then_some(pos))
+            .nth(row)
+            .unwrap();
+        h.click(pos);
+        h.label("Save changes");
+        assert!(matches!(h.commands.pop(), Some(Command::ConfigureModels(s))
+            if s.models.len() == 1 && s.models[role] == "fable"));
+    }
+}
+
+#[test]
 fn settings_saves_are_independent_before_either_is_confirmed() {
     let mut demo = crate::backend::demo::Demo::new().unwrap();
     let mut h = Harness::new(demo.state().clone());

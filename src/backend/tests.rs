@@ -1899,7 +1899,7 @@ args=sys.argv
 def arg(key):return args[args.index(key)+1]
 def send(**r):print(json.dumps(r),flush=True)
 sid=arg("--session-id")
-assert arg("--model")=="sonnet"
+assert arg("--model")=="fable"
 data=json.loads(json.loads(sys.stdin.readline())["message"]["content"].splitlines()[-2])
 folder=pathlib.Path(data["write_folders"][0])
 assert folder.is_dir() and folder!=pathlib.Path.cwd() and len(data["write_folders"])==2
@@ -1959,7 +1959,7 @@ relay.wait()
     settings.tools.insert("Edit".into(), Policy::Ask);
     settings.tools.insert("mcp:example".into(), Policy::Ask);
     settings.tools.insert("WebFetch".into(), Policy::Always);
-    settings.models.insert("Lead".into(), "sonnet".into());
+    settings.models.insert("Lead".into(), "fable".into());
     submit(Command::ConfigureModels(ModelSettings::from(&settings)));
     submit(Command::ConfigureTools(settings.tools));
     submit(Command::Override(1, "WebFetch".into(), Some(Policy::Never)));

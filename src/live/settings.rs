@@ -316,6 +316,7 @@ impl Desktop<'_> {
                     ("haiku", "Haiku", 76.),
                     ("sonnet", "Sonnet", 82.),
                     ("opus", "Opus", 74.),
+                    ("fable", "Fable", 74.),
                 ]
                 .into_iter(),
             ) {

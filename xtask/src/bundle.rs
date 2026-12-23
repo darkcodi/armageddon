@@ -2,23 +2,47 @@ use super::*;
 
 const APP: &str = "Armageddon.app";
 
-pub fn bundle(binary: &Path) -> Result<PathBuf> {
+pub fn bundle(binary: &Path, identity: &str) -> Result<PathBuf> {
     let dir = binary.parent().ok_or("Missing Cargo output directory")?;
     let app = dir.join(APP);
     let staging = tempfile::tempdir_in(dir)?;
     let staged = staging.path().join(APP);
     assemble(binary, &staged)?;
+    codesign(&staged, identity, None)?;
+    replace(staging, &app)?;
+    Ok(app)
+}
 
-    // Local ad-hoc signature. This needs no developer account or signing identity.
+pub fn sign_binary(binary: &Path, identity: &str) -> Result<()> {
+    codesign(binary, identity, Some(APP_ID))
+}
+
+fn codesign_args<'a>(
+    target: &'a Path,
+    identity: &'a str,
+    identifier: Option<&'a str>,
+) -> Vec<&'a OsStr> {
+    let mut args = vec![
+        OsStr::new("--force"),
+        OsStr::new("--sign"),
+        OsStr::new(identity),
+    ];
+    if let Some(id) = identifier {
+        args.push(OsStr::new("--identifier"));
+        args.push(OsStr::new(id));
+    }
+    args.push(target.as_os_str());
+    args
+}
+
+fn codesign(target: &Path, identity: &str, identifier: Option<&str>) -> Result<()> {
     let status = Command::new("/usr/bin/codesign")
-        .args(["--force", "--sign", "-"])
-        .arg(&staged)
+        .args(codesign_args(target, identity, identifier))
         .status()?;
     if !status.success() {
         return Err(format!("codesign failed ({status})").into());
     }
-    replace(staging, &app)?;
-    Ok(app)
+    Ok(())
 }
 
 // Replace the entire bundle so files from older releases cannot linger.
@@ -157,5 +181,30 @@ mod tests {
         let empty = tempfile::tempdir_in(dir.path()).unwrap();
         assert!(replace(empty, &app).is_err());
         assert_eq!(fs::read(exe).unwrap(), b"original");
+    }
+
+    #[test]
+    fn codesign_args_include_identity_and_optional_identifier() {
+        let app = Path::new("/tmp/Armageddon.app");
+        assert_eq!(
+            codesign_args(app, "-", None),
+            ["--force", "--sign", "-", "/tmp/Armageddon.app"]
+        );
+        assert_eq!(
+            codesign_args(app, "Armageddon Dev", None),
+            ["--force", "--sign", "Armageddon Dev", "/tmp/Armageddon.app"]
+        );
+        let bin = Path::new("/tmp/armageddon");
+        assert_eq!(
+            codesign_args(bin, "Armageddon Dev", Some(APP_ID)),
+            [
+                "--force",
+                "--sign",
+                "Armageddon Dev",
+                "--identifier",
+                APP_ID,
+                "/tmp/armageddon",
+            ]
+        );
     }
 }

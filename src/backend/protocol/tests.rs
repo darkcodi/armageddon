@@ -670,12 +670,19 @@ fn replacing_a_direct_connection_is_explicit_and_preserves_history() {
     assert_eq!(app.state.events[0].connection, id);
     assert_eq!(app.state.events[0].links, [1]);
     assert!(matches!(saved.get_password(), Err(keyring::Error::NoEntry)));
-    let secrets = bridges::entry(PROVIDER_SERVICE, &next.credential)
+    assert!(matches!(
+        bridges::entry(PROVIDER_SERVICE, &next.credential)
+            .unwrap()
+            .get_password(),
+        Err(keyring::Error::NoEntry)
+    ));
+    let vault_json = bridges::entry(vault::VAULT_SERVICE, vault::VAULT_ACCOUNT)
         .unwrap()
         .get_password()
         .unwrap();
+    let vault_data: Value = serde_json::from_str(&vault_json).unwrap();
     assert_eq!(
-        serde_json::from_str::<Value>(&secrets).unwrap()["token"],
+        vault_data["providers"][&next.credential]["token"],
         "synthetic-gitlab-token"
     );
     let file = std::fs::read_to_string(root.join(&next.credential).join("settings.json")).unwrap();

@@ -6,37 +6,14 @@ use rustix::process::{Signal, getpid, kill_process};
 use std::{collections::BTreeMap, io, process::ExitCode};
 
 pub(super) struct Keyring(pub(super) String);
-impl Keyring {
-    fn entry(&self) -> io::Result<bridges::Entry> {
-        bridges::entry(PROVIDER_SERVICE, &self.0).map_err(|_| locked())
-    }
-}
-pub(crate) const PROVIDER_SERVICE: &str = "dev.armageddon.provider.v1";
-fn locked() -> io::Error {
-    io::Error::other("Unlock the OS credential store")
-}
+#[cfg(test)]
+pub(crate) const PROVIDER_SERVICE: &str = vault::LEGACY_PROVIDER_SERVICE;
 impl SecretStore for Keyring {
     fn all(&self) -> io::Result<BTreeMap<String, p::Secret>> {
-        match self.entry()?.get_password() {
-            Ok(text) => serde_json::from_str(&Zeroizing::new(text)).map_err(|_| locked()),
-            Err(keyring::Error::NoEntry) => Ok(BTreeMap::new()),
-            Err(_) => Err(locked()),
-        }
+        vault::provider_secrets(&self.0)
     }
     fn apply(&self, changes: &BTreeMap<String, Option<p::Secret>>) -> io::Result<()> {
-        if changes.is_empty() {
-            return Ok(());
-        }
-        let mut data = self.all()?;
-        for (key, val) in changes {
-            if let Some(v) = val {
-                data.insert(key.clone(), v.clone());
-            } else {
-                data.remove(key);
-            }
-        }
-        let json = Zeroizing::new(serde_json::to_string(&data).map_err(|_| locked())?);
-        self.entry()?.set_password(&json).map_err(|_| locked())
+        vault::apply_provider_secrets(&self.0, changes)
     }
 }
 // Tells a built-in bridge that its input is a pipe the app holds. A pipe closes with the app,

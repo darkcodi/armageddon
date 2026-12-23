@@ -4,18 +4,13 @@ use std::collections::HashSet;
 use workspace::{stale, text};
 use zeroize::Zeroizing;
 
-pub(super) const SERVICE: &str = "dev.armageddon.bridge";
-const OLD_SERVICE: &str = "dev.armageddon-new.bridge";
-const LOCKED: &str = "Unlock your OS credential store or replace this token in Settings.";
+#[cfg(test)]
+pub(super) use super::vault::LEGACY_BRIDGE_SERVICE as SERVICE;
 const OUTSIDE: &str = "Not linked to this workstream.";
 pub(super) const SENT_BEFORE: &str = "The same was already sent.";
-// Do not let an in-flight migration recreate a token after disconnect.
-static TOKEN_MOVE: Mutex<()> = Mutex::new(());
 
 #[cfg(test)]
-pub(super) use super::tests::Entry;
-#[cfg(not(test))]
-pub(super) use keyring::Entry;
+pub(super) use super::vault::entry;
 
 /// The note of an action that waits, with what the person has to know in any case.
 pub(super) fn note(outside: bool, note: &str, again: bool) -> String {
@@ -27,55 +22,15 @@ pub(super) fn note(outside: bool, note: &str, again: bool) -> String {
     notes.join(" ")
 }
 
-pub(super) fn entry(service: &str, key: &str) -> Result<Entry, String> {
-    Entry::new(service, key).map_err(|_| "Unable to open the OS credential store.".into())
-}
-
 pub(super) fn forget(key: &str) -> Result<(), String> {
-    if key.is_empty() {
-        return Ok(());
-    }
-    let _guard = TOKEN_MOVE.lock().map_err(|_| LOCKED)?;
-    let mut failed = false;
-    for service in [OLD_SERVICE, SERVICE, super::protocol::PROVIDER_SERVICE] {
-        if !matches!(
-            entry(service, key)?.delete_credential(),
-            Ok(()) | Err(keyring::Error::NoEntry)
-        ) {
-            failed = true;
-        }
-    }
-    if failed {
-        return Err(
-            "Connection removed, but the OS credential store could not delete the token.".into(),
-        );
-    }
-    Ok(())
+    super::vault::forget(key)
 }
 
 pub(super) fn secret(c: &Connection) -> Result<Zeroizing<String>, String> {
     if !c.source.needs_token() {
         return Ok(Zeroizing::new(String::new()));
     }
-    let _guard = TOKEN_MOVE.lock().map_err(|_| LOCKED)?;
-    let current = entry(SERVICE, &c.credential)?;
-    match current.get_password() {
-        Ok(token) => return Ok(Zeroizing::new(token)),
-        Err(keyring::Error::NoEntry) => {}
-        Err(_) => return Err(LOCKED.into()),
-    }
-    // Migrate on demand, including explicit profiles and previously paused
-    // connections. Never remove the original before confirming the new copy.
-    let old = entry(OLD_SERVICE, &c.credential)?;
-    let token = Zeroizing::new(old.get_password().map_err(|_| LOCKED)?);
-    current.set_password(&token).map_err(|_| LOCKED)?;
-    let saved = Zeroizing::new(current.get_password().map_err(|_| LOCKED)?);
-    if saved != token {
-        return Err("Could not verify the migrated bridge token.".into());
-    }
-    // If cleanup fails, disconnect or rotation retries both services.
-    let _ = old.delete_credential();
-    Ok(token)
+    super::vault::bridge_token(&c.credential)
 }
 
 pub(super) const SCANNING: &str = "Scanning…";

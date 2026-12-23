@@ -38,3 +38,12 @@ cargo run --locked -- --demo
 ```
 
 To use your own tools, sign in to [Claude Code](docs/claude-code.md), run `cargo run --locked`, and open **Settings → Bridges**. On macOS, notifications only work in the app that `cargo xtask bundle --release` builds. See [data sharing and approvals](SECURITY.md).
+
+### macOS Keychain prompts across rebuilds
+
+Ad-hoc signed builds change code hash on every compile, which makes macOS Keychain re-prompt for access. To keep **Always Allow** across rebuilds:
+
+1. Open **Keychain Access** → **Certificate Assistant** → **Create a Certificate…**
+2. Name it e.g. `Armageddon Dev`, choose **Identity Type: Self Signed Root**, and **Certificate Type: Code Signing**.
+3. Set `export ARMAGEDDON_CODESIGN_IDENTITY="Armageddon Dev"` in your shell profile (or pass `--sign "Armageddon Dev"`).
+4. Run `cargo xtask run` or `cargo xtask bundle` (with `--release` if desired). After clicking **Always Allow** once, subsequent rebuilds will not prompt again.

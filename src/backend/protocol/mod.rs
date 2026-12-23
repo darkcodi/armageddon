@@ -16,6 +16,7 @@ use armageddon_proto as p;
 pub(super) use calls::ready;
 use error::ApiError;
 use ingest::Push;
+#[cfg(test)]
 pub(super) use runner::PROVIDER_SERVICE;
 pub(crate) use runner::run_builtin;
 use serde_json::{Value, json};
@@ -87,8 +88,7 @@ impl State {
         token: &str,
     ) -> Result<String, String> {
         let key = uuid::Uuid::new_v4().to_string();
-        bridges::entry(bridges::SERVICE, &key)?
-            .set_password(token)
+        vault::set_bridge_token(&key, token)
             .map_err(|_| "Unlock the OS credential store to register a bridge")?;
         let id = self.id();
         self.connections.push(Connection {
@@ -170,6 +170,12 @@ impl Manager {
         }
         let srv = self.server.as_ref().ok_or("No bridge listener")?;
         let token = bridges::secret(c)?;
+        if matches!(
+            c.wire.as_ref().map(|w| w.mode),
+            Some(BridgeMode::Builtin(_))
+        ) {
+            vault::migrate_provider(&c.credential);
+        }
         let session = srv.register(c.id, token)?;
         let child = runner::launch(c, &self.root, srv.port, &session.token)
             .map_err(|_| "Could not start the bridge. Check its command.")?;

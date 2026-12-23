@@ -2,7 +2,9 @@ mod bundle;
 mod install;
 
 use std::{
-    env, fs, io,
+    env,
+    ffi::{OsStr, OsString},
+    fs, io,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, ExitCode, Stdio},
@@ -10,12 +12,15 @@ use std::{
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const APP_ID: &str = include_str!("../../assets/app-id").trim_ascii();
-const USAGE: &str = "cargo xtask install [--prefix DIR]   Linux, defaults to ~/.local
-cargo xtask bundle [--release]      macOS, defaults to a debug build";
+const SIGN_ENV: &str = "ARMAGEDDON_CODESIGN_IDENTITY";
+const USAGE: &str =
+    "cargo xtask install [--prefix DIR]                     Linux, defaults to ~/.local
+cargo xtask bundle [--release] [--sign IDENTITY]       macOS, defaults to a debug build
+cargo xtask run [--release] [--sign IDENTITY] [-- ...] macOS, build, sign, and run";
 
 fn main() -> ExitCode {
     match run() {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(e) => {
             eprintln!("xtask: {e}");
             ExitCode::FAILURE
@@ -23,7 +28,59 @@ fn main() -> ExitCode {
     }
 }
 
-fn run() -> Result<()> {
+#[derive(Debug, PartialEq, Eq)]
+struct MacOptions {
+    release: bool,
+    sign: Option<String>,
+    passthrough: Vec<OsString>,
+}
+
+fn parse_mac_options(args: &[OsString], allow_passthrough: bool) -> Result<MacOptions> {
+    let mut release = false;
+    let mut sign = None;
+    let mut passthrough = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if allow_passthrough && arg == "--" {
+            passthrough.extend_from_slice(&args[i + 1..]);
+            break;
+        } else if arg == "--release" && !release {
+            release = true;
+            i += 1;
+        } else if arg == "--sign" && sign.is_none() {
+            let value = args
+                .get(i + 1)
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .ok_or(USAGE)?;
+            sign = Some(value.to_owned());
+            i += 2;
+        } else {
+            return Err(USAGE.into());
+        }
+    }
+    Ok(MacOptions {
+        release,
+        sign,
+        passthrough,
+    })
+}
+
+fn resolve_signing_identity(flag: Option<String>, env_val: Option<OsString>) -> String {
+    if let Some(id) = flag.filter(|s| !s.is_empty()) {
+        return id;
+    }
+    if let Some(id) = env_val
+        .and_then(|s| s.into_string().ok())
+        .filter(|s| !s.is_empty())
+    {
+        return id;
+    }
+    "-".into()
+}
+
+fn run() -> Result<ExitCode> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     match args.as_slice() {
         [arg] if arg == "--help" || arg == "-h" => println!("{USAGE}"),
@@ -46,20 +103,35 @@ fn run() -> Result<()> {
             println!("Installed Armageddon under {}", prefix.display());
         }
         [task, rest @ ..] if task == "bundle" => {
-            let release = match rest {
-                [] => false,
-                [flag] if flag == "--release" => true,
-                _ => return Err(USAGE.into()),
-            };
+            let opts = parse_mac_options(rest, false)?;
             if !cfg!(target_os = "macos") {
                 return Err("bundle requires macOS. On Linux use cargo xtask install.".into());
             }
-            let app = bundle::bundle(&build(release)?)?;
-            println!("Built {}", app.display());
+            let identity = resolve_signing_identity(opts.sign, env::var_os(SIGN_ENV));
+            let app = bundle::bundle(&build(opts.release)?, &identity)?;
+            if identity == "-" {
+                println!("Built {}", app.display());
+            } else {
+                println!("Built {} (signed with {identity})", app.display());
+            }
+        }
+        [task, rest @ ..] if task == "run" => {
+            let opts = parse_mac_options(rest, true)?;
+            if !cfg!(target_os = "macos") {
+                return Err("run requires macOS. On Linux use cargo run.".into());
+            }
+            let identity = resolve_signing_identity(opts.sign, env::var_os(SIGN_ENV));
+            let binary = build(opts.release)?;
+            bundle::sign_binary(&binary, &identity)?;
+            let status = Command::new(&binary).args(&opts.passthrough).status()?;
+            return Ok(status
+                .code()
+                .and_then(|c| u8::try_from(c).ok())
+                .map_or(ExitCode::FAILURE, ExitCode::from));
         }
         _ => return Err(USAGE.into()),
     }
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
 
 // Let Cargo locate the executable, including custom target directories.
@@ -107,4 +179,61 @@ fn put(path: &Path, mut data: impl io::Read, mode: u32) -> Result<()> {
         .set_permissions(fs::Permissions::from_mode(mode))?;
     tmp.persist(path)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn os(items: &[&str]) -> Vec<OsString> {
+        items.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn parses_bundle_and_run_options() {
+        assert_eq!(
+            parse_mac_options(&os(&[]), false).unwrap(),
+            MacOptions {
+                release: false,
+                sign: None,
+                passthrough: vec![],
+            }
+        );
+        assert_eq!(
+            parse_mac_options(&os(&["--release", "--sign", "Armageddon Dev"]), false).unwrap(),
+            MacOptions {
+                release: true,
+                sign: Some("Armageddon Dev".into()),
+                passthrough: vec![],
+            }
+        );
+        assert_eq!(
+            parse_mac_options(&os(&["--sign", "Armageddon Dev", "--", "--demo"]), true).unwrap(),
+            MacOptions {
+                release: false,
+                sign: Some("Armageddon Dev".into()),
+                passthrough: os(&["--demo"]),
+            }
+        );
+        assert!(parse_mac_options(&os(&["--", "--demo"]), false).is_err());
+        assert!(parse_mac_options(&os(&["--sign"]), false).is_err());
+        assert!(parse_mac_options(&os(&["--sign", ""]), false).is_err());
+    }
+
+    #[test]
+    fn signing_identity_prefers_flag_then_env_then_adhoc() {
+        assert_eq!(
+            resolve_signing_identity(Some("Flag Cert".into()), Some(OsString::from("Env Cert")),),
+            "Flag Cert"
+        );
+        assert_eq!(
+            resolve_signing_identity(None, Some(OsString::from("Env Cert"))),
+            "Env Cert"
+        );
+        assert_eq!(
+            resolve_signing_identity(None, Some(OsString::from(""))),
+            "-"
+        );
+        assert_eq!(resolve_signing_identity(None, None), "-");
+    }
 }

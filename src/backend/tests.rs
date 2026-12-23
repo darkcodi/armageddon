@@ -1023,14 +1023,19 @@ fn isolated_secret_service_token_lifecycle() {
     store.commit(&empty, &state).unwrap();
     drop(store);
     let before = &before;
+    let vault_entry = keyring::Entry::new(vault::VAULT_SERVICE, vault::VAULT_ACCOUNT).unwrap();
     let current = keyring::Entry::new("dev.armageddon.bridge", &before.credential).unwrap();
     let old = keyring::Entry::new("dev.armageddon-new.bridge", &before.credential).unwrap();
     current.set_password(first).unwrap();
-    // Recreate a pre-rename credential and verify that first use moves it.
+    // Recreate a pre-rename credential and verify that first use moves it into the single vault.
     current.delete_credential().unwrap();
     old.set_password(first).unwrap();
     assert_eq!(bridges::secret(before).unwrap().as_str(), first);
-    assert_eq!(current.get_password().unwrap(), first);
+    assert!(vault_entry.get_password().unwrap().contains(first));
+    assert!(matches!(
+        current.get_password(),
+        Err(keyring::Error::NoEntry)
+    ));
     assert!(matches!(old.get_password(), Err(keyring::Error::NoEntry)));
     // A stale copy cannot override the current token or survive rotation.
     old.set_password("stale").unwrap();
@@ -1051,7 +1056,11 @@ fn isolated_secret_service_token_lifecycle() {
     let after = &updated.connections[0];
     assert!(bridges::secret(before).is_err());
     let provider = keyring::Entry::new(protocol::PROVIDER_SERVICE, &after.credential).unwrap();
-    assert!(provider.get_password().unwrap().contains(second));
+    assert!(matches!(
+        provider.get_password(),
+        Err(keyring::Error::NoEntry)
+    ));
+    assert!(vault_entry.get_password().unwrap().contains(second));
     for file in fs::read_dir(&dir).unwrap() {
         let path = file.unwrap().path();
         if !path.is_file() {
@@ -1066,7 +1075,7 @@ fn isolated_secret_service_token_lifecycle() {
     wait_for(&backend, |s| s.connections.is_empty());
     assert!(bridges::secret(after).is_err());
     assert!(matches!(
-        provider.get_password(),
+        vault_entry.get_password(),
         Err(keyring::Error::NoEntry)
     ));
 }

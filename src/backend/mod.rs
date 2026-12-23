@@ -20,6 +20,7 @@ mod tests;
 mod told;
 mod tools;
 mod undelivered;
+mod vault;
 mod web;
 mod workspace;
 use crate::{domain::*, providers};

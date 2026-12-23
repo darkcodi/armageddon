@@ -465,13 +465,7 @@ impl ToolHost for Host {
         Ok(Value::Null)
     });
     write_tool!(spawn_subagent, SpawnSubagent, SubagentSpawned, |s, t, a| {
-        let child = s.delegate(
-            t,
-            a.label,
-            a.task,
-            a.capability,
-            a.model.map(|m| m.to_string()),
-        )?;
+        let child = s.delegate(t, a.label, a.task, a.capability)?;
         Ok(json!({"task":child}))
     });
     write_tool!(

@@ -277,27 +277,17 @@ async fn once(
             crate::event::ABOUT
         )
     };
-    let model = if task.model.is_empty() {
-        let key = if kind == AgentKind::Hat {
-            "Sort"
-        } else {
-            task.role.as_str()
-        };
-        input
-            .settings
-            .models
-            .get(key)
-            .cloned()
-            .or_else(|| (kind == AgentKind::Subagent).then(|| "sonnet".into()))
+    let model_key = if kind == AgentKind::Hat {
+        "Sort"
     } else {
-        Some(task.model.clone())
+        task.role.as_str()
     };
     let mut spec = SessionSpec {
         kind,
         capability,
         id: SessionId::parse(&id.to_string()).map_err(err)?,
         cwd,
-        model,
+        model: input.settings.models.get(model_key).cloned(),
         disabled,
         ask_reads: kind != AgentKind::Hat && input.settings.tools.get("Read") == Some(&Policy::Ask),
         prompt: Some(prompt_text),

@@ -466,7 +466,6 @@ impl State {
         label: String,
         prompt: String,
         capability: armageddon_agents::SubagentCapability,
-        model: Option<String>,
     ) -> Result<Id, String> {
         current(parent.role == "Lead" && self.active(parent.stream))?;
         if self.settings.children == 0 {
@@ -488,7 +487,6 @@ impl State {
         };
         let next = self.queue(parent.stream, "Subagent", prompt, events);
         next.label = label;
-        next.model = model.unwrap_or_default();
         next.capability = match capability {
             armageddon_agents::SubagentCapability::WriteFolders => SubagentCapability::WriteFolders,
             armageddon_agents::SubagentCapability::ReadOnly => SubagentCapability::ReadOnly,
@@ -700,7 +698,6 @@ impl State {
                 next.compact = compact;
                 next.reported = compact;
                 next.parent = t.parent;
-                next.model = t.model;
                 next.recheck = t.recheck;
             }
             Stop(id) | Retry(id) => {
@@ -734,7 +731,6 @@ impl State {
                     let session = t.session.clone();
                     let (reply, more) = (t.bridge_reply, t.more_replies.clone());
                     let compact = t.compact;
-                    let model = t.model.clone();
                     current(self.active(stream))?;
                     let retry = self.queue(stream, &role, prompt, events);
                     retry.session = session;
@@ -742,7 +738,6 @@ impl State {
                     retry.more_replies = more;
                     retry.compact = compact;
                     retry.reported = compact;
-                    retry.model = model;
                     retry.parent = parent;
                     retry.label = label;
                     retry.capability = capability;
@@ -999,13 +994,7 @@ impl State {
                     .clone();
                 let a: armageddon_agents::mcp::catalogue::ProposeSubagent =
                     serde_json::from_value(p.payload).map_err(|_| "Invalid delegation")?;
-                self.delegate(
-                    &parent,
-                    a.title,
-                    a.task,
-                    a.capability,
-                    a.model.map(|m| m.to_string()),
-                )?;
+                self.delegate(&parent, a.title, a.task, a.capability)?;
                 if by_user {
                     self.wake_user_action(
                         p.stream,

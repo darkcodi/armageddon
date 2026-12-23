@@ -962,9 +962,11 @@ case " $* " in
   *) input=$(cat) ;;
 esac
 sid=
+model=
 stateless=false
 while [ "$#" -gt 0 ]; do
   case "$1" in
+    --model) model=$2 ;;
     --no-session-persistence) stateless=true ;;
     --session-id) sid=$2; case "$input" in *'"role":"Lead"'*) test ! -e "$HOME/lead"; echo "$sid" > "$HOME/lead" ;; esac ;;
     --resume) sid=$2; test "$sid" = "$(cat "$HOME/lead")" ;;
@@ -973,6 +975,7 @@ while [ "$#" -gt 0 ]; do
 done
 case "$input" in
   *'"role":"Lead"'*|*'"role":"Subagent"'*) test -n "$sid" && test "$stateless" = false || exit 1
+    test "$model" = opus
     printf '{"type":"system","subtype":"init","session_id":"%s"}\n' "$sid" ;;
   *) test -z "$sid" && test "$stateless" = true || exit 1 ;;
 esac
@@ -2007,7 +2010,6 @@ fn failed_and_retried_children_each_wake_once() {
             "Research".into(),
             "Check".into(),
             armageddon_agents::SubagentCapability::ReadOnly,
-            None,
         )
         .unwrap();
     s.complete(child, Err("No connection".into()));
@@ -2084,6 +2086,7 @@ fn old_spending_settings_and_reservations_are_ignored_on_reload() {
 fn subagent_followup_preserves_session_and_revocation_stops_only_that_stream() {
     let mut s = seeded();
     let child = s.queue(1, "Subagent", "Inspect folder".into(), vec![]);
+    child.model = "previous-model".into();
     child.session = Some(LeadSession {
         id: uuid::Uuid::new_v4(),
         through: 2,
@@ -2094,6 +2097,7 @@ fn subagent_followup_preserves_session_and_revocation_stops_only_that_stream() {
     s.command(Command::Continue(id, "The first".into()))
         .unwrap();
     assert_eq!(s.tasks[0].session, s.tasks[1].session);
+    assert!(s.tasks[1].model.is_empty());
     assert!(s.tasks[0].question.is_none());
     assert!(
         s.command(Command::Continue(id, "Duplicate".into()))

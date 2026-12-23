@@ -18,6 +18,8 @@ data = json.loads(text)
 with (home/"asked").open("a") as f:
     print(json.dumps([data["role"], data["task"]]), file=f)
 how = how.get(data["role"], how)
+if "expect_model" in how:
+    assert args[args.index("--model")+1] == how["expect_model"], args
 sid = next((args[args.index(k)+1] for k in ("--session-id", "--resume") if k in args), None)
 def send(**v): print(json.dumps(v), flush=True)
 if live: send(type="system", subtype="init", session_id=sid, model="test-model")
@@ -232,6 +234,59 @@ fn a_reason_shows_no_keys_or_control_characters_and_is_short() {
 }
 
 #[test]
+fn retried_subagent_uses_the_current_model_setting() {
+    if !isolated_cli(
+        "backend::tests::failures::retried_subagent_uses_the_current_model_setting",
+        CLAUDE,
+        "",
+    ) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, state) = Backend::open(Context::default(), dir.path()).unwrap();
+    let mut settings = ModelSettings::from(&state.settings);
+    settings.models.insert("Subagent".into(), "sonnet".into());
+    submit(&backend, Command::ConfigureModels(settings.clone()));
+    claude_will(&json!({
+        "Lead": {"exit":0,"result":{"is_error":false,"structured_output":{
+            "text":"Checking","actions":[],"reads":[],"updates":[],"guidelines":[],
+            "withdrawals":[],"archive":false,
+            "tasks":[{"label":"Check","task":"Check it.","capability":"read_only"}]
+        }}},
+        "Subagent": {"expect_model":"sonnet","result":{"result":"First attempt"}},
+    }));
+    submit(
+        &backend,
+        Command::Create {
+            name: "Release".into(),
+            first: "Check release".into(),
+        },
+    );
+    let s = wait_for(&backend, |s| {
+        s.tasks.iter().any(|t| t.role == "Subagent") && s.tasks.iter().all(|t| terminal(&t.status))
+    });
+    let child = s.tasks.iter().find(|t| t.role == "Subagent").unwrap();
+    assert_eq!(child.result, "First attempt");
+    assert_eq!(child.model, "test-model");
+
+    settings.models.insert("Subagent".into(), "haiku".into());
+    submit(&backend, Command::ConfigureModels(settings));
+    claude_will(&json!({"Subagent":{"expect_model":"haiku","result":{"result":"Second attempt"}}}));
+    submit(&backend, Command::Retry(child.id));
+    let s = wait_for(&backend, |s| {
+        s.tasks
+            .iter()
+            .any(|t| t.role == "Subagent" && t.id > child.id && terminal(&t.status))
+    });
+    let retried = s
+        .tasks
+        .iter()
+        .find(|t| t.role == "Subagent" && t.id > child.id)
+        .unwrap();
+    assert_eq!(retried.result, "Second attempt");
+}
+
+#[test]
 fn a_lead_learns_why_its_subagent_failed() {
     if !isolated_cli(
         "backend::tests::failures::a_lead_learns_why_its_subagent_failed",
@@ -409,7 +464,7 @@ fn subagents_that_fail_with_the_same_words_each_say_so_where_they_ended() {
     let lead = s.queue(1, "Lead", "Check it".into(), vec![]).clone();
     let [build, tests] = ["Check build", "Check tests"].map(|label| {
         let look = armageddon_agents::SubagentCapability::ReadOnly;
-        s.delegate(&lead, label.into(), "Look".into(), look, None)
+        s.delegate(&lead, label.into(), "Look".into(), look)
             .unwrap()
     });
     for (task, label) in [(tests, "Check tests"), (build, "Check build")] {

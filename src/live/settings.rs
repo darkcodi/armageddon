@@ -1,5 +1,5 @@
 use super::*;
-use armageddon_agents::roles::HAT;
+use armageddon_agents::roles::{HAT, LEAD, SUBAGENT_READ_ONLY};
 
 const BUILTINS: [(&str, &str); 6] = [
     (
@@ -297,8 +297,8 @@ impl Desktop<'_> {
         a.subhead("Models");
         for (role, name, default) in [
             ("Sort", "Sorting Hat", HAT.default_model),
-            ("Lead", "Lead", "opus"),
-            ("Subagent", "Subagents", "sonnet"),
+            ("Lead", "Lead", LEAD.default_model),
+            ("Subagent", "Subagents", SUBAGENT_READ_ONLY.default_model),
         ] {
             label(&p, a.x, a.y + 18., name, 16., "M", t.text);
             let selected = draft

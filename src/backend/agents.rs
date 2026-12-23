@@ -534,7 +534,6 @@ impl State {
         next.label = t.label;
         next.session = t.session;
         next.recheck = t.recheck;
-        next.model = t.model;
     }
 
     /// Keeps the answer to this. Only the turn that gets it knows what it says.

@@ -144,7 +144,7 @@ pub const SUBAGENT_READ_ONLY: RoleSpec = RoleSpec {
     mcp_asks: &[],
     dir: DirKind::Empty,
     sandbox: false,
-    default_model: "opus",
+    default_model: LEAD.default_model,
 };
 
 pub const SUBAGENT_WRITE_FOLDERS: RoleSpec = RoleSpec {
@@ -156,7 +156,7 @@ pub const SUBAGENT_WRITE_FOLDERS: RoleSpec = RoleSpec {
     mcp_asks: &[],
     dir: DirKind::Empty,
     sandbox: true,
-    default_model: "opus",
+    default_model: LEAD.default_model,
 };
 
 impl RoleSpec {

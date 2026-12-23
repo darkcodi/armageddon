@@ -2593,7 +2593,7 @@ fn the_m6_fixtures_tell_the_frames_story() {
     let settings = result_of("agents.settings_get");
     assert_eq!(settings["categorizer"]["model"], "sonnet");
     assert_eq!(settings["lead"]["default_model"], "opus");
-    assert_eq!(settings["subagent"]["default_model"], "sonnet");
+    assert_eq!(settings["subagent"]["default_model"], "opus");
     assert_eq!(settings["subagent"]["at_once"], 2);
     assert_eq!(settings["total"], json!({"at_once": 6}));
     let mut budgets = Vec::new();

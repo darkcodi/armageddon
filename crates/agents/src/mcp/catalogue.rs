@@ -251,7 +251,8 @@ pub struct SpawnSubagent {
     /// `read_only` or `write_folders`.
     #[schemars(schema_with = "subagent_capability_schema")]
     pub capability: SubagentCapability,
-    /// Optional model override.
+    /// Accepted for compatibility. The desktop chooses the model from settings.
+    #[schemars(skip)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<ModelName>,
 }
@@ -269,7 +270,8 @@ pub struct ProposeSubagent {
     /// `read_only` or `write_folders`.
     #[schemars(schema_with = "subagent_capability_schema")]
     pub capability: SubagentCapability,
-    /// Optional model override.
+    /// Accepted for compatibility with saved proposals.
+    #[schemars(skip)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<ModelName>,
     /// Plain-English explanation of why this subagent should run.

@@ -725,6 +725,7 @@ pub struct Task {
     pub role: String,
     #[serde(default)]
     pub session: Option<LeadSession>,
+    /// Model reported by the runtime for this turn. Launches use the role's settings.
     #[serde(default)]
     pub model: String,
     #[serde(default)]

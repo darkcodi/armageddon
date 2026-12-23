@@ -14,7 +14,7 @@
         "default_model": "opus"
       },
       "subagent": {
-        "default_model": "sonnet",
+        "default_model": "opus",
         "at_once": 2
       },
       "total": {

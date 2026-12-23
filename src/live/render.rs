@@ -110,6 +110,18 @@ pub fn generate() -> Result<(), Box<dyn std::error::Error>> {
             if name.starts_with("waiting") || name == "undelivered" {
                 needs_you(&mut preview, checkout, reply.id);
             }
+            if name.starts_with("waiting") {
+                for stream in [checkout, sdk] {
+                    preview.next += 1;
+                    preview.tasks.push(domain::Task {
+                        id: preview.next,
+                        stream,
+                        role: "Lead".into(),
+                        status: "Running".into(),
+                        ..Default::default()
+                    });
+                }
+            }
             if name == "undelivered" {
                 preview.connections.iter_mut().for_each(offline);
                 preview.troubled = preview.connections.iter().map(|c| c.id).collect();

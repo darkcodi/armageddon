@@ -685,6 +685,19 @@ impl Desktop<'_> {
         let state = self.s;
         let waiting = state.waiting();
         let count = waiting.len();
+        let running: BTreeSet<Id> = state
+            .tasks
+            .iter()
+            .filter(|t| {
+                t.status == "Running"
+                    && if t.stream == 0 {
+                        matches!(t.role.as_str(), "Hat" | "Sort")
+                    } else {
+                        t.role == "Lead"
+                    }
+            })
+            .map(|t| t.stream)
+            .collect();
         let troubles: Vec<_> = state
             .connections
             .iter()
@@ -714,7 +727,22 @@ impl Desktop<'_> {
                 screen.thread() == Some(0),
             ),
         ] {
-            if nav(ui, t, w, cy, name, glyph, selected, None) {
+            let hat_waiting = next == Chat(0) && waiting.iter().any(|item| item.stream() == 0);
+            let hat_running = next == Chat(0) && running.contains(&0);
+            if nav(
+                ui,
+                t,
+                w,
+                cy,
+                NavRow {
+                    name,
+                    glyph,
+                    selected,
+                    stream: None,
+                    running: hat_running,
+                    waiting: hat_waiting,
+                },
+            ) {
                 self.v.go(next);
             }
             if next == Queue && count > 0 {
@@ -733,7 +761,7 @@ impl Desktop<'_> {
                     p.circle_filled(pos2(47., cy - 9.), 3., t.orange);
                 }
             }
-            if next == Chat(0) && waiting.iter().any(|item| item.stream() == 0) {
+            if hat_waiting {
                 let (at, radius) = if full {
                     (pos2(w - 25., cy), 3.5)
                 } else {
@@ -796,7 +824,20 @@ impl Desktop<'_> {
             ui.set_min_height(height);
             if let Some(active) = section {
                 for (s, name, glyph, dirty) in sections {
-                    if nav(ui, t, w, cy, name, Some(glyph), active == s, None) {
+                    if nav(
+                        ui,
+                        t,
+                        w,
+                        cy,
+                        NavRow {
+                            name,
+                            glyph: Some(glyph),
+                            selected: active == s,
+                            stream: None,
+                            running: false,
+                            waiting: dirty,
+                        },
+                    ) {
                         self.v.go(s);
                     }
                     if dirty {
@@ -813,19 +854,25 @@ impl Desktop<'_> {
             }
             for stream in self.s.streams.iter().filter(|s| !s.archived) {
                 let id = stream.id;
+                let stream_waiting = waiting.iter().any(|item| item.stream() == id);
+                let stream_running = running.contains(&id);
                 if nav(
                     ui,
                     t,
                     w,
                     cy,
-                    &stream.name,
-                    None,
-                    screen.thread() == Some(id),
-                    Some(id),
+                    NavRow {
+                        name: &stream.name,
+                        glyph: None,
+                        selected: screen.thread() == Some(id),
+                        stream: Some(id),
+                        running: stream_running,
+                        waiting: stream_waiting,
+                    },
                 ) {
                     self.v.go(Chat(id));
                 }
-                if waiting.iter().any(|item| item.stream() == id) {
+                if stream_waiting {
                     let (at, r) = if full {
                         (pos2(w - 25., cy), 3.5)
                     } else {
@@ -841,10 +888,14 @@ impl Desktop<'_> {
                     t,
                     w,
                     cy,
-                    "Archived",
-                    Some(Icon::Archive),
-                    screen == Archive,
-                    None,
+                    NavRow {
+                        name: "Archived",
+                        glyph: Some(Icon::Archive),
+                        selected: screen == Archive,
+                        stream: None,
+                        running: false,
+                        waiting: false,
+                    },
                 )
             {
                 self.v.go(Archive);
@@ -909,10 +960,14 @@ impl Desktop<'_> {
             t,
             if full { w - 46. } else { w },
             h - 31.,
-            name,
-            Some(glyph),
-            false,
-            None,
+            NavRow {
+                name,
+                glyph: Some(glyph),
+                selected: false,
+                stream: None,
+                running: false,
+                waiting: false,
+            },
         ) {
             self.v.go(if section.is_some() {
                 self.v.workspace
@@ -1030,52 +1085,107 @@ impl Desktop<'_> {
     }
 }
 
-fn nav(
-    ui: &Ui,
-    t: &Theme,
-    w: f32,
-    cy: f32,
-    name: &str,
+struct NavRow<'a> {
+    name: &'a str,
     glyph: Option<Icon>,
     selected: bool,
     stream: Option<Id>,
-) -> bool {
+    running: bool,
+    waiting: bool,
+}
+
+fn thinking_dots(
+    ui: &Ui,
+    p: &Painter,
+    center: Pos2,
+    spacing: f32,
+    radius: f32,
+    amplitude: f32,
+    color: Color32,
+) {
+    let time = ui.input(|i| i.time);
+    for i in 0..3 {
+        let u = ((time + 0.36 - i as f64 * 0.18).rem_euclid(1.2) / 1.2) as f32;
+        let wave = if u < 0.6 {
+            (u / 0.6 * std::f32::consts::PI).sin()
+        } else {
+            0.0
+        };
+        let x = center.x + (i as f32 - 1.0) * spacing;
+        let y = center.y - amplitude * wave;
+        let alpha = 0.35 + 0.65 * wave;
+        p.circle_filled(pos2(x, y), radius, color.gamma_multiply(alpha));
+    }
+    ui.ctx().request_repaint_after(Duration::from_millis(50));
+}
+
+fn nav(ui: &Ui, t: &Theme, w: f32, cy: f32, item: NavRow<'_>) -> bool {
     let p = ui.painter();
+    let full = w > 100.;
     let r = rect(13., cy - 19., w - 26., 38.);
-    let key = glyph.map(Icon::key).unwrap_or("hat");
+    let key = item.glyph.map(Icon::key).unwrap_or("hat");
     let row = ui
-        .interact(r, ui.scope_id().with((key, stream)), Sense::click())
+        .interact(r, ui.scope_id().with((key, item.stream)), Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand);
-    if selected {
+    if item.selected {
         t.box_at(p, r, RADIUS_MD);
     } else if row.hovered() || row.has_focus() {
         p.rect_filled(r, RADIUS_MD, t.hover);
     }
-    let at = pos2(34., cy);
-    if let Some(id) = stream {
-        sprite(p, id as usize, at, 1.7, t.dark);
-    } else if let Some(glyph) = glyph {
+    let compact_running = !full && item.running;
+    let at = pos2(34., if compact_running { cy - 3.5 } else { cy });
+    if let Some(id) = item.stream {
+        sprite(
+            p,
+            id as usize,
+            at,
+            if compact_running { 1.5 } else { 1.7 },
+            t.dark,
+        );
+    } else if let Some(glyph) = item.glyph {
         icon(p, glyph, at, 19., t.ink);
     } else {
-        sorting_hat(p, at, 1.6, t.dark);
+        sorting_hat(p, at, if compact_running { 1.35 } else { 1.6 }, t.dark);
     }
-    if w > 100. {
+    if full {
+        let max_w = if item.running && item.waiting {
+            w - 116.
+        } else if item.stream.is_some() || item.running || item.waiting {
+            w - 98.
+        } else {
+            w - 72.
+        };
         fit(
             p,
             56.,
             cy,
-            name,
-            if stream.is_none() { w - 72. } else { w - 98. },
+            item.name,
+            max_w,
             15.,
-            if selected || stream.is_none() {
+            if item.selected || item.stream.is_none() {
                 "M"
             } else {
                 "R"
             },
-            if selected { t.text } else { t.ink },
+            if item.selected { t.text } else { t.ink },
         );
+        if item.running {
+            let cx = if item.waiting { w - 43. } else { w - 28. };
+            thinking_dots(ui, p, pos2(cx, cy), 5., 1.6, 2.4, t.muted);
+        }
+    } else if item.running {
+        thinking_dots(ui, p, pos2(34., cy + 11.), 4.5, 1.25, 1.8, t.muted);
     }
-    row.on_hover_text(name).clicked()
+    let tip = if item.running {
+        if item.stream.is_some() {
+            format!("{} · Lead running", item.name)
+        } else {
+            format!("{} · Running", item.name)
+        }
+    } else {
+        item.name.to_owned()
+    };
+    row.on_hover_text(tip).clicked()
 }
 
 #[cfg(test)]

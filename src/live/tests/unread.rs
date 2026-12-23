@@ -278,3 +278,226 @@ fn header_count_badges_have_breathing_room_after_labels() {
         );
     }
 }
+
+#[test]
+fn expanded_sidebar_marks_running_lead_and_shifts_left_of_waiting_dot() {
+    use super::*;
+    use domain::{Proposal, Task, Workspace};
+
+    let mut h = Harness::new(State {
+        next: 20,
+        streams: vec![
+            Workspace {
+                id: 5,
+                name: "Running only".into(),
+                ..Default::default()
+            },
+            Workspace {
+                id: 6,
+                name: "Running and waiting".into(),
+                ..Default::default()
+            },
+            Workspace {
+                id: 7,
+                name: "Not running lead".into(),
+                ..Default::default()
+            },
+        ]
+        .into(),
+        proposals: vec![Proposal {
+            id: 9,
+            stream: 6,
+            ..Default::default()
+        }]
+        .into(),
+        tasks: vec![
+            Task {
+                id: 10,
+                stream: 0,
+                role: "Sort".into(),
+                status: "Running".into(),
+                ..Default::default()
+            },
+            Task {
+                id: 11,
+                stream: 5,
+                role: "Lead".into(),
+                status: "Running".into(),
+                ..Default::default()
+            },
+            Task {
+                id: 12,
+                stream: 6,
+                role: "Lead".into(),
+                status: "Running".into(),
+                ..Default::default()
+            },
+            Task {
+                id: 13,
+                stream: 7,
+                role: "Subagent".into(),
+                status: "Running".into(),
+                ..Default::default()
+            },
+            Task {
+                id: 14,
+                stream: 7,
+                role: "Lead".into(),
+                status: "Queued".into(),
+                ..Default::default()
+            },
+        ]
+        .into(),
+        ..Default::default()
+    });
+
+    let input = RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, h.size)),
+        ..Default::default()
+    };
+    let mut output = h.ctx.run_ui(input, |ui| {
+        h.live
+            .show(ui, &h.state, &mut |command| h.commands.push(command))
+    });
+    output.textures_delta.clear();
+
+    let dots_near = |cy: f32| -> Vec<Pos2> {
+        output
+            .shapes
+            .iter()
+            .filter_map(|s| match s.shape {
+                Shape::Circle(c)
+                    if (c.radius - 1.6).abs() < 0.05 && (c.center.y - cy).abs() < 5. =>
+                {
+                    Some(c.center)
+                }
+                _ => None,
+            })
+            .collect()
+    };
+
+    // Sorting Hat (cy = 174.) running without waiting dot -> centered at x = 236.
+    let hat_dots = dots_near(174.);
+    assert_eq!(
+        hat_dots.len(),
+        3,
+        "expected 3 Sorting Hat dots: {hat_dots:?}"
+    );
+    assert_eq!(
+        hat_dots.iter().map(|p| p.x).collect::<Vec<_>>(),
+        vec![231., 236., 241.]
+    );
+
+    // Stream 5 (cy = 273.) running only -> centered at x = 236.
+    let running_only = dots_near(273.);
+    assert_eq!(
+        running_only.len(),
+        3,
+        "expected 3 dots for stream 5: {running_only:?}"
+    );
+    assert_eq!(
+        running_only.iter().map(|p| p.x).collect::<Vec<_>>(),
+        vec![231., 236., 241.]
+    );
+
+    // Stream 6 (cy = 315.) running + waiting -> shifted left to x = 221., clear of orange dot at 239.
+    let both = dots_near(315.);
+    assert_eq!(both.len(), 3, "expected 3 dots for stream 6: {both:?}");
+    assert_eq!(
+        both.iter().map(|p| p.x).collect::<Vec<_>>(),
+        vec![216., 221., 226.]
+    );
+    let t = Theme::new(false);
+    assert!(output.shapes.iter().any(|s| matches!(
+        s.shape,
+        Shape::Circle(c) if c.fill == t.orange && c.center == pos2(239., 315.)
+    )));
+
+    // Stream 7 (cy = 357.) has only a running Subagent and a Queued Lead -> no thinking dots.
+    assert!(dots_near(357.).is_empty());
+
+    // Running indicator schedules a repaint for the wave animation.
+    let delay = output
+        .viewport_output
+        .get(&ViewportId::ROOT)
+        .map(|v| v.repaint_delay)
+        .unwrap_or(Duration::MAX);
+    assert!(
+        delay <= Duration::from_millis(50),
+        "expected <= 50ms repaint, got {delay:?}"
+    );
+}
+
+#[test]
+fn collapsed_sidebar_places_running_dots_below_sprite_away_from_waiting_dot() {
+    use super::*;
+    use domain::{Proposal, Task, Workspace};
+
+    let mut h = Harness::new(State {
+        next: 15,
+        streams: vec![Workspace {
+            id: 5,
+            name: "Investigate".into(),
+            ..Default::default()
+        }]
+        .into(),
+        proposals: vec![Proposal {
+            id: 9,
+            stream: 5,
+            ..Default::default()
+        }]
+        .into(),
+        tasks: vec![Task {
+            id: 10,
+            stream: 5,
+            role: "Lead".into(),
+            status: "Running".into(),
+            ..Default::default()
+        }]
+        .into(),
+        ..Default::default()
+    });
+    h.live.small = true;
+
+    let input = RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, h.size)),
+        ..Default::default()
+    };
+    let mut output = h.ctx.run_ui(input, |ui| {
+        h.live
+            .show(ui, &h.state, &mut |command| h.commands.push(command))
+    });
+    output.textures_delta.clear();
+
+    let t = Theme::new(false);
+    // Orange waiting dot stays in the top-right corner at (47., 264.).
+    assert!(output.shapes.iter().any(|s| matches!(
+        s.shape,
+        Shape::Circle(c) if c.fill == t.orange && c.center == pos2(47., 264.) && c.radius == 3.
+    )));
+
+    // Mini 3-dot wave sits centered below the sprite around (34., 284.), well below the orange dot.
+    let mini_dots: Vec<Pos2> = output
+        .shapes
+        .iter()
+        .filter_map(|s| match s.shape {
+            Shape::Circle(c) if (c.radius - 1.25).abs() < 0.05 && c.center.y > 270. => {
+                Some(c.center)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        mini_dots.len(),
+        3,
+        "expected 3 mini dots below sprite: {mini_dots:?}"
+    );
+    assert_eq!(
+        mini_dots.iter().map(|p| p.x).collect::<Vec<_>>(),
+        vec![29.5, 34., 38.5]
+    );
+    assert!(
+        mini_dots.iter().all(|p| (281.0..=285.0).contains(&p.y)),
+        "expected mini dots below sprite (y ~282..284), got {mini_dots:?}"
+    );
+}

@@ -141,6 +141,28 @@ fn fully_covered(covered: &[Window], target: Window) -> bool {
         .any(|w| w.from <= target.from && target.to <= w.to)
 }
 
+fn ordered_watches(c: &Connection) -> Vec<(&str, &Watch)> {
+    let declared = c
+        .wire
+        .as_ref()
+        .and_then(|w| w.hello.as_ref())
+        .map_or(&[][..], |h| &h.scopes[..]);
+    let mut watches: Vec<(&str, &Watch)> = c
+        .watches
+        .iter()
+        .map(|(scope, watch)| (scope.as_str(), watch))
+        .collect();
+    if !declared.is_empty() {
+        watches.sort_by_key(|(scope, _)| {
+            declared
+                .iter()
+                .position(|d| d.id.as_str() == *scope)
+                .unwrap_or(usize::MAX)
+        });
+    }
+    watches
+}
+
 fn scope_label<'a>(c: &'a Connection, scope: &'a str) -> &'a str {
     if let Some(decl) = c
         .wire
@@ -270,7 +292,7 @@ impl Desktop<'_> {
         };
         let origin = end - DAY_SECS;
 
-        for (scope, watch) in &c.watches {
+        for (scope, watch) in ordered_watches(c) {
             let bar = scope_bar(c, scope, watch, end);
             let name = scope_label(c, scope);
             let (status, color) = scope_status(c, watch, &bar, t);
@@ -478,5 +500,61 @@ mod tests {
         assert_eq!(bar.notes[47], None);
         assert_eq!(bar.slots[46], Slot::Gap);
         assert_eq!(bar.events, 4);
+    }
+
+    #[test]
+    fn ordered_watches_follows_bridge_hello_scope_order() {
+        let hello: armageddon_proto::Hello = serde_json::from_value(serde_json::json!({
+            "protocol": "1.0",
+            "bridge": {"name": "GitLab", "version": "1"},
+            "base_url": "http://127.0.0.1:8888",
+            "system": "gitlab",
+            "state": "ok",
+            "scopes": [
+                {"id": "mine", "kind": "author", "label": "My merge requests", "interval_seconds": 300},
+                {"id": "reviews", "kind": "reviewer", "label": "Reviews for @alex", "interval_seconds": 300},
+                {"id": "project:acme/alpha", "kind": "project", "label": "acme/alpha", "interval_seconds": 300},
+                {"id": "project:acme/beta", "kind": "project", "label": "acme/beta", "interval_seconds": 300}
+            ],
+            "event_kinds": [],
+            "action_kinds": [],
+            "request_kinds": [{"kind": "scan"}]
+        }))
+        .unwrap();
+        let mut c = Connection {
+            id: 1,
+            source: Source::Protocol,
+            name: "GitLab".into(),
+            scopes: vec![
+                "mine".into(),
+                "project:acme/alpha".into(),
+                "project:acme/beta".into(),
+                "reviews".into(),
+            ],
+            interval: 5,
+            enabled: true,
+            wire: Some(Box::new(domain::Registration {
+                mode: domain::BridgeMode::Builtin(Source::GitLab),
+                hello: Some(hello),
+                online: true,
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        c.prepare_scans(1_700_000_000, false);
+
+        let names: Vec<_> = ordered_watches(&c)
+            .into_iter()
+            .map(|(scope, _)| scope_label(&c, scope))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "My merge requests",
+                "Reviews for @alex",
+                "acme/alpha",
+                "acme/beta"
+            ]
+        );
     }
 }

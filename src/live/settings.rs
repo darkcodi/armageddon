@@ -1,4 +1,5 @@
 use super::*;
+use armageddon_agents::roles::HAT;
 
 const BUILTINS: [(&str, &str); 6] = [
     (
@@ -295,7 +296,7 @@ impl Desktop<'_> {
         a.heading("Models & Sessions", "");
         a.subhead("Models");
         for (role, name, default) in [
-            ("Sort", "Sorting Hat", "haiku"),
+            ("Sort", "Sorting Hat", HAT.default_model),
             ("Lead", "Lead", "opus"),
             ("Subagent", "Subagents", "sonnet"),
         ] {

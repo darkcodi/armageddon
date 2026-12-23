@@ -306,7 +306,7 @@ fn settings_saves_are_independent_before_either_is_confirmed() {
     h.label("MCP & Tools");
     h.label("Ask");
     h.label("Models & Sessions");
-    h.label("Sonnet");
+    h.label("Haiku");
     h.label("5");
     h.label("0");
     h.label("Save changes");
@@ -318,7 +318,7 @@ fn settings_saves_are_independent_before_either_is_confirmed() {
     h.state = demo.state().clone();
     h.frame(vec![]);
     let s = &h.state.settings;
-    assert_eq!(s.models["Sort"], "sonnet");
+    assert_eq!(s.models["Sort"], "haiku");
     assert_eq!((s.concurrency, s.children), (5, 0));
     assert_eq!(s.tools["Read"], Policy::Always);
     assert!(h.live.models.is_none() && h.live.tools.is_some());
@@ -328,7 +328,7 @@ fn settings_saves_are_independent_before_either_is_confirmed() {
     h.frame(vec![]);
     let s = &h.state.settings;
     assert_eq!(s.tools["Read"], Policy::Ask);
-    assert_eq!(s.models["Sort"], "sonnet");
+    assert_eq!(s.models["Sort"], "haiku");
     assert_eq!((s.concurrency, s.children), (5, 0));
     assert!(h.live.models.is_none() && h.live.tools.is_none());
 }
@@ -338,8 +338,8 @@ fn discard_and_save_shortcut_only_affect_the_active_settings_page() {
     let mut h = Harness::new(state());
     h.label("Settings");
     h.label("Models & Sessions");
-    h.label("Sonnet");
     h.label("Haiku");
+    h.label("Sonnet");
     h.label("Save changes");
     assert!(h.commands.is_empty());
     h.label("0");

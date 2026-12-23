@@ -100,7 +100,7 @@ async fn structured_output_becomes_the_type() {
     assert_eq!(schema["required"], json!(["kind", "needs_reply"]));
     let at = |f: &str| argv[argv.iter().position(|a| a == f).unwrap() + 1].clone();
     assert_eq!(at("--system-prompt"), "Classify the event.");
-    assert_eq!(at("--model"), "haiku");
+    assert_eq!(at("--model"), "sonnet");
     assert!(argv.contains(&"--no-session-persistence".to_owned()));
     assert!(!d.env().contains_key("ANTHROPIC_API_KEY"));
 }

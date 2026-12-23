@@ -8,7 +8,7 @@
     "result": {
       "revision": 4,
       "categorizer": {
-        "model": "haiku"
+        "model": "sonnet"
       },
       "lead": {
         "default_model": "opus"

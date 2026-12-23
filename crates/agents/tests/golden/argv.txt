@@ -15,7 +15,7 @@ PROMPT
 --settings
 {"autoMemoryEnabled":false}
 --model
-haiku
+sonnet
 
 == lead: start
 -p

@@ -108,7 +108,7 @@ pub const CATEGORIZER: RoleSpec = RoleSpec {
     mcp_asks: &[],
     dir: DirKind::Empty,
     sandbox: false,
-    default_model: "haiku",
+    default_model: HAT.default_model,
 };
 
 pub const HAT: RoleSpec = RoleSpec {
@@ -120,7 +120,7 @@ pub const HAT: RoleSpec = RoleSpec {
     mcp_asks: &[],
     dir: DirKind::Empty,
     sandbox: false,
-    default_model: "haiku",
+    default_model: "sonnet",
 };
 
 pub const LEAD: RoleSpec = RoleSpec {

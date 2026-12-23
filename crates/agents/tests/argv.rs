@@ -104,6 +104,19 @@ fn all_argv() -> String {
 }
 
 #[test]
+fn sorting_hat_defaults_to_sonnet_and_respects_explicit_models() {
+    let mut chat = spec(AgentKind::Hat, SubagentCapability::ReadOnly, Path::new(CWD));
+    let mut sort = request(AgentKind::Categorizer);
+    assert_eq!(chat.model(), "sonnet");
+    assert_eq!(sort.model(), "sonnet");
+
+    chat.model = Some("haiku".into());
+    sort.model = Some("haiku".into());
+    assert_eq!(chat.model(), "haiku");
+    assert_eq!(sort.model(), "haiku");
+}
+
+#[test]
 fn no_command_line_sets_a_spending_limit() {
     assert!(!all_argv().contains("--max-budget-usd"));
 }

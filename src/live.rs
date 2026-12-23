@@ -101,6 +101,7 @@ pub struct Live {
     composers: BTreeMap<Id, Composer>,
     edits: BTreeMap<Id, TextEditState>,
     rule: TextEditState,
+    rule_name: String,
     rule_scope: GuidelineScope,
     followups: BTreeMap<Id, String>,
     tools: Option<BTreeMap<String, Policy>>,
@@ -161,6 +162,7 @@ impl Live {
             composers: BTreeMap::new(),
             edits: BTreeMap::new(),
             rule: TextEditState::default(),
+            rule_name: String::new(),
             rule_scope: GuidelineScope::lead_and_subagents(),
             followups: Default::default(),
             tools: None,
@@ -256,9 +258,11 @@ impl Live {
             }
             Pending::Rule(id, revision) => {
                 let saved = if *id == 0 {
-                    s.guidelines
-                        .iter()
-                        .any(|g| g.id > *revision && g.text == self.rule.body.trim())
+                    s.guidelines.iter().any(|g| {
+                        g.id > *revision
+                            && g.name == self.rule_name.trim()
+                            && g.text == self.rule.body.trim()
+                    })
                 } else {
                     !s.guidelines
                         .iter()

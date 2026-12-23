@@ -362,6 +362,7 @@ fn stale_guideline_cannot_overwrite_a_newer_edit() {
         scope: GuidelineScope::all(),
         id: 0,
         revision: 0,
+        name: "Release checks".into(),
         text: Some("Original".into()),
     })
     .unwrap();
@@ -375,6 +376,7 @@ fn stale_guideline_cannot_overwrite_a_newer_edit() {
         scope: GuidelineScope::all(),
         id: 1,
         revision: 1,
+        name: "Release checks".into(),
         text: Some("Manual".into()),
     })
     .unwrap();
@@ -2030,6 +2032,7 @@ fn scoped_guidance_is_only_sent_to_the_matching_agent() {
             scope,
             id: 0,
             revision: 0,
+            name: scope.summary(),
             text: Some(format!("Scope {}", scope.summary())),
         })
         .unwrap();
@@ -2058,7 +2061,28 @@ fn empty_guideline_scope_is_rejected_and_legacy_sorting_deserializes() {
             scope: empty,
             id: 0,
             revision: 0,
+            name: "No target".into(),
             text: Some("No target".into()),
+        })
+        .is_err()
+    );
+    assert!(
+        s.command(Command::Guideline {
+            scope: GuidelineScope::lead_only(),
+            id: 0,
+            revision: 0,
+            name: "Line 1\nLine 2".into(),
+            text: Some("Single line name required".into()),
+        })
+        .is_err()
+    );
+    assert!(
+        s.command(Command::Guideline {
+            scope: GuidelineScope::lead_only(),
+            id: 0,
+            revision: 0,
+            name: "x".repeat(101),
+            text: Some("Too long name".into()),
         })
         .is_err()
     );
@@ -2066,9 +2090,11 @@ fn empty_guideline_scope_is_rejected_and_legacy_sorting_deserializes() {
         scope: GuidelineScope::lead_only(),
         id: 0,
         revision: 0,
+        name: "  Lead rule  ".into(),
         text: Some("Lead only".into()),
     })
     .unwrap();
+    assert_eq!(s.guidelines[0].name, "Lead rule");
     let p = s.propose(Proposal {
         change: Change::Guideline(1),
         base: 1,
@@ -2078,19 +2104,32 @@ fn empty_guideline_scope_is_rejected_and_legacy_sorting_deserializes() {
     });
     s.decide(p, 1, true).unwrap();
     assert_eq!(s.guidelines[0].scope, GuidelineScope::lead_only());
+    assert_eq!(s.guidelines[0].name, "Lead rule");
+    let p2 = s.propose(Proposal {
+        change: Change::Guideline(0),
+        body: "Sort payment alerts together".into(),
+        payload: serde_json::json!({"scope": "categorizer", "name": "Payment routing"}),
+        ..Default::default()
+    });
+    s.decide(p2, 1, true).unwrap();
+    assert_eq!(s.guidelines[1].name, "Payment routing");
+    assert_eq!(s.guidelines[1].scope, GuidelineScope::sorting_hat());
     // Removing a guideline ignores scope.
     s.command(Command::Guideline {
         scope: empty,
         id: 1,
         revision: 2,
+        name: String::new(),
         text: None,
     })
     .unwrap();
-    assert!(s.guidelines.is_empty());
+    assert_eq!(s.guidelines.len(), 1);
 
     let legacy_all: Guideline =
         serde_json::from_str(r#"{"sorting":null,"id":1,"text":"a","revision":1}"#).unwrap();
     assert_eq!(legacy_all.scope, GuidelineScope::all());
+    assert_eq!(legacy_all.name, "");
+    assert_eq!(legacy_all.display_name(), "Guideline 1");
     let legacy_omitted: Guideline =
         serde_json::from_str(r#"{"id":2,"text":"b","revision":1}"#).unwrap();
     assert_eq!(legacy_omitted.scope, GuidelineScope::all());

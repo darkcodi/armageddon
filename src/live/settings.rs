@@ -356,6 +356,7 @@ impl Desktop<'_> {
 
     pub(super) fn guidelines(&mut self, a: &mut Page) {
         if a.action("New guideline", Some(Icon::Plus), ButtonStyle::Secondary) {
+            self.v.rule_name.clear();
             self.v.rule_scope = GuidelineScope::lead_and_subagents();
             self.v.rule = TextEditState::default();
             self.v.go(Guideline(0));
@@ -366,16 +367,21 @@ impl Desktop<'_> {
         }
         let (p, t) = (a.ui.painter().clone(), a.t);
         for g in &self.s.guidelines {
-            let text = paragraph(&p, &g.text, a.w - 110., 16., t.ink);
+            let name = g.display_name();
+            let preview = g.text.split_whitespace().collect::<Vec<_>>().join(" ");
             let scope = g.scope.summary();
-            let text_h = text.size().y;
-            let height = text_h + 74.;
+            let scope_w = measure(&p, &scope, 13., "M");
+            let height = 84.;
+            let cy = a.y + height / 2.;
+            let text_x = a.x + 41.;
+            let text_w = (a.w - 41. - scope_w - 52.).max(120.);
             a.rule();
             if t.hit(
                 a.ui,
                 rect(a.x - 9., a.y + 2., a.w + 18., height - 4.),
                 &format!("guideline-{}", g.id),
             ) {
+                self.v.rule_name = g.name.clone();
                 self.v.rule_scope = g.scope;
                 self.v.rule = TextEditState {
                     revision: g.revision,
@@ -383,24 +389,11 @@ impl Desktop<'_> {
                 };
                 self.v.go(Guideline(g.id));
             }
-            icon(
-                &p,
-                Icon::Guideline,
-                pos2(a.x + 12., a.y + 39.),
-                20.,
-                t.muted,
-            );
-            p.galley(pos2(a.x + 41., a.y + 27.), text, t.ink);
-            label(
-                &p,
-                a.x + 41.,
-                a.y + 27. + text_h + 15.,
-                &scope,
-                13.,
-                "M",
-                t.muted,
-            );
-            icon(&p, Icon::Edit, pos2(a.end() - 13., a.y + 39.), 17., t.muted);
+            icon(&p, Icon::Guideline, pos2(a.x + 12., cy), 20., t.muted);
+            fit(&p, text_x, cy - 12., &name, text_w, 16., "M", t.text);
+            fit(&p, text_x, cy + 12., &preview, text_w, 14., "R", t.muted);
+            right(&p, a.end() - 36., cy, &scope, 13., t.muted);
+            icon(&p, Icon::Edit, pos2(a.end() - 12., cy), 17., t.muted);
             a.y += height;
         }
     }
@@ -416,6 +409,12 @@ impl Desktop<'_> {
                 "Edit guideline"
             },
             "",
+        );
+        a.field(
+            "Name",
+            &mut self.v.rule_name,
+            "e.g. Incident update checklist",
+            46.,
         );
         label(
             a.ui.painter(),
@@ -470,6 +469,7 @@ impl Desktop<'_> {
                     scope: self.v.rule_scope,
                     id,
                     revision: edit.revision,
+                    name: String::new(),
                     text: None,
                 });
             }
@@ -481,7 +481,8 @@ impl Desktop<'_> {
                 "Save guideline",
                 None,
                 primary(
-                    !edit.body.trim().is_empty()
+                    !self.v.rule_name.trim().is_empty()
+                        && !edit.body.trim().is_empty()
                         && !self.v.rule_scope.is_empty()
                         && self.v.pending.is_none(),
                 ),
@@ -494,6 +495,7 @@ impl Desktop<'_> {
                     scope: self.v.rule_scope,
                     id,
                     revision: edit.revision,
+                    name: self.v.rule_name.trim().to_owned(),
                     text: Some(edit.body.trim().to_owned()),
                 });
             }

@@ -1302,7 +1302,14 @@ fn guideline_role_checkboxes_default_to_lead_and_subagents_and_require_one() {
     h.label("New guideline");
     assert_eq!(h.live.screen, Guideline(0));
     assert_eq!(h.live.rule_scope, GuidelineScope::lead_and_subagents());
+    assert!(h.live.rule_name.is_empty());
     h.live.rule.body = "Prefer concise replies.".into();
+
+    // Saving requires a non-empty name as well as an instruction and scope.
+    h.label("Save guideline");
+    assert!(h.commands.is_empty());
+
+    h.live.rule_name = "  Concise replies  ".into();
 
     // Unchecking both default roles disables saving and shows a hint.
     h.label("Lead");
@@ -1316,7 +1323,7 @@ fn guideline_role_checkboxes_default_to_lead_and_subagents_and_require_one() {
     h.label("Save guideline");
     assert!(h.commands.is_empty());
 
-    // Selecting Lead only enables saving with that exact scope.
+    // Selecting Lead only enables saving with that exact scope and trimmed name.
     h.label("Lead");
     assert_eq!(h.live.rule_scope, GuidelineScope::lead_only());
     h.label("Save guideline");
@@ -1327,7 +1334,33 @@ fn guideline_role_checkboxes_default_to_lead_and_subagents_and_require_one() {
             scope,
             id: 0,
             revision: 0,
+            name,
             text: Some(text),
-        } if *scope == GuidelineScope::lead_only() && text == "Prefer concise replies."
+        } if *scope == GuidelineScope::lead_only()
+            && name == "Concise replies"
+            && text == "Prefer concise replies."
     ));
+}
+
+#[test]
+fn guidelines_list_shows_name_and_opens_editor_with_existing_name() {
+    let mut s = state();
+    s.guidelines.push(crate::domain::Guideline {
+        scope: GuidelineScope::all(),
+        id: 42,
+        name: "Incident checklist".into(),
+        text: "Include the last deploy and test results.".into(),
+        revision: 2,
+    });
+    let mut h = Harness::new(s);
+    h.live.go(Guidelines);
+    let labels = h.frame(vec![]);
+    assert!(labels.iter().any(|(text, _)| text == "Incident checklist"));
+    h.label("Incident checklist");
+    assert_eq!(h.live.screen, Guideline(42));
+    assert_eq!(h.live.rule_name, "Incident checklist");
+    assert_eq!(
+        h.live.rule.body,
+        "Include the last deploy and test results."
+    );
 }

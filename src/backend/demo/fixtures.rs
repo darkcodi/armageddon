@@ -58,21 +58,24 @@ pub(super) fn seed(start: Time) -> Result<State, &'static str> {
             ..Default::default()
         });
     }
-    for (scope, text) in [
+    for (scope, name, text) in [
         (
             GuidelineScope::sorting_hat(),
+            "Checkout release alerts",
             "Link Sentry alerts and Slack reports about the same checkout release to one workstream.",
         ),
         (
             GuidelineScope::lead_and_subagents(),
+            "Incident update checklist",
             "When you investigate a production incident, include the last deploy and the tests you ran in your update.",
         ),
-        (GuidelineScope::all(), EXPORT_RULE),
+        (GuidelineScope::all(), "Billing exports", EXPORT_RULE),
     ] {
         let id = s.id();
         s.guidelines.push(Guideline {
             scope,
             id,
+            name: name.into(),
             text: text.into(),
             revision: 1,
         });

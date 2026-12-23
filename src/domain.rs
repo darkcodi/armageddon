@@ -453,8 +453,20 @@ impl GuidelineScope {
 pub struct Guideline {
     pub scope: GuidelineScope,
     pub id: Id,
+    pub name: String,
     pub text: String,
     pub revision: u64,
+}
+
+impl Guideline {
+    pub fn display_name(&self) -> std::borrow::Cow<'_, str> {
+        let name = self.name.trim();
+        if !name.is_empty() {
+            std::borrow::Cow::Borrowed(name)
+        } else {
+            std::borrow::Cow::Owned(format!("Guideline {}", self.id))
+        }
+    }
 }
 
 impl<'de> Deserialize<'de> for Guideline {
@@ -465,6 +477,8 @@ impl<'de> Deserialize<'de> for Guideline {
             #[serde(default)]
             sorting: Option<bool>,
             id: Id,
+            #[serde(default)]
+            name: String,
             text: String,
             revision: u64,
         }
@@ -475,6 +489,7 @@ impl<'de> Deserialize<'de> for Guideline {
         Ok(Self {
             scope,
             id: raw.id,
+            name: raw.name,
             text: raw.text,
             revision: raw.revision,
         })
@@ -1063,6 +1078,7 @@ pub enum Command {
         scope: GuidelineScope,
         id: Id,
         revision: u64,
+        name: String,
         text: Option<String>,
     },
     Connect {

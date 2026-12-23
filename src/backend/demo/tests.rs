@@ -183,6 +183,7 @@ fn failed_edits_are_atomic_and_stale_reviews_cannot_overwrite_changes() {
         scope: GuidelineScope::all(),
         id: rule.id,
         revision: rule.revision,
+        name: rule.name.clone(),
         text: Some("New billing instruction".into()),
     });
     demo.submit(Command::Decide {

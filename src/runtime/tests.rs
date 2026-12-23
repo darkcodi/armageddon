@@ -243,13 +243,14 @@ fn guideline_changes_must_cite_the_current_revision() {
     input.guidelines.push(crate::domain::Guideline {
         scope: crate::domain::GuidelineScope::all(),
         id: 12,
+        name: "Release rule".into(),
         revision: 3,
         text: "Old".into(),
     });
     let visible: Value = serde_json::from_slice(&context(&input, None, None).unwrap()).unwrap();
     assert_eq!(
         visible["guidelines"][0],
-        json!({"id":12,"revision":3,"text":"Old"})
+        json!({"id":12,"revision":3,"name":"Release rule","text":"Old"})
     );
     let answer = |updates: Value| {
         json!({"text":"Review","reads":[],"actions":[],"withdrawals":[],"archive":false,

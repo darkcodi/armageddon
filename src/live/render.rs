@@ -135,6 +135,7 @@ pub fn generate() -> Result<(), Box<dyn std::error::Error>> {
             if let Guideline(id) = screen
                 && let Some(g) = state.guidelines.iter().find(|g| g.id == id)
             {
+                app.rule_name = g.name.clone();
                 app.rule_scope = g.scope;
                 app.rule = TextEditState {
                     revision: g.revision,

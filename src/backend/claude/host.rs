@@ -497,7 +497,7 @@ impl ToolHost for Host {
                 target: format!("{} · {}", a.scope.as_str(), a.name),
                 body: a.text,
                 note: a.reason,
-                payload: json!(a.scope),
+                payload: json!({"scope": a.scope, "name": a.name}),
                 ..Default::default()
             };
             if let Some(id) = a.guideline_id {

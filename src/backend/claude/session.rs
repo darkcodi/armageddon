@@ -130,7 +130,7 @@ fn payload(
         .iter()
         .map(|g| prompt::GuidelineEntry {
             id: format!("gl_{:026}", g.id).parse().ok(),
-            name: format!("Guideline {}", g.id),
+            name: g.display_name().into_owned(),
             text: g.text.clone(),
         })
         .collect::<Vec<_>>();

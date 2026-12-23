@@ -360,7 +360,7 @@ pub(crate) fn context(
     let guidelines: Vec<_> = input
         .guidelines
         .iter()
-        .map(|g| json!({"id":g.id,"revision":g.revision,"text":g.text}))
+        .map(|g| json!({"id":g.id,"revision":g.revision,"name":g.name,"text":g.text}))
         .collect();
     let file_tools = files::tools(input)?;
     let mcp: Vec<_> = input

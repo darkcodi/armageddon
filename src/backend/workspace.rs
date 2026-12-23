@@ -226,10 +226,15 @@ impl State {
         &mut self,
         id: Id,
         revision: u64,
+        name: String,
         value: Option<String>,
         scope: GuidelineScope,
     ) -> Result<(), String> {
+        let name = name.trim().to_owned();
         if let Some(v) = &value {
+            if name.chars().count() > 100 || name.chars().any(char::is_control) {
+                return Err("Enter a guideline name up to 100 characters on one line.".into());
+            }
             text(v, 16_384)?;
             if scope.is_empty() {
                 return Err("Select at least one role for the guideline".into());
@@ -241,6 +246,7 @@ impl State {
                 scope,
                 id,
                 revision: 1,
+                name,
                 text: value.ok_or("Missing guideline")?,
             });
         } else {
@@ -251,6 +257,7 @@ impl State {
                 .ok_or("The guideline has changed")?;
             if let Some(v) = value {
                 g.scope = scope;
+                g.name = name;
                 g.text = v;
                 g.revision += 1;
             } else {
@@ -440,9 +447,10 @@ impl State {
             Guideline {
                 id,
                 revision,
+                name,
                 text,
                 scope,
-            } => self.guideline(id, revision, text, scope)?,
+            } => self.guideline(id, revision, name, text, scope)?,
             Edit { id, revision, body } => {
                 if !self.reopen(id, revision)? {
                     return Ok(());
@@ -817,16 +825,35 @@ impl State {
             }
             Change::Archive => self.archive(p.stream)?,
             Change::Guideline(g) => {
-                let existing = self.guidelines.iter().find(|r| r.id == g).map(|r| r.scope);
-                let scope = match p.payload.as_str() {
+                let existing = self
+                    .guidelines
+                    .iter()
+                    .find(|r| r.id == g)
+                    .map(|r| (r.scope, r.name.clone()));
+                let payload_scope = p
+                    .payload
+                    .as_str()
+                    .or_else(|| p.payload.get("scope").and_then(|v| v.as_str()));
+                let scope = match payload_scope {
                     Some("categorizer") => GuidelineScope::sorting_hat(),
-                    Some(_) => match existing {
+                    Some(_) => match existing.as_ref().map(|(s, _)| *s) {
                         Some(s) if (s.lead || s.subagents) && !s.sorting_hat => s,
                         _ => GuidelineScope::lead_and_subagents(),
                     },
-                    None => existing.unwrap_or_default(),
+                    None => existing
+                        .as_ref()
+                        .map_or_else(GuidelineScope::default, |(s, _)| *s),
                 };
-                self.guideline(g, p.base, Some(p.body), scope)?;
+                let name = p
+                    .payload
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| existing.map(|(_, n)| n))
+                    .unwrap_or_else(|| p.target.trim().to_owned());
+                self.guideline(g, p.base, name, Some(p.body), scope)?;
             }
             Change::Route(links) => {
                 if p.events.is_empty() {

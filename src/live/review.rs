@@ -116,9 +116,10 @@ impl Desktop<'_> {
             Change::Archive => "Archive",
             Change::Guideline(_) => "Guideline",
             Change::Tool(_) | Change::Push => "code",
-            _ if let Some(to) = &q.item => self.s.connection(to.connection).map_or("agents", |c| {
-                events::source_icon(c.builtin().unwrap_or(c.source))
-            }),
+            _ if let Some(to) = &q.item => {
+                let source = self.s.connection(to.connection).and_then(|c| c.builtin());
+                source.map_or("agents", events::source_icon)
+            }
             _ => q
                 .events
                 .first()
@@ -198,7 +199,7 @@ impl Desktop<'_> {
             }
             if !a.row(
                 &format!("question-{id}"),
-                "question",
+                "agents",
                 question
                     .lines()
                     .find(|l| !l.trim().is_empty())
@@ -264,18 +265,7 @@ impl Desktop<'_> {
                 a.y += 24.;
             }
         } else {
-            sorting_hat(a.ui.painter(), pos2(a.x + 13., a.y + 17.), 1.8, a.t.dark);
-            fit(
-                a.ui.painter(),
-                a.x + 38.,
-                a.y + 17.,
-                "The Sorting Hat",
-                a.w - 48.,
-                19.,
-                "B",
-                a.t.text,
-            );
-            a.y += 60.;
+            a.subhead("The Sorting Hat");
         }
         self.card(a, q);
     }
@@ -300,13 +290,7 @@ impl Desktop<'_> {
             "M",
             t.ink,
         );
-        icon(
-            p,
-            "down",
-            pos2(r.right() - 16., r.center().y),
-            14.,
-            t.subtle,
-        );
+        icon(p, "down", pos2(r.right() - 16., r.center().y), 14., t.muted);
         let frame = Frame::popup(b.ui.style())
             .inner_margin(6)
             .fill(t.pop)

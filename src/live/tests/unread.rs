@@ -165,3 +165,54 @@ fn sorting_hat_shows_waiting_dot_in_expanded_and_collapsed_sidebar() {
         "missing collapsed Sorting Hat dot in {collapsed:?}"
     );
 }
+
+#[test]
+fn task_row_places_status_tightly_after_role_label() {
+    use super::*;
+    use domain::{Task, Workspace};
+
+    let mut h = Harness::new(State {
+        next: 10,
+        streams: vec![Workspace {
+            id: 5,
+            name: "Checkout".into(),
+            ..Default::default()
+        }]
+        .into(),
+        tasks: vec![Task {
+            id: 8,
+            stream: 5,
+            role: "Lead".into(),
+            status: "Failed".into(),
+            ..Default::default()
+        }]
+        .into(),
+        ..Default::default()
+    });
+    let input = RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, h.size)),
+        ..Default::default()
+    };
+    let mut output = h.ctx.run_ui(input, |ui| {
+        h.live
+            .show(ui, &h.state, &mut |command| h.commands.push(command))
+    });
+    output.textures_delta.clear();
+
+    let mut role_right = None;
+    let mut status_left = None;
+    for shape in &output.shapes {
+        if let Shape::Text(t) = &shape.shape {
+            match t.galley.text() {
+                "Lead" => role_right = Some(t.pos.x + t.galley.size().x),
+                "Failed" => status_left = Some(t.pos.x),
+                _ => {}
+            }
+        }
+    }
+    let gap = status_left.expect("missing Failed") - role_right.expect("missing Lead");
+    assert!(
+        (10.0..=16.0).contains(&gap),
+        "expected tight ~12px gap between role and status, got {gap}"
+    );
+}

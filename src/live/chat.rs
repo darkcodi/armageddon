@@ -719,18 +719,20 @@ impl Desktop<'_> {
             16.,
             if done { t.green } else { t.muted },
         );
+        let role_w = measure(&p, &task.role, 15., "M").min(130.);
         fit(&p, x + 41., y + 20., &task.role, 130., 15., "M", t.text);
         let summary = if task.label.is_empty() {
             task.status.clone()
         } else {
             format!("{}  ·  {}", task.status, task.label)
         };
+        let summary_x = x + 41. + role_w + 12.;
         fit(
             &p,
-            x + 177.,
+            summary_x,
             y + 20.,
             &summary,
-            width - 214.,
+            (x + width - 37. - summary_x).max(0.),
             14.,
             "R",
             if retry { t.danger } else { t.muted },

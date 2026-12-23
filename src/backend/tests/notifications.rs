@@ -106,7 +106,7 @@ fn only_what_the_window_did_not_show_is_told() {
             })
             .is_ok()
     );
-    let failed = ("Action didn’t go through", "Review it in Proposals", false);
+    let failed = ("Action didn’t go through", "Also a new proposal", false);
     let end = Instant::now() + LIMIT;
     let (title, body, sound) = loop {
         frame(false);
@@ -158,7 +158,7 @@ fn what_the_window_shows_during_a_delivery_is_not_told_again() {
         }
     };
     let failed = |told: Told| {
-        let expected = ("Action didn’t go through", "Review it in Proposals", false);
+        let expected = ("Action didn’t go through", "Also a new proposal", false);
         assert_eq!((told.0.as_str(), told.1.as_str(), told.2), expected);
     };
     // The system takes its time with the first push that failed.
@@ -170,7 +170,7 @@ fn what_the_window_shows_during_a_delivery_is_not_told_again() {
         text: "Is it fixed?".into(),
         events: vec![],
     });
-    until(true, &|s| s.proposals.len() == 4);
+    until(true, &|s| s.proposals.len() == 5);
     draw(&ctx, &backend, true);
     // In the background again, only the other push is news.
     approve(&initial.proposals[2]);

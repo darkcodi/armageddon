@@ -635,6 +635,9 @@ pub struct Proposal {
     pub status: Status,
     /// This send failed, and the person hasn't dealt with it yet.
     pub undelivered: bool,
+    /// The person explicitly approved this proposal, so Lead should be notified when dispatch ends.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub user_approved: bool,
     pub note: String,
     pub revision: u64,
     pub base: u64,

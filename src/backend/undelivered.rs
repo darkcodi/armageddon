@@ -146,7 +146,7 @@ impl State {
 
     /// Trying again is a new approval of what the card shows. Every check runs again, and
     /// only the text, destination and conditions approved before can go out.
-    pub(super) fn send_again(&mut self, i: usize) -> Result<(), String> {
+    pub(super) fn send_again(&mut self, i: usize, by_user: bool) -> Result<(), String> {
         let approved = self.proposals[i].payload["binding"]["hash"].clone();
         let Some(mut p) = self.renew(i)? else {
             return Ok(());
@@ -161,6 +161,7 @@ impl State {
         }
         p.status = Status::Sending;
         p.undelivered = false;
+        p.user_approved = by_user;
         p.note.clear();
         self.proposals[i] = p.clone();
         self.replace_failed(&p);

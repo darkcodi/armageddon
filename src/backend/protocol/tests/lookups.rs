@@ -189,6 +189,7 @@ fn what_a_stopped_turn_asked_for_can_be_asked_again() {
         lab.plan(&format!(
             r##"
 if "bridge_results" in data: return note("answer", answers()[0]["result"]["title"])
+if data["task"] != "What is it about?": return
 note("look", read({gitlab}, "object", event={event}))
 if (home / "again").exists(): return
 (home / "again").write_text("")
@@ -402,6 +403,7 @@ fn a_card_that_is_held_back_keeps_its_other_notes() {
     let (slack, _) = lab.join(Source::Slack, slack_bridge::SlackBridge::new(), nothing);
     lab.plan(&format!(
         r##"
+if data["task"] != "Tell them": return
 for body in ["One", "Two"]: note("draft", draft({slack}, "message.send", item="slack:channel:C0OPS00001", body=body))
 "##
     ));

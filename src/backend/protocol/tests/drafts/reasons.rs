@@ -419,8 +419,11 @@ fn the_lead_learns_why_its_action_was_not_done() {
     let card = rig.lead("ticket.comment", "Checked", &[ticket]);
     let quiet = rig.app.state.tasks.len();
     assert_eq!(rig.approve(card), Status::Failed);
-    // It is told with its next turn. This alone starts none.
-    assert_eq!(rig.app.state.tasks.len(), quiet);
+    // Approving an action that fails wakes Lead once dispatch finishes.
+    assert_eq!(rig.app.state.tasks.len(), quiet + 1);
+    let wake = rig.app.state.tasks.last().unwrap();
+    assert_eq!(wake.role, "Lead");
+    assert!(wake.prompt.contains("failed"), "{}", wake.prompt);
     let row = |rig: &mut Rig| {
         let turn = rig.begin("Lead", ticket);
         let context = crate::runtime::context(&turn.input, None, None).unwrap();

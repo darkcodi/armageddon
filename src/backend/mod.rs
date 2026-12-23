@@ -567,7 +567,7 @@ impl Engine {
                     .map(|p| (p.id, p.revision))
                     .collect();
                 for (id, rev) in due {
-                    if let Err(e) = s.decide(id, rev, true) {
+                    if let Err(e) = s.decide_countdown(id, rev) {
                         let away = s.proposal(id).is_some_and(|p| s.away(p).is_some());
                         let p = s
                             .proposals

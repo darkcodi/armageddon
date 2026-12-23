@@ -655,6 +655,7 @@ impl State {
         match result {
             Ok(reply) => {
                 p.status = Status::Sent;
+                let user_approved = std::mem::take(&mut p.user_approved);
                 if read || matches!(p.change, Change::Tool(_)) {
                     p.note = "Request completed".into();
                     let stream = p.stream;
@@ -685,7 +686,23 @@ impl State {
                         }
                     }
                 } else {
-                    p.note = reply
+                    p.note = reply.clone();
+                    if user_approved {
+                        let snapshot = p.clone();
+                        let note = if reply.trim().is_empty() {
+                            format!(
+                                "- Approved proposal {} succeeded.",
+                                workspace::proposal_summary(&snapshot)
+                            )
+                        } else {
+                            format!(
+                                "- Approved proposal {} succeeded ({}).",
+                                workspace::proposal_summary(&snapshot),
+                                workspace::clip_text(&reply, 256)
+                            )
+                        };
+                        self.wake_user_action(snapshot.stream, note, snapshot.events);
+                    }
                 }
             }
             Err(error)
@@ -693,6 +710,7 @@ impl State {
                     && error.starts_with(providers::OUTDATED) =>
             {
                 p.status = Status::Superseded;
+                p.user_approved = false;
                 p.note = error.trim_prefix(providers::OUTDATED).into();
                 // The bridge has said what is new, or this app knew it by now.
                 if p.told.is_empty()
@@ -710,8 +728,23 @@ impl State {
                 } else {
                     Status::Failed
                 };
+                let user_approved = std::mem::take(&mut p.user_approved);
                 p.undelivered = p.failed_send();
                 p.note = error.trim_prefix(providers::OUTDATED).into();
+                if user_approved && !read && !matches!(p.change, Change::Tool(_)) {
+                    let snapshot = p.clone();
+                    let outcome = if snapshot.status == Status::Unknown {
+                        "had an unknown outcome"
+                    } else {
+                        "failed"
+                    };
+                    let note = format!(
+                        "- Approved proposal {} {outcome} ({}).",
+                        workspace::proposal_summary(&snapshot),
+                        workspace::clip_text(&snapshot.note, 256)
+                    );
+                    self.wake_user_action(snapshot.stream, note, snapshot.events);
+                }
             }
         }
     }

@@ -661,6 +661,7 @@ if not first: return
 if data["task"] == "Look":
     for kind in ["thread", "change.diff", "object"]: note("look", read({gl}, kind, event={event}, body=""))
     return
+if data["task"] != "Answer": return
 note("draft", draft({gl}, "change.comment", event={event}, body="The test is flaky"))
 note("draft", draft({gl}, "change.approve", event={event}, body=""))
 "##

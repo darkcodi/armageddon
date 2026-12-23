@@ -81,8 +81,9 @@ def answered(): return answers()[-1]
 
 said = "Done"
 try:
-    exec((home / "plan.py").read_text())
-    said = turn() or said
+    if (home / "plan.py").exists():
+        exec((home / "plan.py").read_text())
+        said = turn() or said
 except Exception:
     note("error", traceback.format_exc())
 send(type="result", subtype="success", session_id=sid, is_error=False, num_turns=1, result=said, usage=dict(output_tokens=1))

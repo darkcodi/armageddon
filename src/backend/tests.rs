@@ -863,6 +863,7 @@ esac
 case "$input" in
   *'"role":"Sort"'*) result='{"text":"","routing":[{"event":3,"links":[1],"propose":"","proposal_key":"","reason":"Release candidate"}]}' ;;
   *'Summarize the delegated findings'*) echo "$input" | grep -q 'Artifact verified.'; result='{"text":"Review complete.","updates":[],"actions":[],"reads":[],"guidelines":[],"withdrawals":[],"archive":false,"tasks":[{"label":"Repeat","task":"Loop.","capability":"read_only"}]}' ;;
+  *'The person acted on this workstream'*) result='{"text":"Noted.","updates":[],"actions":[],"reads":[],"guidelines":[],"withdrawals":[],"archive":false,"tasks":[]}' ;;
   *'"role":"Lead"'*) result='{"text":"Reviewed build.","updates":[],"actions":[],"reads":[],"guidelines":["Verify artifacts."],"withdrawals":[],"archive":false,"tasks":[{"label":"Check build","task":"Check artifacts.","capability":"read_only"}]}' ;;
   *'"role":"Subagent"'*) echo "$input" | grep -q '"label":"Check build"'; echo "$input" | grep -q '"capability":"read_only"'; result='{"text":"Artifact verified."}' ;;
   *) exit 1 ;;
@@ -907,9 +908,11 @@ printf '{"type":"result","subtype":"success","is_error":false,"session_id":"%s",
     });
     wait_for(&backend, |s| s.guidelines.len() == 1);
     send(Command::Scan(2));
-    let replay = wait_for(&backend, |s| s.connections[0].coverage.len() == 2);
+    let replay = wait_for(&backend, |s| {
+        s.connections[0].coverage.len() == 2 && s.messages.iter().any(|m| m.text == "Noted.")
+    });
     assert_eq!(replay.events.len(), 1);
-    assert_eq!(replay.tasks.len(), 4);
+    assert!(replay.tasks.len() >= 5);
     drop(backend);
     let (_, loaded) = Store::open(dir.path()).unwrap();
     assert_eq!(
@@ -2299,4 +2302,106 @@ fn requests_default_to_always_allow_across_all_bridges() {
     )
     .unwrap();
     assert_eq!(s.proposals.last().unwrap().status, Status::Pending);
+}
+
+#[test]
+fn user_proposal_reject_edit_approve_and_unlink_wake_lead_and_coalesce() {
+    let mut s = seeded();
+    let event = s.events[0].id;
+    s.events[0].links = vec![1];
+    s.events[0].pending = false;
+
+    let rejected = s.propose(Proposal {
+        stream: 1,
+        events: vec![event],
+        change: Change::Action("message.reply".into()),
+        target: "#ops".into(),
+        body: "Post update".into(),
+        ..Default::default()
+    });
+    let edited = s.propose(Proposal {
+        stream: 1,
+        change: Change::Guideline(0),
+        body: "Check logs first".into(),
+        ..Default::default()
+    });
+
+    // Reject, edit, approve, and unlink in a row coalesce into one queued Lead turn.
+    s.decide(rejected, 1, false).unwrap();
+    s.command(Command::Edit {
+        id: edited,
+        revision: 1,
+        body: "Check metrics and logs first".into(),
+    })
+    .unwrap();
+    s.decide(edited, 2, true).unwrap();
+    let rev = s.event(event).unwrap().revision;
+    s.command(Command::Link {
+        event,
+        revision: rev,
+        remove: Some(1),
+        add: None,
+    })
+    .unwrap();
+
+    let queued: Vec<_> = s
+        .tasks
+        .iter()
+        .filter(|t| t.stream == 1 && t.role == "Lead" && t.status == "Queued")
+        .collect();
+    assert_eq!(queued.len(), 1, "{queued:#?}");
+    let prompt = &queued[0].prompt;
+    assert!(prompt.starts_with(workspace::USER_ACTION), "{prompt}");
+    assert!(prompt.contains("Rejected proposal"), "{prompt}");
+    assert!(prompt.contains("Post update"), "{prompt}");
+    assert!(prompt.contains("Edited proposal"), "{prompt}");
+    assert!(
+        prompt.contains("Check metrics and logs first")
+            && prompt.contains("previous body: Check logs first"),
+        "{prompt}"
+    );
+    assert!(prompt.contains("Approved proposal"), "{prompt}");
+    assert!(
+        prompt.contains(&format!("Unlinked event #{event}")),
+        "{prompt}"
+    );
+}
+
+#[test]
+fn approved_async_action_wakes_lead_only_after_dispatch_and_skips_auto_sends() {
+    let mut s = seeded();
+    // Approving an async action does not wake Lead while Sending; it wakes after dispatch.
+    let approved = action(&mut s);
+    s.tasks.clear();
+    s.decide(approved, 1, true).unwrap();
+    assert_eq!(s.proposal(approved).unwrap().status, Status::Sending);
+    assert!(s.tasks.is_empty(), "{:#?}", s.tasks);
+
+    s.dispatched(approved, Ok("Comment posted".into()));
+    assert_eq!(s.tasks.len(), 1);
+    assert!(s.tasks[0].prompt.starts_with(workspace::USER_ACTION));
+    assert!(
+        s.tasks[0].prompt.contains("succeeded (Comment posted)"),
+        "{}",
+        s.tasks[0].prompt
+    );
+
+    // Countdown auto-dispatch does not wake Lead when dispatch completes.
+    let mut s = seeded();
+    let countdown = action(&mut s);
+    s.tasks.clear();
+    s.proposals.last_mut().unwrap().status = Status::Countdown(now() - 1);
+    s.decide_countdown(countdown, 1).unwrap();
+    s.dispatched(countdown, Ok("Comment posted".into()));
+    assert!(s.tasks.is_empty(), "{:#?}", s.tasks);
+
+    // Approving archive does not wake Lead on the archived stream.
+    let archive = s.propose(Proposal {
+        stream: 1,
+        change: Change::Archive,
+        ..Default::default()
+    });
+    s.decide(archive, 1, true).unwrap();
+    assert!(s.stream(1).unwrap().archived);
+    assert!(s.tasks.is_empty(), "{:#?}", s.tasks);
 }

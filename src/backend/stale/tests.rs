@@ -328,7 +328,9 @@ fn dispatch_precondition_failures_prompt_review_but_attempted_outcomes_are_prese
     ingest(&mut s, 3, mr("a", "Not yet"));
     assert_eq!(s.proposals[1].status, Status::Sent);
     assert_eq!(s.proposals[2].status, Status::Unknown);
-    assert_eq!(s.tasks.len(), 1);
+    assert_eq!(s.tasks.len(), 2);
+    assert!(s.tasks[1].recheck.is_empty());
+    assert!(s.tasks[1].prompt.starts_with(workspace::USER_ACTION));
 }
 
 /// An agent that gets such an event knows the commit or status. Any other event has only what was

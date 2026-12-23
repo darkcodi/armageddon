@@ -105,7 +105,9 @@ eligible events for later sorting. Discovery may use them immediately. On
 finish or skip, exclude events already handled by an approved decision and
 schedule the remaining eligible events once. An unchecked suggestion alone
 does not count as a decision about a live event. Historical events stay out
-of the queue. See the [event timeline and recovery rules](welcoming-wizard.md#events-during-setup).
+of the queue. The first automatic batch uses the guidelines approved during
+setup. Skipping setup leaves existing guidelines unchanged. See the
+[event timeline and recovery rules](welcoming-wizard.md#events-during-setup).
 
 ### Extend history on an existing connection
 
@@ -226,8 +228,8 @@ when automatic sorting starts.
 2. Connect GitLab and Jira and import the last 90 days from each.
 3. Let imports run in parallel. New events are stored immediately while automatic sorting waits.
 4. Select all three bridges and run **Discover my work** for the last 14 days.
-5. Refine the [shared review](welcoming-wizard.md#shared-workstream-review) with the Sorting Hat, then confirm the selected workstreams.
-6. On confirmation, resume sorting eligible live events. Open the normal workspace from the summary.
+5. Refine the [shared review](welcoming-wizard.md#shared-workstream-review) with the Sorting Hat. Select any suggested guidelines worth keeping alongside the workstreams.
+6. Confirm the selection. Save approved rules and workstreams, queue Lead briefings, then resume sorting eligible live events. Open the workspace from the summary.
 
 Running discovery once across the selected sources lets the Sorting Hat see
 the links between them before proposing workstreams. This reduces the chance
@@ -256,6 +258,12 @@ review to both **Discover my work** and the wizard. The person can rename,
 merge, split, approve, or dismiss proposals and direct matches to an existing
 workstream. Repeating discovery should surface new evidence without recreating
 workstreams or silently restoring links the person removed.
+
+When feedback expresses a lasting preference, apply the correction now and
+offer a separate [Sorting Hat guideline](welcoming-wizard.md#suggested-guidelines)
+for future routing. For example, rename review drafts to **Review !93 for Alex**
+and offer to remember that format. Declining the rule preserves the renames.
+If the person accepts the initial grouping, skip guideline suggestions entirely.
 
 ## How it fits Armageddon today
 
@@ -304,7 +312,9 @@ Sorting Hat request or workstream question
                   |
         Match or propose workstreams
                   |
-        Review and approve links
+        Review workstreams and optional Hat guidelines
+                  |
+        Confirm selected rules, workstreams, and links
                   |
         Brief each affected Lead once
 ```
@@ -418,11 +428,16 @@ Build the [shared review screen](welcoming-wizard.md#shared-workstream-review)
 for **Discover my work**. Keep a single editable list of proposals in view
 while the person refines it through direct edits and plain language. Keep
 draft edits separate from approval. Reuse **Find related events** to fill gaps.
+Support optional Hat-only guideline suggestions from corrections in the shared
+review and ordinary Sorting Hat chat. Reuse existing guideline approvals
+outside the review. Follow the [scope and lifecycle rules](welcoming-wizard.md#scope-and-lifecycle).
 
 **Release check.** Merge two groups, split one by topic, exclude a message,
 undo a change, and request a missing project. Confirm only the selected drafts.
 Verify that stale or repeated submissions cannot create unintended links,
-duplicate workstreams, or extra Lead briefings.
+duplicate workstreams, or extra Lead briefings. Refine a naming guideline
+twice and save one rule. Repeat with the rule unchecked and verify that only
+the workstream edits persist.
 
 ### Phase 5 — Welcome Wizard
 
@@ -432,9 +447,10 @@ to the workspace. Reuse Phases 1–4. Keep **Find related events** and
 **Discover my work** available after setup.
 
 **Release check.** On a fresh profile, connect several mock bridges, skip one,
-restart mid-setup, refine a draft, and finish. Verify deferred live activity
-and a clean handoff to the workspace. Repeat with **Skip setup**, a failed
-bridge, and an unavailable agent. Existing profiles must keep working normally.
+restart mid-setup, refine a draft, and finish. Verify that the Sorting Hat
+uses the approved guidelines for the first batch of deferred events. Repeat
+with **Skip setup**, a failed bridge, and an unavailable agent. Existing
+profiles must keep working normally.
 
 ### Phase 6 — Search beyond imported history
 

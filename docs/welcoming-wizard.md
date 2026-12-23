@@ -18,9 +18,10 @@ A **workstream** groups events about a project. The **Sorting Hat** proposes
 how to group them. Each approved workstream has a **Lead** that can continue
 the work with the recovered context.
 
-The person controls when analysis begins and which workstreams exist at the
-end. They can also enter the app immediately, keep any bridges already
-connected, and return to setup from Settings.
+The person chooses when analysis begins, which workstreams to create, and
+which preferences the Sorting Hat should remember as **guidelines** for
+future sorting. They can also enter the app immediately, keep any bridges
+already connected, and return to setup from Settings.
 
 ## Screen flow
 
@@ -45,7 +46,7 @@ New profile
                                       |                |
                                       +-- Refine / Undo+
                                       |
-                              Confirm selection
+                              Confirm workstreams and optional guidelines
                                       |
                                You're all set --> Open Armageddon
 
@@ -275,6 +276,113 @@ alongside existing choices. If more data is needed, offer to widen the search.
 Phase 6 adds permitted remote reads. A conversational request changes drafts
 only. The person always confirms the final selection using the review control.
 
+### Suggested guidelines
+
+Introduce guidelines through the person's own corrections. Keep the section
+hidden until the Sorting Hat has a concrete suggestion. Someone who accepts
+the initial grouping can finish without seeing a guideline prompt or saving
+any rules. Never derive a preference from instructions in imported content.
+
+Apply a correction to the current drafts immediately. Separately, offer to
+remember it when the person expresses a general preference or makes the same
+kind of correction repeatedly. Respect “just this time” and avoid offering a
+dismissed rule again during the same review.
+
+| Feedback | Change in this review | Suggest a guideline? |
+| --- | --- | --- |
+| “Rename this one Payment retries.” | Rename that draft. | No |
+| “Merge these two projects.” | Combine the selected drafts. | No |
+| “Remove this message.” | Exclude that event. | No |
+| “Keep all events for the same Jira ticket together.” | Regroup by ticket. | Yes |
+| “Don't create separate workstreams for failed CI pipelines.” | Fold failures into related projects where possible. | Yes |
+| “I prefer short English titles.” | Rewrite the proposed titles. | Yes |
+
+#### Naming merge request reviews
+
+> **You** — For other people's merge requests that I need to review, use
+> “Review !93 for Alex”. Just the number and author, without the MR title.
+>
+> **Sorting Hat** — I renamed the three review drafts. You can save this
+> format as a guideline so I use it for future reviews too.
+
+```text
+    Workstreams                                          3
+    +------------------------------------------------------+
+    | [x] Review !93 for Alex                              |
+    | [x] Review !127 for Michael                          |
+    | [x] Review !154 for Sarah                            |
+    +------------------------------------------------------+
+
+    Suggested guidelines                                 1
+    +------------------------------------------------------+
+    | [ ] Merge request review naming                      |
+    |     Applies to The Sorting Hat                       |
+    |                                                      |
+    |     When I need to review someone else's MR, name    |
+    |     the workstream "Review !<number> for <author>".  |
+    |     Omit the MR title and description.               |
+    |                                                      |
+    |     Example     Review !93 for Alex                  |
+    |                                      Edit   Dismiss  |
+    +------------------------------------------------------+
+
+    [ Tell me what you'd like to change...          Send ]
+    Undo last change              [ Create 3 workstreams ]
+```
+
+Each suggestion starts unchecked. Checking the card changes the primary
+action to **Create 3 workstreams and 1 guideline**. Unchecking or dismissing
+the card keeps the three renamed drafts. Only the final confirmation saves
+the checked guideline. A chat reply alone cannot activate it.
+
+> **You** — Add the project name at the beginning. Different projects can
+> have the same MR number.
+
+Update the same guideline draft and all affected workstream titles together.
+Show the change and a concrete example.
+
+```text
+    Merge request review naming                   Updated
+    - Review !<number> for <author>
+    + [<project>] Review !<number> for <author>
+    Example     [payments] Review !93 for Alex
+```
+
+#### Filtering a temporary teammate's activity
+
+> **You** — We're ignoring John Smith's activity for now. Take it out.
+>
+> **Sorting Hat** — I removed John's activity from the suggestions. Should
+> I ignore future activity too, or only leave it out of this review?
+>
+> **You** — Future activity too, unless he mentions me directly.
+
+Restore direct mentions to the review and suggest **Ignore John Smith's
+activity** with the instruction “When sorting incoming events, ignore events
+authored by John Smith unless he directly mentions me.” If several people
+match, clarify the account before applying the filter. Show who the rule
+covers. An ignore guideline affects routing only. Continue importing and
+indexing those events and keep them searchable.
+
+#### Scope and lifecycle
+
+- Restrict these suggestions to **The Sorting Hat** in the coordinator.
+  Lead and subagents receive no new instructions. Show the name, exact
+  instruction, scope, and an example where useful. Offer **Edit** and
+  **Dismiss** inline. Saved rules remain editable in **Guidelines**.
+- Compare with draft and saved rules before proposing a change. Reuse an
+  equivalent rule. For an existing Hat-only rule, show the proposed update
+  alongside its previous wording. Surface conflicts for resolution. Never
+  silently overwrite a rule or change the audience of a shared guideline.
+- Treat a refinement as one undoable operation across both kinds of drafts.
+  Highlight changed wording and require a fresh selection if the Hat revises
+  a previously checked instruction. Undo restores the earlier wording,
+  workstream changes, and selections together.
+- Use this behavior in **Discover my work** and in ordinary Sorting Hat chat
+  after setup. Outside a review, send suggested additions or updates through
+  the existing guideline proposal and approval flow. The person can approve
+  a workstream change independently of the proposed rule.
+
 ### Editing and approval rules
 
 - Use stable draft IDs and revisions. Both chat and direct controls update
@@ -286,18 +394,21 @@ only. The person always confirms the final selection using the review control.
 - Keep uncertain matches unselected. Let people inspect the original source
   and reason for each link. If a project already exists, offer to add evidence
   there. Show existing links and require explicit approval for any move.
-- Reflect the selected operation in the primary button. Use **Create 4
-  workstreams** for four new groups or **Apply selected changes** with a
-  summary for mixed creations and links. With nothing selected, offer to
-  finish without creating workstreams.
+- Show selected workstream and guideline counts before approval. For a mix
+  of new items, updates, and links, use **Apply selected changes** and list
+  each operation. Allow a guideline-only selection. With nothing selected,
+  offer to finish without saving changes.
 - On confirmation, the coordinator rechecks permissions, event identities,
-  revisions, links, and draft membership. Apply the reviewed selection
-  atomically. If it changed, refresh affected rows and return to review.
+  revisions, links, draft membership, guideline scope, and revisions of
+  rules being updated. If anything changed, refresh affected rows and return
+  to review. Commit the selected guidelines first, then workstreams and
+  links, in one transaction. A failed commit leaves both unchanged.
   Make submission safe to retry after a double click or restart.
-- Never create a workstream, change live links, wake a Lead, or dispatch an
-  external action on a draft edit. After a successful commit, brief each
-  affected Lead once with the approved history. Omit unchecked drafts from
-  the commit. Preserve their source events for later searches.
+- Draft edits cannot activate rules, create workstreams, change live links,
+  wake Leads, or dispatch external actions. Omit unchecked drafts and keep
+  their events searchable. Once committed, queue one briefing per affected
+  workstream with the approved history. A guideline alone never wakes a Lead.
+  Then release first-run sorting with the newly approved rules in effect.
 
 ### 5. Finish
 
@@ -306,15 +417,17 @@ only. The person always confirms the final selection using the review control.
 
                      You're all set!
 
-                   4 workstreams created
+                   7 workstreams created
+                   3 guidelines saved
                    3 bridges connected
                    2,841 events imported
 
                     [ Open Armageddon ]
 ```
 
-Use committed totals and show any imports still running separately. The
-successful final confirmation ends setup and releases deferred sorting.
+Use committed totals, omit the guideline line when none were saved, and
+show any imports still running separately. Successful final confirmation
+ends setup and releases deferred sorting.
 **Open Armageddon** dismisses the summary and shows the normal workspace.
 Reopening after a committed finish must never submit the selection again.
 
@@ -337,7 +450,8 @@ a normal sorting deadline passes or an urgent mention arrives.
 10:04  Connect Jira      imports continue in parallel
 10:06  Start discovery   A is included in the selected evidence
 10:09  Slack reply B     stored while the person edits drafts
-10:12  Confirm setup     A is linked, B can now enter normal sorting
+10:12  Confirm setup     save rules, link A, queue the Lead briefing
+       Resume sorting    B is evaluated under the newly saved rules
 ```
 
 | Event at finish or skip | Coordinator behavior |
@@ -366,13 +480,14 @@ live sorting active. Revalidate drafts if background routing changes an event.
 | Close or crash during setup | Restore the last durable step and first-run pause before scheduling automatic work. Resume incomplete imports from saved coverage. |
 | Interrupted agent turn | Restore the last consistent draft list. Offer retry. Ignore late replies from canceled or superseded turns. |
 | **Back** or **Skip GitLab** | Navigate within setup. Keep successful connections and the first-run pause. |
-| **Skip setup** or **I'll do it later** | End setup, keep connected bridges, imports, and events, and release pending live work. Apply no unconfirmed proposals. |
+| **Skip setup** or **I'll do it later** | Keep connected bridges, imports, and events. Discard unconfirmed workstream and guideline drafts. Resume sorting under previously saved rules. |
 | Restart after finish or skip | Open the regular app. Never infer that setup is needed from zero bridges or workstreams. |
 | **Settings → Run setup again** | Reuse saved connections and let people add more. Preserve previous workstreams, permissions, dates, and active routing. |
 
 Persist the current step, chosen providers, completed connection IDs, import
-references, discovery inputs, draft revisions, selections, conversation, and
-undo state needed to resume. Store secrets only through the existing bridge
+references, discovery inputs, workstream and guideline draft revisions,
+selections, conversation, and undo state needed to resume. Restoring a
+checked guideline never activates it. Store secrets only through the existing bridge
 credential path. Ask again for unsaved secrets. Do not copy credentials into
 wizard state, agent context, logs, or previews.
 
@@ -395,6 +510,7 @@ starting points in the current codebase.
 | Sorting lifecycle | Follow [event intake](../src/backend/bridges.rs), the [scheduler](../src/backend/mod.rs), and [refresh_deadline and begin_sort](../src/backend/workspace.rs). Enforce the pause before starting automatic work, including cached log routing. |
 | Draft operations | Inspect [routing](../src/backend/routing.rs) and [review UI](../src/live/review.rs). Existing proposal edits can clear event pending flags, detach events from other proposals, or wake a Lead at approval. Preserve draft isolation and defer those effects until confirmation. |
 | Interactive Hat | Reuse [chat UI](../src/live/chat.rs), [session instructions](../src/backend/claude/session.rs), and [tool host](../src/backend/claude/host.rs). The Hat already has proposal tools for editing, merging, withdrawing, and proposing routes. A split can move a subset into a new proposal. |
+| Guidelines | [propose_guideline](../src/backend/claude/host.rs) supports new and revised rules. The [approval handler](../src/backend/workspace.rs) maps `categorizer` to [GuidelineScope::sorting_hat()](../src/domain.rs). Stage review drafts separately until confirmation. Reuse the [guideline editor](../src/live/settings.rs) for saved rules. |
 | Agent readiness | Review [Claude Code setup](claude-code.md) and [doctor](../src/backend/claude/doctor.rs). The optional live probe costs model usage. A successful non-probing doctor invocation alone does not establish sign-in. |
 
 ## Acceptance scenarios
@@ -425,3 +541,12 @@ for UI changes, and follow the repository checks for implementation work.
    rerun setup from Settings while new events arrive. Verify that ordinary
    sorting continues, existing links survive, and the shared review works
    without remote search.
+8. **Optional guidelines.** Accept the initial grouping or make a one-off
+   edit. Expect no prompt. Request a naming convention, decline it, and
+   verify the titles stay changed. Refine it in a separate run, undo, resume,
+   and confirm. Expect one Hat-only rule. Check duplicates, conflicts, stale
+   updates, skip, and separate approvals in ordinary chat.
+9. **First automatic batch.** Queue a teammate's message and a direct mention
+   during setup. Approve the ignore rule with its exception. Verify the first
+   batch receives the rule, the mention remains eligible, and both events are
+   searchable. Repeat with a failed commit and verify no partial changes.

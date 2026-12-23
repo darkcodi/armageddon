@@ -5,6 +5,8 @@ use crate::scans::{Health, Watch, Window};
 const SLOTS: usize = 48;
 const SLOT_SECS: Time = 1800;
 const DAY_SECS: Time = SLOTS as Time * SLOT_SECS;
+const RECENT_SCANS: usize = 10;
+const SCAN_ROW_HEIGHT: f32 = 28.;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Slot {
@@ -367,11 +369,13 @@ impl Desktop<'_> {
         if c.coverage.is_empty() {
             a.note("No scan history yet.");
         }
-        for r in c.coverage.iter().rev().take(self.v.limit) {
+        for (i, r) in c.coverage.iter().rev().take(RECENT_SCANS).enumerate() {
             a.rule();
+            let row = rect(a.x, a.y, a.w, SCAN_ROW_HEIGHT);
+            let mid = a.y + SCAN_ROW_HEIGHT / 2.;
             let name = scope_label(c, &r.scope);
-            fit(&p, a.x, a.y + 24., name, a.w - 185., 15., "M", t.text);
-            right(&p, a.end(), a.y + 24., &timestamp(r.at), 13., t.muted);
+            let at = timestamp(r.at);
+            let at_w = measure(&p, &at, 12.5, "R");
             let (state, color) = if let Some(error) = &r.error {
                 let status = if r.partial { "Partial" } else { "Failed" };
                 let color = if r.partial {
@@ -379,21 +383,26 @@ impl Desktop<'_> {
                 } else {
                     Slot::Failed.style(t).1
                 };
-                (format!("{status}   ·   {error}"), color)
+                (format!("{status} · {error}"), color)
             } else {
-                (format!("Complete   ·   {} events", r.count), t.green)
+                let noun = if r.count == 1 { "event" } else { "events" };
+                (format!("Complete · {} {noun}", r.count), t.green)
             };
-            a.y = para(&p, a.x, a.y + 41., a.w, &state, 14., color) + 6.;
-            if let Some(w) = r.window {
-                a.note(&scan_range(w));
-            }
-            a.y += 10.;
-        }
-        if c.coverage.len() > self.v.limit {
-            if a.action("Earlier scans", "down", "outline") {
-                self.v.limit += 100;
-            }
-            a.y += 43.;
+            p.rect_filled(rect(a.x, mid - 3.5, 7., 7.), 2, color);
+            let name_x = a.x + 15.;
+            let name_w = (a.w * 0.28).clamp(90., 190.);
+            let state_x = name_x + name_w + 12.;
+            let state_w = (a.end() - at_w - 12. - state_x).max(60.);
+            fit(&p, name_x, mid, name, name_w, 13., "M", t.text);
+            fit(&p, state_x, mid, &state, state_w, 13., "R", color);
+            right(&p, a.end(), mid, &at, 12.5, t.muted);
+            let tip = match r.window {
+                Some(w) => format!("{name}  ·  {state}\n{}", scan_range(w)),
+                None => format!("{name}  ·  {state}"),
+            };
+            a.ui.interact(row, a.ui.scope_id().with(("scan", i)), Sense::hover())
+                .on_hover_text(tip);
+            a.y += SCAN_ROW_HEIGHT;
         }
     }
 }

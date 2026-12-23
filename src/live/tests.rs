@@ -940,6 +940,73 @@ fn bridge_coverage_shows_up_to_date_when_complete_report_arrives_after_window_en
 }
 
 #[test]
+fn bridge_coverage_recent_scans_is_capped_at_ten_compact_rows() {
+    let now = domain::now();
+    let scope = "errors=index=app";
+    let mut c = Connection {
+        id: 6,
+        name: "Log feed".into(),
+        source: Source::Splunk,
+        scopes: vec![scope.into()],
+        interval: 1,
+        enabled: true,
+        status: "Complete".into(),
+        ..Default::default()
+    };
+    c.prepare_scans(now - 3600, false);
+    for i in 1..=25 {
+        let at = now - (25 - i as i64) * 60;
+        c.record_scans(
+            vec![domain::Coverage {
+                scope: scope.into(),
+                window: Some(crate::scans::Window {
+                    from: at - 60,
+                    to: at,
+                }),
+                at,
+                count: i,
+                ..Default::default()
+            }],
+            at,
+        );
+    }
+    c.source = Source::Protocol;
+    c.wire = Some(Box::new(domain::Registration {
+        mode: domain::BridgeMode::Builtin(Source::Splunk),
+        online: true,
+        ..Default::default()
+    }));
+    let mut s = state();
+    s.connections.push(c);
+    let mut h = Harness::new(s);
+    h.size.y = 2000.;
+    h.label("Settings");
+    h.frame(vec![]);
+    h.label("Log feed");
+    let labels = h.frame(vec![]);
+
+    let rows: Vec<_> = labels
+        .iter()
+        .filter(|(text, _)| text.starts_with("Complete · "))
+        .collect();
+    assert_eq!(rows.len(), 10, "{rows:?}");
+    assert!(rows.iter().any(|(text, _)| text == "Complete · 25 events"));
+    assert!(rows.iter().any(|(text, _)| text == "Complete · 16 events"));
+    assert!(!rows.iter().any(|(text, _)| text == "Complete · 15 events"));
+    assert!(!labels.iter().any(|(text, _)| text == "Earlier scans"));
+
+    let mut ys: Vec<f32> = rows.iter().map(|(_, pos)| pos.y).collect();
+    ys.sort_by(f32::total_cmp);
+    for pair in ys.windows(2) {
+        let gap = pair[1] - pair[0];
+        assert!(
+            (20. ..=32.).contains(&gap),
+            "expected compact row height, got {gap}px between rows: {ys:?}"
+        );
+    }
+}
+
+#[test]
 fn outdated_and_withdrawn_proposals_explain_the_change_without_approval_controls() {
     for (status, label) in [
         (Status::Superseded, "Outdated"),

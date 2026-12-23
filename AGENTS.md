@@ -10,6 +10,7 @@ Keep SQLite writes there and blocking work off the UI thread.
 - For UI changes, inspect both themes with `cargo run --locked -- --previews`.
 
 Add a regression test for each bug fix. Run the checks from [CI](.github/workflows/ci.yml) locally.
+Skip CI checks for documentation-only changes.
 
 ```sh
 cargo fmt --all -- --check

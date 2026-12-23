@@ -553,8 +553,30 @@ impl Desktop<'_> {
                 b.y += 5.;
             }
         }
+        let comment_draft = comment::parse_comment(q);
+        let reply_ctx = comment_draft
+            .as_ref()
+            .and_then(|_| comment::find_reply_context(self.s, q));
+        let comment_pos = comment_draft
+            .as_ref()
+            .and_then(|d| d.position.as_ref())
+            .or_else(|| reply_ctx.as_ref().and_then(|r| r.position.as_ref()));
+        let comment_excerpt =
+            comment_pos.and_then(|pos| comment::find_diff_excerpt(self.s, q, pos));
         let editing = self.v.edits.get_mut(&q.id);
         if let Some(edit) = editing {
+            if comment_pos.is_some() || reply_ctx.as_ref().is_some_and(|r| !r.text.is_empty()) {
+                b.y = comment::render_edit_context(
+                    &p,
+                    t,
+                    left,
+                    b.y,
+                    width,
+                    comment_pos,
+                    comment_excerpt.as_ref(),
+                    reply_ctx.as_ref(),
+                ) + 14.;
+            }
             b.field("Draft", &mut edit.body, "Draft", 120.);
             let valid = edit.revision == q.revision && (pending(q) || q.failed_send());
             if !valid {
@@ -566,10 +588,14 @@ impl Desktop<'_> {
                 None,
                 primary(valid && !edit.body.trim().is_empty()),
             ) {
+                let body = match &comment_draft {
+                    Some(draft) => comment::encode_edited(q, draft, &edit.body),
+                    None => edit.body.trim().into(),
+                };
                 (self.send)(Command::Edit {
                     id: q.id,
                     revision: q.revision,
-                    body: edit.body.trim().into(),
+                    body,
                 });
             }
             if t.ghost_button(b.ui, b.x, b.y, BTN_MD, "Cancel", None) {
@@ -578,7 +604,23 @@ impl Desktop<'_> {
             b.y += BTN_MD;
         } else {
             if !q.body.is_empty() {
-                b.y = show_payload(b.y, &q.body, 16., t.text) + 15.;
+                if let Some(draft) = &comment_draft {
+                    b.y = comment::render_comment(
+                        &p,
+                        t,
+                        self.s,
+                        q,
+                        draft,
+                        comment_pos,
+                        comment_excerpt.as_ref(),
+                        reply_ctx.as_ref(),
+                        left,
+                        b.y,
+                        width,
+                    ) + 15.;
+                } else {
+                    b.y = show_payload(b.y, &q.body, 16., t.text) + 15.;
+                }
             }
             if !q.note.is_empty() {
                 b.y = show(b.y, &q.note, 15., t.muted) + 14.;
@@ -652,7 +694,9 @@ impl Desktop<'_> {
                             q.id,
                             TextEditState {
                                 revision: q.revision,
-                                body: q.body.clone(),
+                                body: comment_draft
+                                    .as_ref()
+                                    .map_or_else(|| q.body.clone(), |d| d.text.clone()),
                             },
                         );
                     }
@@ -684,7 +728,9 @@ impl Desktop<'_> {
                             q.id,
                             TextEditState {
                                 revision: q.revision,
-                                body: q.body.clone(),
+                                body: comment_draft
+                                    .as_ref()
+                                    .map_or_else(|| q.body.clone(), |d| d.text.clone()),
                             },
                         );
                     }

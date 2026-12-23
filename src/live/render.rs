@@ -92,6 +92,7 @@ pub fn generate() -> Result<(), Box<dyn std::error::Error>> {
             ("suggestion", review(Change::Create)?),
             ("guideline-update", review(Change::Guideline(guideline))?),
             ("reply-unlinked", Review(state.next + 1)),
+            ("mr-comment", Review(state.next + 1)),
             ("permission", Review(state.next + 1)),
             ("waiting", Queue),
             ("waiting-narrow", Queue),
@@ -168,16 +169,68 @@ pub fn generate() -> Result<(), Box<dyn std::error::Error>> {
                 let c = state
                     .connection(gitlab)
                     .ok_or("Missing preview connection")?;
+                let sha = "a41c9e2f0b6d4c1e9a7f3b5d2c8e6a4f1b0d9c7e";
+                let mr_ref = "gitlab:mr:acme/web!312";
                 let (title, note) = (
                     "!312 Keep one connection per attempt",
                     "gitlab:note:acme/web!312:40718",
                 );
+                let diff = concat!(
+                    "@@ -38,6 +38,6 @@ fn send() {\n",
+                    " fn send(req: Request) -> Result<Response> {\n",
+                    "-    let conn = pool.get()?;\n",
+                    "     for attempt in 0..MAX_RETRIES {\n",
+                    "+        let conn = pool.connect(timeout)?;\n",
+                    "         match try_once(&conn, &req) {\n",
+                    "             Ok(resp) => return Ok(resp),\n",
+                    "             Err(err) if attempt + 1 < MAX_RETRIES => continue,\n",
+                );
+                preview.proposals.push(Proposal {
+                    id: state.next + 3,
+                    stream: checkout,
+                    change: Change::Read("change.diff".into()),
+                    status: Status::Sent,
+                    payload: serde_json::json!({
+                        "wire": {
+                            "bridge": gitlab,
+                            "request": { "kind": "change.diff", "params": { "ref": mr_ref } },
+                            "outcome": {
+                                "result": {
+                                    "head_sha": sha,
+                                    "base_sha": "0000000000000000000000000000000000000000",
+                                    "files": [{
+                                        "path": "src/checkout/retry.rs",
+                                        "old_path": null,
+                                        "status": "modified",
+                                        "diff": diff
+                                    }]
+                                }
+                            }
+                        }
+                    }),
+                    ..Default::default()
+                });
                 let comment = domain::Event {
                     id: state.next + 2,
                     connection: gitlab,
                     source: Source::GitLab,
                     data: domain::Delivery {
+                        key: note.into(),
                         title: title.into(),
+                        body: "Is it intentional that each retry opens a fresh connection instead of reusing the pooled one?".into(),
+                        target: serde_json::json!({
+                            "v1": {
+                                "id": note,
+                                "kind": "change.commented",
+                                "subject": mr_ref,
+                                "actor": { "name": "Dana Kim", "handle": "dana" },
+                                "fields": {
+                                    "head_sha": sha,
+                                    "path": "src/checkout/retry.rs",
+                                    "line": 40
+                                }
+                            }
+                        }),
                         ..Default::default()
                     },
                     ..Default::default()
@@ -192,15 +245,93 @@ pub fn generate() -> Result<(), Box<dyn std::error::Error>> {
                         title: "Reply to Dana Kim on Keep one connection per attempt".into(),
                     }),
                     target: format!(
-                        "{} · {} · {}\n{title}\n{}/web/-/merge_requests/312#note_40718\n{note}\na41c9e2f0b6d4c1e9a7f3b5d2c8e6a4f1b0d9c7e",
+                        "{} · {} · {}\n{title}\n{}/web/-/merge_requests/312#note_40718\n{note}\n{sha}",
                         c.name, c.address, c.account, c.address
                     ),
+                    payload: serde_json::json!({
+                        "binding": { "basis": { (state.next + 2).to_string(): { "head_sha": sha } } }
+                    }),
                     body: "Yes, on purpose. Two attempts that share a connection also share its timeout, which is what caused the errors at checkout.".into(),
                     note: "Not linked to this workstream.".into(),
                     events: [Some(&comment), cause].into_iter().flatten().map(|e| e.id).collect(),
                     ..Default::default()
                 });
                 preview.events.push(comment);
+            }
+            if name == "mr-comment"
+                && let Bridge(gitlab) = connection(Source::GitLab)?
+            {
+                let c = state
+                    .connection(gitlab)
+                    .ok_or("Missing preview connection")?;
+                let sha = "a41c9e2f0b6d4c1e9a7f3b5d2c8e6a4f1b0d9c7e";
+                let mr_ref = "gitlab:mr:acme/web!312";
+                let title = "!312 Keep one connection per attempt";
+                let diff = concat!(
+                    "@@ -38,6 +38,6 @@ fn send() {\n",
+                    " fn send(req: Request) -> Result<Response> {\n",
+                    "-    let deadline = Instant::now() + Duration::from_secs(5);\n",
+                    "     for attempt in 0..MAX_RETRIES {\n",
+                    "+        let deadline = Instant::now() + Duration::from_secs(5);\n",
+                    "         match try_once(&req, deadline) {\n",
+                    "             Ok(resp) => return Ok(resp),\n",
+                    "             Err(err) if attempt + 1 < MAX_RETRIES => continue,\n",
+                );
+                preview.proposals.push(Proposal {
+                    id: state.next + 3,
+                    stream: checkout,
+                    change: Change::Read("change.diff".into()),
+                    status: Status::Sent,
+                    payload: serde_json::json!({
+                        "wire": {
+                            "bridge": gitlab,
+                            "request": { "kind": "change.diff", "params": { "ref": mr_ref } },
+                            "outcome": {
+                                "result": {
+                                    "head_sha": sha,
+                                    "base_sha": "0000000000000000000000000000000000000000",
+                                    "files": [{
+                                        "path": "src/checkout/retry.rs",
+                                        "old_path": null,
+                                        "status": "modified",
+                                        "diff": diff
+                                    }]
+                                }
+                            }
+                        }
+                    }),
+                    ..Default::default()
+                });
+                let cause = state.events.iter().find(|e| e.links.contains(&checkout));
+                preview.proposals.push(Proposal {
+                    id: state.next + 1,
+                    stream: checkout,
+                    change: Change::Action("change.comment".into()),
+                    item: Some(domain::Item {
+                        connection: gitlab,
+                        id: mr_ref.into(),
+                        title: title.into(),
+                        url: format!("{}/acme/web/-/merge_requests/312", c.address),
+                    }),
+                    target: format!(
+                        "{} · {} · {}\n{title}\n{}/acme/web/-/merge_requests/312\n{mr_ref}\n{sha}",
+                        c.name, c.address, c.account, c.address
+                    ),
+                    payload: serde_json::json!({
+                        "binding": { "basis": { "item": { "head_sha": sha } } }
+                    }),
+                    body: serde_json::json!({
+                        "position": {
+                            "path": "src/checkout/retry.rs",
+                            "line": 40,
+                            "side": "new"
+                        },
+                        "text": "Good move giving each attempt its own deadline. Should we also cap total wall time across retries so a slow upstream cannot stall checkout for 15 seconds?"
+                    })
+                    .to_string(),
+                    events: cause.into_iter().map(|e| e.id).collect(),
+                    ..Default::default()
+                });
             }
             if name == "permission" {
                 preview.proposals.push(Proposal {

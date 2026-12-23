@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 mod characters;
 mod markdown;
-pub use characters::{system_fonts, visible};
+pub use characters::{separate, system_fonts, visible};
 pub use markdown::{markdown, plain_text};
 
 pub fn setup(ctx: &Context) {

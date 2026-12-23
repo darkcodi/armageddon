@@ -262,7 +262,7 @@ pub(super) fn is_right_to_left(c: char) -> bool {
 
 /// Keeps the words of Arabic and Hebrew apart from the rest. epaint would turn that around too
 /// if no font has their letters.
-pub(super) fn separate(job: &mut text::LayoutJob) {
+pub fn separate(job: &mut text::LayoutJob) {
     if !job.text.chars().any(is_right_to_left) {
         return;
     }

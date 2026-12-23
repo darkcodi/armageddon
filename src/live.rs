@@ -12,6 +12,7 @@ use std::time::Duration;
 
 mod bridge;
 mod chat;
+mod comment;
 mod events;
 mod layout;
 pub(crate) mod render;

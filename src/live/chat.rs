@@ -628,55 +628,152 @@ impl Desktop<'_> {
                 *groups.entry(id).or_default() += 1;
             }
             for r in &b.decisions {
+                let mut count = 1;
                 if let Some(id) = r.log_group {
-                    let Some(count) = groups.remove(&id) else {
+                    let Some(n) = groups.remove(&id) else {
                         continue;
                     };
-                    if count > 1 {
-                        a.note(&format!("{count} matching Splunk logs"));
-                        a.y += 8.;
-                    }
+                    count = n;
                 }
-                a.rule();
-                a.y += 7.;
-                self.evidence(a, &[r.event]);
-                a.y = markdown(&p, t, a.x + 33., a.y + 6., a.w - 55., &r.reason, 15., t.ink) + 9.;
-                for (screen, name) in r
-                    .links
-                    .iter()
-                    .map(|id| {
-                        (
-                            Chat(*id),
-                            self.s
-                                .stream(*id)
-                                .map_or("Unavailable", |s| s.name.as_str()),
-                        )
-                    })
-                    .chain(r.proposal.map(|id| (Review(id), r.propose.as_str())))
-                {
-                    let key = format!("batch-{}-{}-{screen:?}", b.id, r.event);
-                    if t.hit(a.ui, rect(a.x + 25., a.y, a.w - 25., 33.), &key) {
-                        self.v.go(screen);
-                    }
-                    icon(&p, Icon::To, pos2(a.x + 40., a.y + 16.), 16., t.orange);
-                    fit(
-                        &p,
-                        a.x + 60.,
-                        a.y + 16.,
-                        name,
-                        a.w - 68.,
-                        14.,
-                        "M",
-                        t.orange,
-                    );
-                    a.y += 34.;
-                }
-                a.y += 13.;
+                self.decision(a, b.id, r, count);
             }
             a.x = x;
             a.w = w;
+            a.y += 8.;
         }
         a.y += 10.;
+    }
+
+    /// One slim row per sorted event, like those waiting to sort: the event, and where it went.
+    /// It opens to why, and to the event itself.
+    fn decision(&mut self, a: &mut Page, batch: Id, r: &domain::Routing, count: usize) {
+        let (t, p, x, y) = (a.t, a.ui.painter().clone(), a.x, a.y);
+        let cy = y + 17.;
+        let open = self.v.expanded == Some(r.event);
+        let went: Vec<(Screen, &str)> = r
+            .links
+            .iter()
+            .map(|id| {
+                let stream = self.s.stream(*id);
+                (Chat(*id), stream.map_or("Unavailable", |s| s.name.as_str()))
+            })
+            .chain(r.proposal.map(|id| (Review(id), r.propose.as_str())))
+            .collect();
+        if t.hit(
+            a.ui,
+            rect(x, y, a.w, 34.),
+            &format!("decision-{batch}-{}", r.event),
+        ) {
+            self.v.expanded = (!open).then_some(r.event);
+        }
+        // Where it went, before the chevron. Drawn after the row, so it takes the click.
+        let to_w = (a.w * 0.34).clamp(120., 240.);
+        let to_left = a.end() - 28. - to_w;
+        if let Some(&(screen, name)) = went.first() {
+            let to = rect(to_left, y + 2., to_w, 30.);
+            let key = format!("batch-{batch}-{}-{screen:?}", r.event);
+            if t.hit(a.ui, to, &key) {
+                self.v.go(screen);
+            }
+            let name = match went.len() {
+                1 => name.to_owned(),
+                n => format!("{name}  +{}", n - 1),
+            };
+            icon(&p, Icon::To, pos2(to_left + 13., cy), 15., t.orange);
+            fit(&p, to_left + 28., cy, &name, to_w - 34., 14., "M", t.orange);
+        } else {
+            label(&p, to_left + 8., cy, "Skipped", 14., "R", t.subtle);
+        }
+        icon(
+            &p,
+            if open { Icon::Down } else { Icon::Arrow },
+            pos2(a.end() - 13., cy),
+            16.,
+            t.subtle,
+        );
+        let mut text_end = to_left - 12.;
+        if count > 1 {
+            right(&p, text_end, cy, &format!("×{count}"), 13., t.subtle);
+            text_end -= 34.;
+        }
+        match self.s.event(r.event) {
+            Some(e) => {
+                icon(
+                    &p,
+                    events::source_icon(e.source),
+                    pos2(x + 14., cy),
+                    17.,
+                    t.text,
+                );
+                let text = format!("#{}   {}", e.id, event::byline(e, &event::headline(e)));
+                fit(
+                    &p,
+                    x + 33.,
+                    cy,
+                    &text,
+                    text_end - x - 33.,
+                    14.,
+                    "M",
+                    t.muted,
+                );
+            }
+            None => {
+                let text = format!("Event #{} unavailable", r.event);
+                fit(
+                    &p,
+                    x + 33.,
+                    cy,
+                    &text,
+                    text_end - x - 33.,
+                    14.,
+                    "R",
+                    t.subtle,
+                );
+            }
+        }
+        a.y += 34.;
+        if !open {
+            return;
+        }
+        if count > 1 {
+            a.y = para(
+                &p,
+                x + 33.,
+                a.y + 5.,
+                a.w - 43.,
+                &format!("{count} matching Splunk logs"),
+                14.,
+                t.subtle,
+            );
+        }
+        if !r.reason.is_empty() {
+            a.y = markdown(&p, t, x + 33., a.y + 5., a.w - 43., &r.reason, 15., t.ink);
+        }
+        // Each place it went, when there is more than the row has room for.
+        for &(screen, name) in went.iter().filter(|_| went.len() > 1) {
+            let key = format!("batch-{batch}-{}-{screen:?}-all", r.event);
+            let row = rect(x + 25., a.y + 4., a.w - 25., 30.);
+            if t.hit(a.ui, row, &key) {
+                self.v.go(screen);
+            }
+            icon(&p, Icon::To, pos2(x + 40., row.center().y), 15., t.orange);
+            fit(
+                &p,
+                x + 60.,
+                row.center().y,
+                name,
+                a.w - 68.,
+                14.,
+                "M",
+                t.orange,
+            );
+            a.y += 32.;
+        }
+        if let Some(e) = self.s.event(r.event) {
+            events::details(a, e);
+        } else {
+            a.y += 10.;
+        }
     }
 
     pub(super) fn agents(&mut self, a: &mut Page, id: Id) {

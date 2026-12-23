@@ -498,10 +498,73 @@ fn sorting_preview_and_new_batch_follow_confirmed_state() {
     });
     h.label("The Sorting Hat");
     let labels = h.frame(vec![]);
+    assert!(labels.iter().any(|(s, _)| s.contains("Pending issue")));
+    assert!(!labels.iter().any(|(s, _)| s == "Same thread"));
+    h.label("#2   Pending issue");
+    let labels = h.frame(vec![]);
     assert!(labels.iter().any(|(s, _)| s == "Same thread"));
     h.label("1 linked   ·   0 proposed   ·   0 skipped");
     let labels = h.frame(vec![]);
     assert!(!labels.iter().any(|(s, _)| s == "Same thread"));
+}
+
+#[test]
+fn sorted_events_are_slim_rows_that_lead_where_they_went() {
+    let mut s = state();
+    let mut b = domain::Batch {
+        id: 8,
+        ..Default::default()
+    };
+    for id in 2..5 {
+        s.events.push(domain::Event {
+            id,
+            data: Delivery {
+                title: format!("Sorted {id}"),
+                body: format!("Body {id}"),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        b.decisions.push(domain::Routing {
+            event: id,
+            links: if id == 4 { vec![] } else { vec![5] },
+            reason: format!("Reason {id}"),
+            ..Default::default()
+        });
+    }
+    s.batches.push(b);
+    let mut h = Harness::new(s);
+    h.label("The Sorting Hat");
+    let labels = h.frame(vec![]);
+    let at = |labels: &[(String, Pos2)], name: &str| {
+        labels
+            .iter()
+            .find(|(s, _)| s == name)
+            .map(|(_, p)| *p)
+            .unwrap_or_else(|| panic!("missing {name} in {labels:?}"))
+    };
+    let rows: Vec<Pos2> = (2..5)
+        .map(|id| at(&labels, &format!("#{id}   Sorted {id}")))
+        .collect();
+    // One line each, with nothing between them until a row is opened.
+    assert!(
+        rows.windows(2).all(|w| (w[1].y - w[0].y - 34.).abs() < 0.5),
+        "{rows:?}"
+    );
+    assert!(
+        !labels
+            .iter()
+            .any(|(s, _)| s.starts_with("Reason") || s.contains("Body"))
+    );
+    assert!(labels.iter().any(|(s, _)| s == "Skipped"));
+    let to = labels
+        .iter()
+        .filter(|(_, p)| (p.y - rows[0].y).abs() < 0.5)
+        .find(|(s, _)| s != "#2   Sorted 2")
+        .map(|(_, p)| *p)
+        .unwrap_or_else(|| panic!("no destination beside the row in {labels:?}"));
+    h.click(to);
+    assert_eq!(h.live.screen, Chat(5));
 }
 
 #[test]
@@ -820,7 +883,7 @@ fn hat_shows_one_splunk_representative_and_keeps_other_rows() {
     let mut h = Harness::new(s);
     h.label("The Sorting Hat");
     let labels = h.frame(vec![]);
-    assert!(labels.iter().any(|(s, _)| s == "3 matching Splunk logs"));
+    assert!(labels.iter().any(|(s, _)| s == "×3"));
     assert!(labels.iter().any(|(s, _)| s.contains("Sample 10")));
     assert_eq!(
         labels.iter().filter(|(s, _)| s.contains("Sample ")).count(),

@@ -939,19 +939,25 @@ impl Desktop<'_> {
             );
             a.y += 34.;
             if selected {
-                let text = format!(
-                    "{}  ·  {}\n{}",
-                    timestamp(e.received),
-                    event::place(e),
-                    e.data.body
-                );
-                a.y = para(&p, a.x + 33., a.y + 5., a.w - 43., &text, 14., a.t.muted) + 12.;
-                if !e.data.url.is_empty() {
-                    source_link(a, a.x + 33., a.y, a.w - 43., &e.data.url);
-                    a.y += 43.;
-                }
+                details(a, e);
             }
         }
+    }
+}
+
+/// What an event row opens to: when and where, what it said, and its source.
+pub(super) fn details(a: &mut Page, e: &Event) {
+    let text = format!(
+        "{}  ·  {}\n{}",
+        timestamp(e.received),
+        event::place(e),
+        e.data.body
+    );
+    let p = a.ui.painter().clone();
+    a.y = para(&p, a.x + 33., a.y + 5., a.w - 43., &text, 14., a.t.muted) + 12.;
+    if !e.data.url.is_empty() {
+        source_link(a, a.x + 33., a.y, a.w - 43., &e.data.url);
+        a.y += 43.;
     }
 }
 

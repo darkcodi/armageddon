@@ -117,6 +117,8 @@ fn sorting_hat_batch_reason_and_subagent_results_render_markdown() {
     });
     let mut h = Harness::new(s);
     h.live.go(Chat(0));
+    // A sorted event is one slim row; it opens to why.
+    h.live.expanded = Some(2);
     let hat_galleys = galleys(&mut h);
     assert!(has_section(&hat_galleys, |txt, fmt| {
         txt == "Investigate" && fmt.font_id.family == FontFamily::Name("B".into())

@@ -223,9 +223,24 @@ fn a_turn_that_posted_drafts_says_below_them_why_it_failed() {
             fail(&mut s, turn);
             let texts = chat(&s, 5, size);
             let y = texts.assert_in_its_row("Failed", WHY);
-            let card = texts.0.iter().rfind(|(t, _)| t == "Approve");
-            assert_eq!(card.is_some(), drafts > 0, "{texts:?}");
-            assert!(card.is_none_or(|(_, at)| at.y < y), "{texts:?}");
+            if drafts == 0 {
+                assert!(!texts.0.iter().any(|(t, _)| t == "Approve"), "{texts:?}");
+            } else if drafts == 1 {
+                let (_, at) = texts
+                    .0
+                    .iter()
+                    .find(|(t, _)| t == "Approve")
+                    .unwrap_or_else(|| panic!("missing Approve: {texts:?}"));
+                assert!(at.y > y, "{texts:?}");
+            } else {
+                let heading = format!("{drafts} approvals waiting");
+                let (_, at) = texts
+                    .0
+                    .iter()
+                    .find(|(t, _)| t == &heading)
+                    .unwrap_or_else(|| panic!("missing {heading}: {texts:?}"));
+                assert!(at.y > y, "{texts:?}");
+            }
         }
     }
 }
@@ -307,7 +322,12 @@ fn an_open_page_gets_a_banner_when_newer_things_push_the_failed_row_away() {
     // They come in below it in a chat and above it among agents.
     for (screen, older) in [(Chat(5), 900.), (Agents(5), -900.)] {
         let add = |s: &mut State| match screen {
-            Chat(_) => draft(s, 5),
+            Chat(_) => say(
+                s,
+                5,
+                "Lead",
+                "The retry loop never backs off, so a slow database gets more load.",
+            ),
             _ => _ = start(s, 5, "Subagent"),
         };
         let mut s = state();
@@ -344,8 +364,13 @@ fn an_open_page_gets_a_banner_when_newer_things_push_the_failed_row_away() {
 fn someone_reading_further_up_learns_of_a_failure() {
     let mut s = state();
     let turn = start(&mut s, 5, "Lead");
-    for _ in 0..6 {
-        draft(&mut s, 5);
+    for _ in 0..12 {
+        say(
+            &mut s,
+            5,
+            "Lead",
+            "The retry loop never backs off, so a slow database gets more load.",
+        );
     }
     let mut h = Harness::new(s);
     open(&mut h, Chat(5));

@@ -1,6 +1,7 @@
 use super::*;
 use domain::{Delivery, Message, Workspace};
 
+mod approvals;
 mod away;
 mod characters;
 mod events;

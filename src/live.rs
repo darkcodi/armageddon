@@ -110,6 +110,12 @@ pub struct Live {
     batches: BTreeSet<Id>,
     latest_batch: Option<Id>,
     tasks: BTreeSet<Id>,
+    /// Chats whose pinned approval tray is collapsed into a single header bar.
+    tray_collapsed: BTreeSet<Id>,
+    /// Explicit expand/collapse state for individual pinned approval cards.
+    pinned_cards: BTreeMap<Id, bool>,
+    /// Last measured height of the pinned approval tray per chat.
+    tray_heights: BTreeMap<Id, f32>,
     /// How each answer to a lookup begins. While all of it is open, whether its chat was at its
     /// end before.
     answers: BTreeMap<Id, (String, Option<bool>)>,
@@ -162,6 +168,9 @@ impl Live {
             batches: BTreeSet::new(),
             latest_batch: None,
             tasks: BTreeSet::new(),
+            tray_collapsed: BTreeSet::new(),
+            pinned_cards: BTreeMap::new(),
+            tray_heights: BTreeMap::new(),
             answers: BTreeMap::new(),
             closed: None,
             at_end: false,
@@ -362,8 +371,51 @@ impl Desktop<'_> {
         let x = (w + side - width) / 2.;
         let chat =
             matches!(screen, Chat(id) if id == 0 || self.s.stream(id).is_some_and(|s| !s.archived));
-        let end = if chat { h - 140. } else { h };
-        let viewport = rect(side + 1., top, w - side - 1., end - top);
+        let composer_top = h - 128.;
+        let max_tray = ((composer_top - top - 120.).max(120.)).min((composer_top - top) * 0.58);
+        let pinned_count = if chat && let Chat(id) = screen {
+            self.s
+                .proposals
+                .iter()
+                .filter(|q| q.stream == id && q.waiting())
+                .count()
+        } else {
+            0
+        };
+        let (end, tray_rect) = if chat
+            && pinned_count > 0
+            && let Chat(id) = screen
+        {
+            let collapsed = self.v.tray_collapsed.contains(&id);
+            let tray_h = if collapsed {
+                40.
+            } else {
+                let estimate = if pinned_count == 1 {
+                    260.
+                } else {
+                    39. + pinned_count as f32 * 52. + 18.
+                };
+                self.v
+                    .tray_heights
+                    .get(&id)
+                    .copied()
+                    .unwrap_or(estimate)
+                    .min(max_tray)
+            };
+            let tray_bottom = composer_top - 10.;
+            let tray_top = (tray_bottom - tray_h).max(top + 80.);
+            let end = (tray_top - 8.).max(top + 80.);
+            (
+                end,
+                Some(rect(x, tray_top, width, (tray_bottom - tray_top).max(40.))),
+            )
+        } else {
+            if chat && let Chat(id) = screen {
+                self.v.tray_heights.remove(&id);
+            }
+            (if chat { h - 140. } else { h }, None)
+        };
+        let viewport = rect(side + 1., top, w - side - 1., (end - top).max(1.));
         let mut child = ui.new_child(UiBuilder::new().max_rect(viewport).id_salt(screen));
         child.set_clip_rect(viewport);
         let scroll = ScrollArea::vertical()
@@ -426,13 +478,16 @@ impl Desktop<'_> {
             && self.v.screen == screen
             && let Chat(id) = screen
         {
+            if let Some(r) = tray_rect {
+                self.approval_tray(ui, &t, id, r, max_tray);
+            }
             self.composer(
                 &mut Page {
                     ui,
                     t: &t,
                     x,
                     w: width,
-                    y: end + 12.,
+                    y: composer_top,
                 },
                 id,
             );

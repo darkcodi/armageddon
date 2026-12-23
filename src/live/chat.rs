@@ -11,6 +11,133 @@ fn draft<'a>(v: &'a mut Live, s: &State, id: Id) -> &'a mut Composer {
 }
 
 impl Desktop<'_> {
+    pub(super) fn approval_tray(
+        &mut self,
+        ui: &mut Ui,
+        t: &Theme,
+        stream: Id,
+        r: Rect,
+        max_h: f32,
+    ) {
+        let waiting: Vec<&Proposal> = self
+            .s
+            .proposals
+            .iter()
+            .filter(|q| q.stream == stream && q.waiting())
+            .collect();
+        if waiting.is_empty() {
+            self.v.tray_heights.remove(&stream);
+            return;
+        }
+        let collapsed = self.v.tray_collapsed.contains(&stream);
+        let p = ui.painter().clone();
+        p.rect(r, 14, t.side, (1., t.line), StrokeKind::Inside);
+
+        let header_h = if collapsed { r.height() } else { 38. };
+        let header = rect(r.left() + 3., r.top() + 3., r.width() - 6., header_h - 6.);
+        let cy = r.top() + header_h / 2.;
+        if t.hit(ui, header, &format!("tray-toggle-{stream}")) {
+            if collapsed {
+                self.v.tray_collapsed.remove(&stream);
+            } else {
+                self.v.tray_collapsed.insert(stream);
+            }
+            ui.ctx().request_repaint();
+        }
+        p.circle_filled(pos2(r.left() + 18., cy), 3.5, t.orange);
+        let heading = if waiting.len() == 1 {
+            if collapsed {
+                format!("1 approval waiting  ·  {}", review::title(waiting[0]))
+            } else {
+                "1 approval waiting".to_owned()
+            }
+        } else {
+            format!("{} approvals waiting", waiting.len())
+        };
+        fit(
+            &p,
+            r.left() + 30.,
+            cy,
+            &heading,
+            r.width() - 108.,
+            14.,
+            "M",
+            t.text,
+        );
+        right(
+            &p,
+            r.right() - 34.,
+            cy,
+            if collapsed { "Show" } else { "Hide" },
+            13.,
+            t.muted,
+        );
+        icon(
+            &p,
+            if collapsed { Icon::Up } else { Icon::Down },
+            pos2(r.right() - 18., cy),
+            15.,
+            t.subtle,
+        );
+
+        if collapsed {
+            self.v.tray_heights.insert(stream, 40.);
+            return;
+        }
+
+        t.rule(&p, r.left() + 1., r.top() + header_h, r.width() - 2.);
+        let body = rect(
+            r.left() + 1.,
+            r.top() + header_h + 1.,
+            r.width() - 2.,
+            (r.height() - header_h - 2.).max(1.),
+        );
+        let mut child = ui.new_child(
+            UiBuilder::new()
+                .max_rect(body)
+                .id_salt(("approval-tray", stream)),
+        );
+        child.set_clip_rect(body);
+        let content_h = ScrollArea::vertical()
+            .id_salt(("approval-tray-scroll", stream))
+            .auto_shrink([false, false])
+            .show(&mut child, |ui| {
+                let origin = ui.max_rect().top();
+                let mut page = Page {
+                    ui,
+                    t,
+                    x: r.left() + 10.,
+                    w: r.width() - 20.,
+                    y: origin + 10.,
+                };
+                let count = waiting.len();
+                for q in waiting {
+                    let open = self.v.edits.contains_key(&q.id)
+                        || self
+                            .v
+                            .pinned_cards
+                            .get(&q.id)
+                            .copied()
+                            .unwrap_or(count == 1);
+                    if open {
+                        self.pinned_card(&mut page, q);
+                    } else {
+                        self.collapsed_card(&mut page, q);
+                    }
+                }
+                let height = (page.y - origin).max(1.);
+                page.ui.set_min_height(height);
+                height
+            })
+            .inner;
+
+        let desired = (header_h + 2. + content_h).min(max_h);
+        self.v.tray_heights.insert(stream, desired);
+        if (desired - r.height()).abs() > 0.5 {
+            ui.ctx().request_repaint();
+        }
+    }
+
     pub(super) fn composer(&mut self, a: &mut Page, id: Id) {
         let (x, y, w, t) = (a.x, a.y, a.w, a.t);
         let p = a.ui.painter().clone();
@@ -315,6 +442,11 @@ impl Desktop<'_> {
         let (x, w, y, t, p) = (a.x, a.w, a.y, a.t, a.ui.painter().clone());
         if let Some(id) = m.proposal {
             if let Some(q) = self.s.proposal(id) {
+                let active_chat =
+                    m.stream == 0 || self.s.stream(m.stream).is_some_and(|s| !s.archived);
+                if active_chat && q.waiting() {
+                    return;
+                }
                 a.x += 45.;
                 a.w -= 45.;
                 self.card(a, q);

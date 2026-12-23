@@ -21,7 +21,7 @@ pub(super) fn operation(kind: &str) -> &str {
     }
 }
 
-fn title(q: &Proposal) -> &str {
+pub(super) fn title(q: &Proposal) -> &str {
     match &q.change {
         Change::Create if q.status == Status::Approved => "Workstream proposal",
         Change::Create => "Create workstream",
@@ -289,14 +289,19 @@ impl Desktop<'_> {
         self.card(a, q);
     }
 
-    fn merge_picker(&mut self, b: &mut Page, q: &Proposal) {
+    fn merge_picker(&mut self, b: &mut Page, q: &Proposal, pinned: bool) {
         let t = b.t;
         let left = b.x + measure(b.ui.painter(), "Reject", 14., "M") + 18.;
         let r = rect(left, b.y, 132., BTN_MD);
         let response =
             b.ui.interact(r, b.ui.scope_id().with("merge"), Sense::click())
                 .on_hover_cursor(CursorIcon::PointingHand);
-        let popup = Popup::from_toggle_button_response(&response).align(RectAlign::BOTTOM_START);
+        let align = if pinned {
+            RectAlign::TOP_START
+        } else {
+            RectAlign::BOTTOM_START
+        };
+        let popup = Popup::from_toggle_button_response(&response).align(align);
         let p = b.ui.painter();
         if response.hovered() || response.has_focus() || popup.is_open() {
             p.rect_filled(r, RADIUS_MD, t.hover);
@@ -364,7 +369,53 @@ impl Desktop<'_> {
         });
     }
 
+    pub(super) fn collapsed_card(&mut self, a: &mut Page, q: &Proposal) {
+        let (x, y, w, t, p) = (a.x, a.y, a.w, a.t, a.ui.painter().clone());
+        let r = rect(x, y, w, 44.);
+        p.rect(r, 12, t.pop, (1., t.line), StrokeKind::Inside);
+        let ui = a.ui.new_child(UiBuilder::new().max_rect(r).id_salt((
+            "proposal-collapsed",
+            q.id,
+            q.revision,
+        )));
+        if t.hit(&ui, r.shrink(2.), "expand") {
+            self.v.pinned_cards.insert(q.id, true);
+            ui.ctx().request_repaint();
+        }
+        let cy = r.center().y;
+        icon(&p, self.glyph(q), pos2(x + 22., cy), 18., t.text);
+        let (mut state, color) = status(q, t);
+        let remaining;
+        if let Status::Countdown(at) = q.status {
+            remaining = format!("Sending in {}s", (at - domain::now()).max(0));
+            state = &remaining;
+            ui.ctx().request_repaint_after(Duration::from_millis(500));
+        }
+        let status_w = measure(&p, state, 13., "R");
+        fit(
+            &p,
+            x + 42.,
+            cy,
+            title(q),
+            (w - 92. - status_w).max(40.),
+            15.,
+            "M",
+            t.text,
+        );
+        right(&p, r.right() - 34., cy, state, 13., color);
+        icon(&p, Icon::Arrow, pos2(r.right() - 18., cy), 15., t.subtle);
+        a.y = r.bottom() + 8.;
+    }
+
+    pub(super) fn pinned_card(&mut self, a: &mut Page, q: &Proposal) {
+        self.card_with_mode(a, q, true);
+    }
+
     pub(super) fn card(&mut self, a: &mut Page, q: &Proposal) {
+        self.card_with_mode(a, q, false);
+    }
+
+    fn card_with_mode(&mut self, a: &mut Page, q: &Proposal, pinned: bool) {
         // Each card has an independent scope. A new version invalidates the
         // previous version's button IDs even when the pointer is held down.
         let (x, y, w, t, p) = (a.x, a.y, a.w, a.t, a.ui.painter().clone());
@@ -381,13 +432,21 @@ impl Desktop<'_> {
             y: y + 18.,
             t,
         };
+        let collapsible = pinned && !self.v.edits.contains_key(&q.id);
+        if collapsible {
+            let header = rect(b.x - 8., b.y - 2., b.w + 16., 34.);
+            if t.hit(b.ui, header, "collapse") {
+                self.v.pinned_cards.insert(q.id, false);
+                b.ui.ctx().request_repaint();
+            }
+        }
         icon(&p, self.glyph(q), pos2(b.x + 11., b.y + 15.), 22., t.text);
         fit(
             &p,
             b.x + 34.,
             b.y + 15.,
             title(q),
-            b.w - 185.,
+            b.w - if collapsible { 209. } else { 185. },
             16.,
             "B",
             t.text,
@@ -399,7 +458,11 @@ impl Desktop<'_> {
             state = &remaining;
             b.ui.ctx().request_repaint_after(Duration::from_millis(500));
         }
-        right(&p, b.end(), b.y + 15., state, 14., color);
+        let status_end = if collapsible { b.end() - 24. } else { b.end() };
+        right(&p, status_end, b.y + 15., state, 14., color);
+        if collapsible {
+            icon(&p, Icon::Down, pos2(b.end() - 8., b.y + 15.), 15., t.subtle);
+        }
         b.y += 40.;
         let exact = match &q.change {
             // What only one bridge can do takes JSON.
@@ -528,7 +591,7 @@ impl Desktop<'_> {
                     (self.send)(decide(false));
                 }
                 if q.change == Change::Create && self.s.streams.iter().any(|s| !s.archived) {
-                    self.merge_picker(&mut b, q);
+                    self.merge_picker(&mut b, q, pinned);
                 }
                 if matches!(q.status, Status::Countdown(_)) {
                     if b.action("Hold for review", None, ButtonStyle::Secondary) {

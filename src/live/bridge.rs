@@ -1,7 +1,8 @@
 use super::*;
 mod builtin;
+mod coverage;
 mod protocol;
-use crate::scans::{Health, Window};
+use crate::scans::Window;
 use zeroize::Zeroizing;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -396,92 +397,6 @@ impl Desktop<'_> {
                 self.v.bridge.disconnect = true;
             }
             a.y += 48.;
-        }
-    }
-
-    fn coverage(&mut self, a: &mut Page, c: &Connection) {
-        let (p, t) = (a.ui.painter().clone(), a.t);
-        if a.action(
-            "Scan now",
-            "scan",
-            if c.enabled && c.status != "Scanning…" && c.wire.as_ref().is_none_or(|w| w.online) {
-                "outline"
-            } else {
-                "off"
-            },
-        ) {
-            (self.send)(Command::Scan(c.id));
-        }
-        a.subhead("Scan coverage");
-        let scan = if c.last_scan == 0 {
-            "No recent scan".into()
-        } else {
-            timestamp(c.last_scan)
-        };
-        a.note(&format!("{scan}   ·   Every {} min", c.interval));
-        a.y += 12.;
-        a.note(&c.status);
-        if !c.account.is_empty() {
-            a.y += 8.;
-            a.note(&format!("Account   {}", c.account));
-        }
-        a.y += 22.;
-        let now = domain::now();
-        for (scope, watch) in &c.watches {
-            let health = c.watch_health(scope, watch, now);
-            let (status, color) = match health {
-                _ if !c.enabled => ("Paused", t.muted),
-                Health::Broken => ("Three consecutive failures", t.orange),
-                Health::Stale => ("Behind schedule", t.orange),
-                _ if watch.incomplete() => ("Incomplete", t.orange),
-                _ if watch.covered.is_empty() => ("Awaiting coverage", t.muted),
-                _ => ("Up to date", t.green),
-            };
-            a.rule();
-            fit(&p, a.x, a.y + 23., scope, a.w - 212., 15., "M", t.text);
-            right(&p, a.end(), a.y + 23., status, 14., color);
-            a.y += 41.;
-            for &w in &watch.covered {
-                a.note(&format!("Covered   {}", scan_range(w)));
-                a.y += 6.;
-            }
-            // The normal delay until the next scheduled scan isn't a gap.
-            let until = if c.enabled && health != Health::Fresh {
-                now
-            } else {
-                watch.covered.last().map_or(0, |w| w.to)
-            };
-            for gap in watch.gaps(until) {
-                a.note(&format!("Gap   {}", scan_range(gap)));
-                a.y += 6.;
-            }
-            a.y += 12.;
-        }
-        a.subhead("Recent scans");
-        if c.coverage.is_empty() {
-            a.note("No scan history yet.");
-        }
-        for r in c.coverage.iter().rev().take(self.v.limit) {
-            a.rule();
-            fit(&p, a.x, a.y + 24., &r.scope, a.w - 185., 15., "M", t.text);
-            right(&p, a.end(), a.y + 24., &timestamp(r.at), 13., t.muted);
-            let (state, color) = if let Some(error) = &r.error {
-                let status = if r.partial { "Partial" } else { "Failed" };
-                (format!("{status}   ·   {error}"), t.orange)
-            } else {
-                (format!("Complete   ·   {} events", r.count), t.green)
-            };
-            a.y = para(&p, a.x, a.y + 41., a.w, &state, 14., color) + 6.;
-            if let Some(w) = r.window {
-                a.note(&scan_range(w));
-            }
-            a.y += 10.;
-        }
-        if c.coverage.len() > self.v.limit {
-            if a.action("Earlier scans", "down", "outline") {
-                self.v.limit += 100;
-            }
-            a.y += 43.;
         }
     }
 

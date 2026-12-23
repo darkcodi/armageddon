@@ -796,16 +796,10 @@ fn coverage_distinguishes_a_stale_watch_from_historical_failures() {
     assert!(labels.iter().any(|(s, _)| s == "Behind schedule"));
     h.label("Log feed");
     let labels = h.frame(vec![]);
-    assert!(
-        labels
-            .iter()
-            .any(|(s, _)| s.starts_with("Covered") && s.ends_with("UTC"))
-    );
-    assert!(
-        labels
-            .iter()
-            .any(|(s, _)| s.starts_with("Gap") && s.ends_with("UTC"))
-    );
+    assert!(labels.iter().any(|(s, _)| s == "Last 24 hours"));
+    assert!(labels.iter().any(|(s, _)| s == "24h ago"));
+    assert!(labels.iter().any(|(s, _)| s == "Now"));
+    assert!(labels.iter().any(|(s, _)| s == "Last scan partial"));
     let c = h.state.connections.iter_mut().find(|c| c.id == 6).unwrap();
     let now = domain::now();
     let window = c.scan_windows(now)[0].1;
@@ -831,7 +825,8 @@ fn coverage_distinguishes_a_stale_watch_from_historical_failures() {
             .iter()
             .any(|(s, _)| s.starts_with("Failed") && s.contains("Timeout"))
     );
-    assert!(!labels.iter().any(|(s, _)| s.starts_with("Gap")));
+    assert!(labels.iter().any(|(s, _)| s == "Last scan complete"));
+    assert!(!labels.iter().any(|(s, _)| s == "Behind schedule"));
 }
 
 #[test]
@@ -887,14 +882,17 @@ fn bridge_coverage_shows_up_to_date_when_complete_report_arrives_after_window_en
     h.frame(vec![]);
     h.label("GitLab");
     let labels = h.frame(vec![]);
-    assert!(labels.iter().any(|(s, _)| s == "Up to date"), "{labels:?}");
+    assert!(
+        labels.iter().any(|(s, _)| s == "Last scan complete"),
+        "{labels:?}"
+    );
     assert!(!labels.iter().any(|(s, _)| s == "Incomplete"), "{labels:?}");
     assert!(
-        !labels.iter().any(|(s, _)| s.starts_with("Gap")),
+        !labels.iter().any(|(s, _)| s == "Last scan partial"),
         "{labels:?}"
     );
 
-    // A partial report shows Incomplete until a later complete report arrives.
+    // A partial report shows Last scan partial until a later complete report arrives.
     let c = h.state.connections.iter_mut().find(|c| c.id == 6).unwrap();
     c.record_scans(
         vec![domain::Coverage {
@@ -911,7 +909,10 @@ fn bridge_coverage_shows_up_to_date_when_complete_report_arrives_after_window_en
         now,
     );
     let labels = h.frame(vec![]);
-    assert!(labels.iter().any(|(s, _)| s == "Incomplete"), "{labels:?}");
+    assert!(
+        labels.iter().any(|(s, _)| s == "Last scan partial"),
+        "{labels:?}"
+    );
 
     let c = h.state.connections.iter_mut().find(|c| c.id == 6).unwrap();
     c.record_scans(
@@ -927,7 +928,14 @@ fn bridge_coverage_shows_up_to_date_when_complete_report_arrives_after_window_en
         now + 1,
     );
     let labels = h.frame(vec![]);
-    assert!(labels.iter().any(|(s, _)| s == "Up to date"), "{labels:?}");
+    assert!(
+        labels.iter().any(|(s, _)| s == "Last scan complete"),
+        "{labels:?}"
+    );
+    assert!(
+        !labels.iter().any(|(s, _)| s == "Last scan partial"),
+        "{labels:?}"
+    );
     assert!(!labels.iter().any(|(s, _)| s == "Incomplete"), "{labels:?}");
 }
 

@@ -125,9 +125,35 @@ fn only_explicit_resume_moves_the_history_cutoff() {
         vec![report(win(2 * DAY - 60, 2 * DAY), 2 * DAY, "")],
         2 * DAY,
     );
+    // Paused for a day: the gap is caught up and sorted like normal intake.
     c.prepare_scans(3 * DAY, true);
-    assert!(c.is_history(&d));
+    assert!(!c.is_history(&d));
     assert_eq!(c.scan_windows(3 * DAY)[0].1.from, 2 * DAY - 60);
+    d.at = 2 * DAY - 1;
+    assert!(c.is_history(&d));
+}
+
+#[test]
+fn resume_sorts_everything_from_the_paused_gap_however_long() {
+    let mut c = fixture(DAY);
+    c.record_scans(vec![report(win(DAY - 60, DAY), DAY, "")], DAY);
+    let night = |at| Delivery {
+        scope: "C1".into(),
+        at,
+        ..Default::default()
+    };
+    // Paused in the evening, resumed ten hours later.
+    let morning = DAY + 10 * 3600;
+    c.prepare_scans(morning, true);
+    assert!(!c.is_history(&night(DAY + 3600)));
+    assert!(c.is_history(&night(DAY - 1)));
+    // Paused again for three weeks: all of it is still sorted.
+    let later = morning + 21 * DAY;
+    c.prepare_scans(later, true);
+    assert!(!c.is_history(&night(DAY + 3600)));
+    assert!(!c.is_history(&night(later - 1)));
+    assert!(c.is_history(&night(DAY - 1)));
+    assert_eq!(c.watches["C1"].health(1, later + 180), Health::Fresh);
 }
 
 #[test]
@@ -404,6 +430,7 @@ fn bridge_prepare_scans_repairs_persisted_buggy_watches_without_hiding_real_gaps
     let make = |start, covered, backfill_from, retry| Watch {
         start,
         watched_since: 1000,
+        resumed: 0,
         covered,
         next_due: 2002,
         failures: 0,

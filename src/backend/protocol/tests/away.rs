@@ -1008,3 +1008,22 @@ fn a_cited_pipeline_without_a_merge_request_needs_no_bridge() {
         assert_eq!(approved, sent, "{subject}: {}", app.state.notice);
     }
 }
+
+#[test]
+fn what_a_resumed_bridge_catches_up_on_goes_to_the_sorting_hat() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = watching(dir.path());
+    let id = s.connections[0].id;
+    // Paused overnight, resumed in the morning.
+    s.command(Command::Enable(id, false)).unwrap();
+    s.command(Command::Enable(id, true)).unwrap();
+    greet(
+        &mut s,
+        &signed_in(&[room("one", "One"), room("two", "Two")]),
+    );
+    // The bridge backfills the paused gap.
+    deliver(&mut s, 2, "two", now() - 600);
+    let caught_up = s.events.last().unwrap();
+    assert_eq!(caught_up.data.key, "echo:msg:2");
+    assert!(caught_up.pending, "the Sorting Hat sees it");
+}

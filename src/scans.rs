@@ -29,7 +29,11 @@ pub enum Health {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Watch {
     start: Time,
+    // Events from before this are history and skip the Sorting Hat.
     watched_since: Time,
+    // A resumed watch gets a fresh grace period before it counts as behind.
+    #[serde(default)]
+    resumed: Time,
     pub covered: Vec<Window>,
     pub next_due: Time,
     failures: u8,
@@ -67,6 +71,7 @@ impl Watch {
         let mut watch = Self {
             start,
             watched_since: first,
+            resumed: 0,
             covered: vec![],
             next_due: 0,
             failures: 0,
@@ -124,7 +129,8 @@ impl Watch {
         let base = self
             .covered
             .last()
-            .map_or(self.watched_since, |w| w.to.max(self.watched_since));
+            .map_or(self.watched_since, |w| w.to.max(self.watched_since))
+            .max(self.resumed);
         if self.failures >= 3 {
             Health::Broken
         } else if at > base.saturating_add(i64::from(interval) * 180) {
@@ -354,9 +360,13 @@ impl Connection {
                 }
                 if resumed {
                     if watch.covered.is_empty() && !watch.incomplete() && !watch.failed() {
+                        // Never scanned: whatever the first scan finds is history.
                         watch = Watch::new(self, scope, at);
+                        watch.watched_since = at;
                     }
-                    watch.watched_since = at;
+                    // Otherwise the cutoff stays: everything the bridge catches up on from the
+                    // paused gap, however long, is sorted like normal intake.
+                    watch.resumed = at;
                 }
                 (scope.to_owned(), watch)
             })

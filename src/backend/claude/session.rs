@@ -338,6 +338,7 @@ async fn once(
         &spec.active_mcps,
     ));
     let host = host::Host::new(client.clone(), input, task, &spec)?;
+    let tool_labels = host.tool_labels();
     let facts = RunFacts {
         session: spec.id.clone(),
         kind,
@@ -378,7 +379,17 @@ async fn once(
     parent.set(handle.pid().ok_or("No Claude process")?);
     // This fails only when Claude Code has ended by now. Its events still say why.
     let _ = handle.send(data).await;
-    let outcome = drive(client, input, &facts, &effective, &mut handle, cancel, id).await;
+    let outcome = drive(
+        client,
+        input,
+        &facts,
+        &effective,
+        &tool_labels,
+        &mut handle,
+        cancel,
+        id,
+    )
+    .await;
     if outcome.is_ok() {
         let _ = handle.close_input().await;
     } else {
@@ -404,11 +415,33 @@ async fn once(
     }
     Ok(turn)
 }
+fn display_tool_name(
+    name: &str,
+    tool_labels: &HashMap<String, String>,
+    active_mcps: &[String],
+) -> String {
+    if let Some(label) = tool_labels.get(name) {
+        return label.clone();
+    }
+    if let Some((wire_server, tool)) = name
+        .strip_prefix("mcp__")
+        .and_then(|rest| rest.split_once("__"))
+        && !tool.is_empty()
+        && wire_server != agent::model::MCP_SERVER
+        && let Some(configured) = active_mcps
+            .iter()
+            .find(|s| agent::claude::user_mcp::mcp_server_matches(s, wire_server))
+    {
+        return format!("{configured}: {tool}");
+    }
+    crate::domain::tool_label(name).into_owned()
+}
 async fn drive(
     client: &Client,
     input: &AgentInput,
     facts: &RunFacts,
     effective: &agent::EffectiveTools,
+    tool_labels: &HashMap<String, String>,
     handle: &mut agent::SessionHandle,
     cancel: &AtomicBool,
     id: uuid::Uuid,
@@ -537,12 +570,10 @@ async fn drive(
                 } else {
                     let (tx, rx) = oneshot::channel();
                     let body = serde_json::to_string_pretty(&req.input).map_err(err)?;
+                    let tool = display_tool_name(&req.tool_name, tool_labels, &facts.active_mcps);
                     client
                         .tx
-                        .try_send(Update::Claude(
-                            client.id,
-                            Request::Permit(req.tool_name, body, tx),
-                        ))
+                        .try_send(Update::Claude(client.id, Request::Permit(tool, body, tx)))
                         .map_err(|_| "Permission queue full")?;
                     pending.insert(req.request_id, rx);
                     progress("Waiting for permission".into());
@@ -557,7 +588,10 @@ async fn drive(
             AgentEvent::Text { text: block } => {
                 text = block;
             }
-            AgentEvent::ToolCall { name, .. } => progress(format!("Using {name}")),
+            AgentEvent::ToolCall { name, .. } => {
+                let label = display_tool_name(&name, tool_labels, &facts.active_mcps);
+                progress(format!("Using {label}"));
+            }
             AgentEvent::Compacted { .. } => progress("Context compacted".into()),
             AgentEvent::Result(r) => {
                 if r.is_error
@@ -713,5 +747,49 @@ mod tests {
             assert_eq!(tools.builtin_mode(tool), ToolMode::Off);
             assert!(disabled.contains(&BuiltinTool::from_configurable(tool)));
         }
+    }
+
+    #[test]
+    fn display_tool_name_uses_bridge_labels_and_configured_mcp_names() {
+        let mut labels = HashMap::new();
+        labels.insert(
+            "mcp__armageddon__bridge_propose__connection_1__message_reply".into(),
+            "propose message.reply (Team Slack)".into(),
+        );
+        labels.insert(
+            "mcp__armageddon__bridge_read__connection_2__change_diff".into(),
+            "read change.diff (GitLab)".into(),
+        );
+        let active_mcps = vec!["linear-work".into(), "acme.docs".into()];
+
+        assert_eq!(
+            display_tool_name(
+                "mcp__armageddon__bridge_propose__connection_1__message_reply",
+                &labels,
+                &active_mcps
+            ),
+            "propose message.reply (Team Slack)"
+        );
+        assert_eq!(
+            display_tool_name(
+                "mcp__armageddon__bridge_read__connection_2__change_diff",
+                &labels,
+                &active_mcps
+            ),
+            "read change.diff (GitLab)"
+        );
+        assert_eq!(
+            display_tool_name("mcp__armageddon__propose_action", &labels, &active_mcps),
+            "propose_action"
+        );
+        assert_eq!(
+            display_tool_name("mcp__linear-work__list_issues", &labels, &active_mcps),
+            "linear-work: list_issues"
+        );
+        assert_eq!(
+            display_tool_name("mcp__acme_docs__search", &labels, &active_mcps),
+            "acme.docs: search"
+        );
+        assert_eq!(display_tool_name("Bash", &labels, &active_mcps), "Bash");
     }
 }

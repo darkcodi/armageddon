@@ -161,6 +161,30 @@ impl Host {
             done: Default::default(),
         })
     }
+    /// Display labels for synthesized dynamic bridge tools, keyed by full Claude wire name.
+    pub(super) fn tool_labels(&self) -> HashMap<String, String> {
+        let mut labels = HashMap::with_capacity(self.tools.len());
+        for spec in &self.tools {
+            let conn = self
+                .sources
+                .iter()
+                .find(|c| bridge(c.id) == spec.bridge.as_str())
+                .map(|c| {
+                    if c.name.is_empty() {
+                        c.source.name()
+                    } else {
+                        c.name.as_str()
+                    }
+                })
+                .unwrap_or_else(|| spec.bridge.as_str());
+            let label = match &spec.kind {
+                DynamicToolKind::Read(kind) => format!("read {kind} ({conn})"),
+                DynamicToolKind::Write(kind) => format!("propose {kind} ({conn})"),
+            };
+            labels.insert(spec.rule(), label);
+        }
+        labels
+    }
     fn read(
         &self,
         f: impl FnOnce(&mut State, &Task) -> Result<Value, String> + Send + 'static,

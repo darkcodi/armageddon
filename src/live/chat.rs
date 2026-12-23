@@ -724,10 +724,11 @@ impl Desktop<'_> {
         );
         let role_w = measure(&p, &task.role, 15., "M").min(130.);
         fit(&p, x + 41., y + 20., &task.role, 130., 15., "M", t.text);
+        let status = domain::format_activity_line(&task.status);
         let summary = if task.label.is_empty() {
-            task.status.clone()
+            status.into_owned()
         } else {
-            format!("{}  ·  {}", task.status, task.label)
+            format!("{status}  ·  {}", task.label)
         };
         let summary_x = x + 41. + role_w + 12.;
         fit(
@@ -805,7 +806,12 @@ impl Desktop<'_> {
             a.note(&task.prompt);
             if !task.activity.is_empty() {
                 a.y += 10.;
-                a.note(&task.activity.join(" · "));
+                let activity: Vec<_> = task
+                    .activity
+                    .iter()
+                    .map(|s| domain::format_activity_line(s))
+                    .collect();
+                a.note(&activity.join(" · "));
             }
             if self.s.can_follow_up(task) {
                 let top = a.y;

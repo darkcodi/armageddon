@@ -653,6 +653,70 @@ fn approved_tool_binds_exact_request_without_editing() {
 }
 
 #[test]
+fn chat_and_permission_views_render_clean_mcp_tool_names() {
+    let mut s = state();
+    s.tasks.push(domain::Task {
+        id: 11,
+        stream: 5,
+        role: "Lead".into(),
+        status: "Using mcp__armageddon__propose_action".into(),
+        prompt: "Investigate".into(),
+        activity: vec![
+            "Using mcp__armageddon__events_search".into(),
+            "Using mcp__armageddon__bridge_propose__connection_1__message_reply".into(),
+            "Using mcp__linear__list_issues".into(),
+        ],
+        ..Default::default()
+    });
+    s.proposals.push(Proposal {
+        id: 12,
+        stream: 5,
+        revision: 1,
+        change: Change::Permission(11),
+        target: "Lead · mcp__linear__list_issues".into(),
+        body: "{}".into(),
+        ..Default::default()
+    });
+    let mut h = Harness::new(s);
+    let collapsed = h.frame(vec![]);
+    assert!(
+        collapsed.iter().any(|(t, _)| t == "Using propose_action"),
+        "{collapsed:?}"
+    );
+    assert!(
+        !collapsed.iter().any(|(t, _)| t.contains("mcp__")),
+        "{collapsed:?}"
+    );
+    h.label("Using propose_action");
+    let expanded = h.frame(vec![]);
+    assert!(
+        expanded.iter().any(|(t, _)| {
+            t.contains("Using events_search")
+                && t.contains("Using propose message_reply (connection_1)")
+                && t.contains("Using linear: list_issues")
+        }),
+        "{expanded:?}"
+    );
+    assert!(
+        !expanded.iter().any(|(t, _)| t.contains("mcp__")),
+        "{expanded:?}"
+    );
+
+    h.live.go(Review(12));
+    let review = h.frame(vec![]);
+    assert!(
+        review
+            .iter()
+            .any(|(t, _)| t == "Lead · linear: list_issues"),
+        "{review:?}"
+    );
+    assert!(
+        !review.iter().any(|(t, _)| t.contains("mcp__")),
+        "{review:?}"
+    );
+}
+
+#[test]
 fn grouped_proposal_can_merge_from_review_and_hat_chat() {
     for screen in [Review(8), Chat(0)] {
         let mut s = state();

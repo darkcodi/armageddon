@@ -1,6 +1,6 @@
 //! Value types shared across the desktop and its embedded coordinator.
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap};
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Registration {
@@ -1189,4 +1189,120 @@ pub struct Withdrawal {
     pub id: Id,
     pub revision: u64,
     pub reason: String,
+}
+
+/// Human-readable display label for a tool name on the wire.
+///
+/// Strips the `mcp__armageddon__` prefix from Armageddon's built-in tools, formats dynamic
+/// bridge tools (`bridge_read__*` / `bridge_propose__*`) cleanly, and renders external MCP
+/// tools as `<server>: <tool>` so the server remains visible.
+pub fn tool_label(name: &str) -> Cow<'_, str> {
+    let Some(rest) = name.strip_prefix("mcp__") else {
+        return Cow::Borrowed(name);
+    };
+    let Some((server, tool)) = rest.split_once("__") else {
+        return Cow::Borrowed(name);
+    };
+    if tool.is_empty() {
+        return Cow::Borrowed(name);
+    }
+    if server == armageddon_agents::model::MCP_SERVER {
+        for (prefix, verb) in [
+            (armageddon_agents::mcp::dynamic::BRIDGE_READ_PREFIX, "read"),
+            (
+                armageddon_agents::mcp::dynamic::BRIDGE_PROPOSE_PREFIX,
+                "propose",
+            ),
+        ] {
+            if let Some(dyn_rest) = tool.strip_prefix(prefix) {
+                return match dyn_rest.split_once("__") {
+                    Some((bridge, kind)) if !bridge.is_empty() && !kind.is_empty() => {
+                        Cow::Owned(format!("{verb} {kind} ({bridge})"))
+                    }
+                    _ if !dyn_rest.is_empty() => Cow::Owned(format!("{verb} {dyn_rest}")),
+                    _ => Cow::Borrowed(tool),
+                };
+            }
+        }
+        return Cow::Borrowed(tool);
+    }
+    Cow::Owned(format!("{server}: {tool}"))
+}
+
+/// Formats a task status or activity entry (`"Using <tool>"`), simplifying any raw MCP wire name.
+pub fn format_activity_line(line: &str) -> Cow<'_, str> {
+    if let Some(tool) = line.strip_prefix("Using ") {
+        let clean = tool_label(tool);
+        if clean != tool {
+            return Cow::Owned(format!("Using {clean}"));
+        }
+    }
+    Cow::Borrowed(line)
+}
+
+/// Formats a permission proposal target (`"<role or label> · <tool>"`), simplifying any raw MCP
+/// wire name while preserving the leading role/label.
+pub fn format_permission_target(target: &str) -> Cow<'_, str> {
+    if let Some((prefix, tool)) = target.rsplit_once(" · ") {
+        let clean = tool_label(tool);
+        if clean != tool {
+            return Cow::Owned(format!("{prefix} · {clean}"));
+        }
+    }
+    Cow::Borrowed(target)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_label_simplifies_mcp_wire_names() {
+        assert_eq!(tool_label("Read"), "Read");
+        assert_eq!(tool_label("Bash"), "Bash");
+        assert_eq!(
+            tool_label("mcp__armageddon__propose_action"),
+            "propose_action"
+        );
+        assert_eq!(
+            tool_label("mcp__armageddon__events_search"),
+            "events_search"
+        );
+        assert_eq!(
+            tool_label("mcp__armageddon__bridge_read__connection_1__thread"),
+            "read thread (connection_1)"
+        );
+        assert_eq!(
+            tool_label("mcp__armageddon__bridge_propose__connection_2__message_reply"),
+            "propose message_reply (connection_2)"
+        );
+        assert_eq!(
+            tool_label("mcp__linear__list_issues"),
+            "linear: list_issues"
+        );
+        // Malformed wire names are preserved verbatim.
+        assert_eq!(tool_label("mcp__only_one"), "mcp__only_one");
+        assert_eq!(tool_label("mcp__armageddon__"), "mcp__armageddon__");
+    }
+
+    #[test]
+    fn activity_and_permission_formatters_clean_persisted_mcp_names() {
+        assert_eq!(
+            format_activity_line("Using mcp__armageddon__propose_action"),
+            "Using propose_action"
+        );
+        assert_eq!(
+            format_activity_line(
+                "Using mcp__armageddon__bridge_propose__connection_1__message_reply"
+            ),
+            "Using propose message_reply (connection_1)"
+        );
+        assert_eq!(format_activity_line("Using Read"), "Using Read");
+        assert_eq!(format_activity_line("Completed"), "Completed");
+        assert_eq!(
+            format_permission_target("Lead · mcp__linear__list_issues"),
+            "Lead · linear: list_issues"
+        );
+        assert_eq!(format_permission_target("Lead · Edit"), "Lead · Edit");
+    }
 }

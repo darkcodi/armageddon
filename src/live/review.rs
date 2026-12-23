@@ -526,7 +526,12 @@ impl Desktop<'_> {
             b.note(&format!("{} related events", q.events.len()));
             b.y += 15.;
         } else if !q.target.is_empty() {
-            b.y = show(b.y, &q.target, 15., t.muted) + 15.;
+            let target = if matches!(q.change, Change::Permission(_)) {
+                domain::format_permission_target(&q.target)
+            } else {
+                Cow::Borrowed(q.target.as_str())
+            };
+            b.y = show(b.y, &target, 15., t.muted) + 15.;
         }
         if matches!(&q.change, Change::Tool(k) if matches!(k.as_str(), "Read" | "Edit")) {
             b.note(if q.change == Change::Tool("Edit".into()) {

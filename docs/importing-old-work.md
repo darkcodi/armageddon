@@ -1,6 +1,14 @@
 # Importing old work
 
-**Status** — Product and implementation proposal
+**Status** — Implementation handoff. The features below describe the target
+behavior. [How it fits Armageddon today](#how-it-fits-armageddon-today)
+identifies existing code to reuse.
+
+Read this document together with the [Welcome Wizard](welcoming-wizard.md).
+This document owns the six-phase rollout, import boundaries, and discovery
+behavior. The companion document specifies the shared review screen, first-run
+flow, and when to resume automatic sorting. Start with [Phase 1](#phase-1--import-history)
+and check the current code before implementing each phase.
 
 Someone who connects Armageddon today may already be halfway through a project.
 They should be able to describe what they remember, recover the relevant history
@@ -15,13 +23,16 @@ connected services. See the [rollout](#rollout) for the implementation order.
 ## When does the Sorting Hat run?
 
 **Importing history never starts AI analysis.** It makes past events searchable
-locally. Automatic sorting begins when the bridge connects. The person decides
-when to ask the Sorting Hat to analyze earlier work.
+locally. At connection time, new events become eligible for automatic sorting.
+During the first-run wizard, the coordinator defers automatic sorting until the
+person finishes or skips setup. They can explicitly start discovery and talk to
+the Sorting Hat during that pause. Outside first-run setup, live sorting
+continues even while an import or a review is in progress.
 
 | Feature | When it runs | Result |
 | --- | --- | --- |
 | **Import history** | During setup or on request from an existing connection | Searchable local history for the selected period and watched scopes |
-| **Automatic sorting** | As eligible new events arrive after connection | Normal routing, workstream proposals, and Lead activity |
+| **Automatic sorting** | On eligible live events, deferred during first-run setup | Normal routing, workstream proposals, and Lead activity |
 | **Discover my work** | On request for a chosen period and set of bridges | A short list of proposed workstreams, grouped by project |
 | **Find related events** | On request in the Sorting Hat chat or a workstream | A proposal to create a workstream or add context to an existing one |
 
@@ -32,14 +43,21 @@ when to ask the Sorting Hat to analyze earlier work.
 Show one date control on the connection screen. It sets how much history to
 load. The analysis period belongs in **Discover my work**.
 
-> **Import history**
->
-> **Last 30 days ▾**
->
-> Import past events for search. The Sorting Hat automatically sorts new
-> activity from the moment you connect.
->
-> **Connect and scan**
+```text
++-----------------------------------------------------+
+| Import history                                      |
+| [ Last 30 days                                  v ] |
+|                                                     |
+| Past events are searchable. Only new activity goes  |
+| to the Sorting Hat automatically.                   |
+|                                                     |
+|                                [ Connect and scan ] |
++-----------------------------------------------------+
+```
+
+The example shows a selection in the normal bridge form. In the wizard,
+use **Connect and continue** and explain that automatic sorting waits until
+setup ends.
 
 | Look back | What to fetch |
 | --- | --- |
@@ -80,19 +98,30 @@ posted on January 1 in that same thread is eligible for normal sorting, even
 while the import is running. An event exactly at `auto_sort_from` belongs to
 the live interval.
 
+### First-run exception
+
+Keep the dates fixed during setup. A separate, persisted wizard state holds
+eligible events for later sorting. Discovery may use them immediately. On
+finish or skip, exclude events already handled by an approved decision and
+schedule the remaining eligible events once. An unchecked suggestion alone
+does not count as a decision about a live event. Historical events stay out
+of the queue. See the [event timeline and recovery rules](welcoming-wizard.md#events-during-setup).
+
 ### Extend history on an existing connection
 
 In **Settings → Bridges → Slack**, show the current coverage and the automatic
 sorting start time together. For a connection with complete coverage, the
 section might look like this.
 
-> **Event history**
->
-> Imported since November 1, 2026
->
-> Automatic sorting since December 1, 2026
->
-> **Import older events**
+```text
++-----------------------------------------------------+
+| Event history                                       |
+| Imported since                    November 1, 2026  |
+| Automatic sorting from            December 1, 2026  |
+|                                                     |
+|                             [ Import older events ] |
++-----------------------------------------------------+
+```
 
 Choose an earlier start date without reconnecting. For example, moving
 `import_from` back to August 1 adds three months of history. Fetch only the
@@ -116,7 +145,7 @@ finishes and wait for the person to start it.
 
 The Sorting Hat can start with free text, a Slack permalink, a Jira key, or a
 merge request URL. A date is optional. The first version follows references
-among locally stored events and reports missing context. Phase 4 adds
+among locally stored events and reports missing context. Phase 6 adds
 permitted bridge reads to fill gaps, even beyond the imported period.
 
 For example, a search for “payment retries” might miss a discussion
@@ -195,9 +224,10 @@ when automatic sorting starts.
 
 1. Connect Slack and import the last 30 days.
 2. Connect GitLab and Jira and import the last 90 days from each.
-3. Let the imports finish. Each bridge processes new events as soon as it connects.
+3. Let imports run in parallel. New events are stored immediately while automatic sorting waits.
 4. Select all three bridges and run **Discover my work** for the last 14 days.
-5. Review a single set of proposals that brings conversations, MRs, and tickets together.
+5. Refine the [shared review](welcoming-wizard.md#shared-workstream-review) with the Sorting Hat, then confirm the selected workstreams.
+6. On confirmation, resume sorting eligible live events. Open the normal workspace from the summary.
 
 Running discovery once across the selected sources lets the Sorting Hat see
 the links between them before proposing workstreams. This reduces the chance
@@ -221,8 +251,9 @@ for review so an old timestamp alone never decides that a project is finished.
 | Migrate authentication to OAuth | 4 MRs · 32 messages · 3 tickets | 3 days ago |
 | Investigate checkout latency | 1 MR · 12 messages · 6 alerts | 5 days ago |
 
-Use the existing **Proposals** flow to review the groups. The person can
-rename, merge, approve, or dismiss proposals and direct matches to an existing
+Build on the existing **Proposals** flow. Phase 4 adds the same interactive
+review to both **Discover my work** and the wizard. The person can rename,
+merge, split, approve, or dismiss proposals and direct matches to an existing
 workstream. Repeating discovery should surface new evidence without recreating
 workstreams or silently restoring links the person removed.
 
@@ -254,14 +285,14 @@ Two gaps explain why a date picker alone would leave work unfinished.
 
 The local search in Phase 2 goes directly from stored events to ranking the
 evidence. Phase 3 reuses that path for multiple projects. The optional bridge
-reads shown below become available in Phase 4.
+reads shown below become available in Phase 6.
 
 ```text
 Sorting Hat request or workstream question
                   |
         Search stored events and follow local references
                   |
-                  +---- Missing context? (Phase 4)
+                  +---- Missing context? (Phase 6)
                   |             |
                   |     Search permitted bridges
                   |     Read threads and objects
@@ -280,7 +311,7 @@ Sorting Hat request or workstream question
 
 ### Search and review
 
-- In Phase 4, let the interactive Sorting Hat request read-only operations through the
+- In Phase 6, let the interactive Sorting Hat request read-only operations through the
   coordinator. Respect each connection's **Ask**, **Always allow**, and
   **Never** policies. Keep bridge actions unavailable to the Sorting Hat.
   Treat provider content and model suggestions as untrusted data.
@@ -311,20 +342,24 @@ Sorting Hat request or workstream question
 
 ## Rollout
 
-Build and release the import independently. Use the resulting local history
-to evaluate how well the Sorting Hat reconstructs one project before asking
-it to identify several. Discovery comes next so the full onboarding flow
-works with local data. Phases 3 and 4 both depend on Phase 2 and can ship
-in either order.
+Implement in the order below. Each phase has a usable result. First establish
+reliable local history, then reconstruct individual projects, then discover
+several at once. Build the review once in the main app before embedding it in
+the wizard. Phase 6 can extend the local search from Phase 2 independently.
+The complete first-run experience must work without remote agent searches.
 
 ```text
 1. Import history
         |
-2. Find related events locally
-        |
-        +-- 3. Discover my work
-        |
-        +-- 4. Search beyond imported history
+2. Find related events locally ----------------------+
+        |                                            |
+3. Discover my work                                  |
+        |                                            |
+4. Interactive workstream review with Sorting Hat     |
+        |                                            |
+5. Welcome Wizard                                    |
+                                                     |
+6. Search beyond imported history <-------------------+
 ```
 
 ### Phase 1 — Import history
@@ -377,7 +412,31 @@ match them to existing workstreams, and group new suggestions in **Proposals**.
 proposals, and inspect completed work separately. Repeat for another period
 without changing either date on any bridge.
 
-### Phase 4 — Search beyond imported history
+### Phase 4 — Interactive workstream review with Sorting Hat
+
+Build the [shared review screen](welcoming-wizard.md#shared-workstream-review)
+for **Discover my work**. Keep a single editable list of proposals in view
+while the person refines it through direct edits and plain language. Keep
+draft edits separate from approval. Reuse **Find related events** to fill gaps.
+
+**Release check.** Merge two groups, split one by topic, exclude a message,
+undo a change, and request a missing project. Confirm only the selected drafts.
+Verify that stale or repeated submissions cannot create unintended links,
+duplicate workstreams, or extra Lead briefings.
+
+### Phase 5 — Welcome Wizard
+
+Follow the [wizard handoff](welcoming-wizard.md) for the first-run screens,
+connection forms, readiness checks, skip and resume behavior, and the transition
+to the workspace. Reuse Phases 1–4. Keep **Find related events** and
+**Discover my work** available after setup.
+
+**Release check.** On a fresh profile, connect several mock bridges, skip one,
+restart mid-setup, refine a draft, and finish. Verify deferred live activity
+and a clean handoff to the workspace. Repeat with **Skip setup**, a failed
+bridge, and an unavailable agent. Existing profiles must keep working normally.
+
+### Phase 6 — Search beyond imported history
 
 When local evidence runs out, let the Sorting Hat follow references and
 search through permitted bridge requests. Store and deduplicate the events

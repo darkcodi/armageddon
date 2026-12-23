@@ -699,3 +699,161 @@ fn editing_a_provider_address_cannot_forward_a_saved_token() {
     );
     providers::validate_edit(Source::GitLab, &saved, &put).unwrap();
 }
+
+#[test]
+fn bridge_scans_arriving_after_window_end_and_scan_now_stay_complete() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, rx, env) = engine(dir.path());
+    let id = app.state.connections[0].id;
+    let at = now();
+    let time = |s| jiff::Timestamp::from_second(s).unwrap();
+    let hello = json!({
+        "protocol":"1.0","bridge":{"name":"GitLab","version":"1"},"base_url":"http://127.0.0.1:8888",
+        "system":"gitlab","account":{"id":"42","name":"zed"},"state":"ok",
+        "scopes":[
+            {"id":"mine","kind":"author","label":"My merge requests","interval_seconds":300},
+            {"id":"reviews","kind":"reviewer","label":"Reviews","interval_seconds":300}
+        ],
+        "event_kinds":["change.commented"],
+        "action_kinds":[{"kind":"test.echo","label":"Test"}],
+        "request_kinds":[{"kind":"scan"},{"kind":"test.ping"}]
+    });
+    let apply = |app: &mut Engine, path: &str, body: Value| {
+        let push = ingest::decode(path, &serde_json::to_vec(&body).unwrap(), 1234).unwrap();
+        assert!(app.change(|s| {
+            ingest::apply(s, id, push).unwrap();
+            Ok(())
+        }));
+    };
+    apply(&mut app, "/v1/hello", hello);
+
+    // First complete scans start 1 s after hello's interval lookback and finish
+    // before now() (arriving 2 s after window.to), just like a real GitLab poll.
+    let report = |scan_id: &str, scope: &str, from, to| {
+        json!({
+            "scan_id": scan_id, "scope": scope,
+            "window": {"from": time(from), "to": time(to)},
+            "status": "complete", "events": 0,
+            "started_at": time(to), "finished_at": time(at)
+        })
+    };
+    apply(
+        &mut app,
+        "/v1/scans",
+        json!({"scans":[
+            report("s-1", "mine", at - 299, at - 2),
+            report("s-2", "reviews", at - 299, at - 2)
+        ]}),
+    );
+    let c = app.state.connection(id).unwrap();
+    for scope in ["mine", "reviews"] {
+        let w = &c.watches[scope];
+        assert!(!w.incomplete(), "{scope} should not be incomplete");
+        assert!(w.gaps(w.covered.last().unwrap().to).is_empty(), "{scope}");
+        assert_eq!(c.watch_health(scope, w, at), crate::scans::Health::Fresh);
+    }
+
+    // A follow-up Scan now report arriving after its window end keeps the watch complete.
+    apply(
+        &mut app,
+        "/v1/scans",
+        json!({"scans":[report("s-3", "mine", at - 299, at - 1)]}),
+    );
+    let c = app.state.connection(id).unwrap();
+    assert!(!c.watches["mine"].incomplete());
+    assert!(
+        c.watches["mine"]
+            .gaps(c.watches["mine"].covered.last().unwrap().to)
+            .is_empty()
+    );
+    let _ = (rx, env);
+}
+
+#[test]
+fn sdk_slow_scheduled_and_manual_scans_are_complete_and_survive_restart() {
+    struct SlowScan;
+    impl Bridge for SlowScan {
+        fn options(&self) -> armageddon_bridge::sdk::Options {
+            armageddon_bridge::sdk::Options {
+                max_concurrent_scans: 2,
+                ..armageddon_bridge::sdk::Options::default()
+            }
+        }
+        fn describe(&self) -> Describe {
+            Describe::new("SlowGitLab", "1.0", "gitlab").event_kinds(["change.commented"])
+        }
+        async fn configure(&self, _: &Settings, _: &Ctx) -> Configured {
+            Configured::ok()
+                .account(serde_json::from_value(json!({"id":"42","name":"zed"})).unwrap())
+                .scope(
+                    serde_json::from_value(
+                        json!({"id":"mine","kind":"author","label":"Mine","interval_seconds":300}),
+                    )
+                    .unwrap(),
+                )
+                .scope(
+                    serde_json::from_value(
+                        json!({"id":"reviews","kind":"reviewer","label":"Reviews","interval_seconds":300}),
+                    )
+                    .unwrap(),
+                )
+        }
+        async fn scan(
+            &self,
+            _: &p::hello::Scope,
+            _: p::Window,
+            ctx: &Ctx,
+        ) -> armageddon_bridge::sdk::Scanned {
+            // Ensure the report always arrives at least 1 s after window.to.
+            ctx.sleep(Duration::from_millis(1100)).await;
+            armageddon_bridge::sdk::Scanned::complete(vec![])
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, rx, env) = engine(dir.path());
+    let id = app.state.connections[0].id;
+    let rt = runtime().unwrap();
+    let server = rt.block_on(Sdk::new(SlowScan, env).start()).unwrap();
+
+    // Wait for initial scheduled scans for both scopes to arrive.
+    pump(&mut app, &rx, |s| {
+        s.connection(id).is_some_and(|c| {
+            c.coverage.len() >= 2
+                && ["mine", "reviews"]
+                    .iter()
+                    .all(|scope| c.watches.get(*scope).is_some_and(|w| !w.covered.is_empty()))
+        })
+    });
+    let c = app.state.connection(id).unwrap();
+    for scope in ["mine", "reviews"] {
+        let w = &c.watches[scope];
+        assert!(!w.incomplete(), "initial {scope}: {w:?}");
+        assert!(w.gaps(w.covered.last().unwrap().to).is_empty(), "{scope}");
+        assert_eq!(c.watch_health(scope, w, now()), crate::scans::Health::Fresh);
+    }
+
+    // Trigger "Scan now" and verify both scopes remain complete.
+    let before = c.coverage.len();
+    app.scan_bridge(id);
+    pump(&mut app, &rx, |s| {
+        s.connection(id)
+            .is_some_and(|c| c.status == "Complete" && c.coverage.len() >= before + 2)
+    });
+    let c = app.state.connection(id).unwrap();
+    for scope in ["mine", "reviews"] {
+        let w = &c.watches[scope];
+        assert!(!w.incomplete(), "manual {scope}: {w:?}");
+        assert!(w.gaps(w.covered.last().unwrap().to).is_empty(), "{scope}");
+        assert_eq!(c.watch_health(scope, w, now()), crate::scans::Health::Fresh);
+    }
+
+    rt.block_on(server.stop(Duration::from_millis(200)));
+    reopen(&mut app, dir.path());
+    let c = app.state.connection(id).unwrap();
+    for scope in ["mine", "reviews"] {
+        let w = &c.watches[scope];
+        assert!(!w.incomplete(), "reopened {scope}: {w:?}");
+        assert!(w.gaps(w.covered.last().unwrap().to).is_empty(), "{scope}");
+    }
+}

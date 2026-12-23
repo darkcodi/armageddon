@@ -226,3 +226,221 @@ fn deferred_watches_remain_due_even_on_a_forced_scan() {
     c.record_scans(vec![report(window, 320, "")], 320);
     assert_eq!(c.scan_windows(320), [("C2", win(240, 320))]);
 }
+
+fn wire_fixture(scopes: &[(&str, u32)], at: Time) -> Connection {
+    let hello: armageddon_proto::Hello = serde_json::from_value(serde_json::json!({
+        "protocol": "1.0",
+        "bridge": {"name": "GitLab", "version": "1"},
+        "base_url": "http://127.0.0.1:8888",
+        "system": "gitlab",
+        "state": "ok",
+        "scopes": scopes.iter().map(|(id, interval)| serde_json::json!({
+            "id": id, "kind": "author", "label": id, "interval_seconds": interval
+        })).collect::<Vec<_>>(),
+        "event_kinds": [],
+        "action_kinds": [{"kind": "test.echo", "label": "Test"}],
+        "request_kinds": [{"kind": "test.ping"}, {"kind": "scan"}]
+    }))
+    .unwrap();
+    let interval = scopes
+        .iter()
+        .map(|(_, s)| *s)
+        .min()
+        .unwrap_or(300)
+        .div_ceil(60)
+        .max(1);
+    let mut c = Connection {
+        source: Source::Protocol,
+        scopes: scopes.iter().map(|(id, _)| (*id).to_owned()).collect(),
+        enabled: true,
+        interval,
+        wire: Some(Box::new(crate::domain::Registration {
+            mode: crate::domain::BridgeMode::Builtin(Source::GitLab),
+            hello: Some(hello),
+            online: true,
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    c.prepare_scans(at, false);
+    c
+}
+
+fn scope_report(scope: &str, window: Window, at: Time, result: &str) -> Coverage {
+    Coverage {
+        scope: scope.into(),
+        ..report(window, at, result)
+    }
+}
+
+#[test]
+fn bridge_complete_scan_arriving_after_window_end_is_not_incomplete() {
+    let mut c = wire_fixture(&[("mine", 300), ("fast", 30)], 1000);
+    // Bridge seed ticked 1 s after hello and each scan took 2 s to finish.
+    c.record_scans(
+        vec![
+            scope_report("mine", win(701, 1001), 1003, ""),
+            scope_report("fast", win(971, 1001), 1003, ""),
+        ],
+        1003,
+    );
+    for (scope, expected_due) in [("mine", 1003 + 300), ("fast", 1003 + 60)] {
+        let w = &c.watches[scope];
+        assert!(!w.incomplete(), "{scope}");
+        assert!(w.gaps(1001).is_empty(), "{scope}");
+        assert_eq!(c.watch_health(scope, w, 1003), Health::Fresh, "{scope}");
+        assert_eq!(w.next_due, expected_due, "{scope}");
+    }
+    // Repeated manual scan ("Scan now") and an overlapping out-of-order report
+    // must both stay complete and up to date.
+    c.record_scans(vec![scope_report("mine", win(701, 1010), 1012, "")], 1012);
+    assert!(!c.watches["mine"].incomplete());
+    assert!(c.watches["mine"].gaps(1010).is_empty());
+    c.record_scans(vec![scope_report("mine", win(701, 1005), 1015, "")], 1015);
+    assert!(!c.watches["mine"].incomplete());
+    assert_eq!(c.watches["mine"].covered, [win(701, 1010)]);
+}
+
+#[test]
+fn bridge_partial_failure_and_interior_gaps_stay_incomplete_until_covered() {
+    let mut c = wire_fixture(&[("mine", 300)], 1000);
+    c.record_scans(vec![scope_report("mine", win(700, 1000), 1002, "")], 1002);
+    assert!(!c.watches["mine"].incomplete());
+
+    // Partial scan marks the watch incomplete and waits one interval.
+    c.record_scans(
+        vec![scope_report("mine", win(700, 1300), 1302, "partial")],
+        1302,
+    );
+    assert!(c.watches["mine"].incomplete());
+    assert!(!c.watches["mine"].failed());
+    assert_eq!(c.watches["mine"].next_due, 1302 + 300);
+
+    // Next complete scan (arriving 3 s after window end) clears incomplete.
+    c.record_scans(vec![scope_report("mine", win(700, 1600), 1603, "")], 1603);
+    assert!(!c.watches["mine"].incomplete());
+    assert_eq!(c.watches["mine"].covered, [win(700, 1600)]);
+
+    // Failed scan marks incomplete; subsequent complete scan clears it.
+    c.record_scans(
+        vec![scope_report("mine", win(1300, 1900), 1902, "failed")],
+        1902,
+    );
+    assert!(c.watches["mine"].incomplete());
+    assert!(c.watches["mine"].failed());
+    c.record_scans(vec![scope_report("mine", win(1300, 2200), 2204, "")], 2204);
+    assert!(!c.watches["mine"].incomplete());
+    assert!(!c.watches["mine"].failed());
+
+    // Two interior gaps: filling only the first leaves the watch incomplete.
+    c.record_scans(vec![scope_report("mine", win(3000, 3300), 3302, "")], 3302);
+    c.record_scans(vec![scope_report("mine", win(4000, 4300), 4302, "")], 4302);
+    assert!(c.watches["mine"].incomplete());
+    assert_eq!(
+        c.watches["mine"].gaps(4300),
+        [win(2200, 3000), win(3300, 4000)]
+    );
+    c.record_scans(vec![scope_report("mine", win(2200, 3000), 4310, "")], 4310);
+    assert!(c.watches["mine"].incomplete());
+    assert_eq!(c.watches["mine"].gaps(4300), [win(3300, 4000)]);
+    c.record_scans(vec![scope_report("mine", win(3300, 4000), 4320, "")], 4320);
+    assert!(!c.watches["mine"].incomplete());
+    assert!(c.watches["mine"].gaps(4300).is_empty());
+}
+
+#[test]
+fn bridge_stale_catchup_keeps_next_due_immediate_until_fresh() {
+    let mut c = wire_fixture(&[("mine", 300)], 1000);
+    c.record_scans(vec![scope_report("mine", win(700, 1000), 1002, "")], 1002);
+    // Outage to 11_800: first catch-up step is still stale, so next_due stays at r.at.
+    c.record_scans(
+        vec![scope_report("mine", win(700, 4300), 11_802, "")],
+        11_802,
+    );
+    assert_eq!(
+        c.watch_health("mine", &c.watches["mine"], 11_802),
+        Health::Stale
+    );
+    assert_eq!(c.watches["mine"].next_due, 11_802);
+
+    // Final catch-up step reaches fresh: next_due moves one interval out.
+    c.record_scans(
+        vec![scope_report("mine", win(4000, 11_805), 11_808, "")],
+        11_808,
+    );
+    assert_eq!(
+        c.watch_health("mine", &c.watches["mine"], 11_808),
+        Health::Fresh
+    );
+    assert!(!c.watches["mine"].incomplete());
+    assert_eq!(c.watches["mine"].next_due, 11_808 + 300);
+}
+
+#[test]
+fn bridge_prepare_scans_repairs_persisted_buggy_watches_without_hiding_real_gaps() {
+    use armageddon_proto::{ScanId, ScanStatus, scans::LastReport};
+    let mut c = wire_fixture(
+        &[
+            ("fixed", 300),
+            ("gapped", 300),
+            ("partial", 300),
+            ("empty", 300),
+        ],
+        1000,
+    );
+    let last = |status| LastReport {
+        scan_id: ScanId::try_from("scan-1").unwrap(),
+        status,
+        received_at: jiff::Timestamp::from_second(2002).unwrap().into(),
+    };
+    let wire = c.wire.as_mut().unwrap();
+    wire.reports
+        .insert("fixed".into(), last(ScanStatus::Complete));
+    wire.reports
+        .insert("gapped".into(), last(ScanStatus::Complete));
+    wire.reports
+        .insert("partial".into(), last(ScanStatus::Partial));
+
+    let make = |start, covered, backfill_from, retry| Watch {
+        start,
+        watched_since: 1000,
+        covered,
+        next_due: 2002,
+        failures: 0,
+        backfill_from,
+        retry,
+        step: DAY,
+        streak: 0,
+        grow_after: 2,
+        probing: false,
+    };
+    c.watches.insert(
+        "fixed".into(),
+        make(700, vec![win(701, 2000)], Some(701), Some(win(2000, 2002))),
+    );
+    c.watches.insert(
+        "gapped".into(),
+        make(700, vec![win(701, 1300), win(1800, 2000)], Some(1800), None),
+    );
+    c.watches.insert(
+        "partial".into(),
+        make(700, vec![win(700, 1700)], Some(1700), Some(win(1700, 2000))),
+    );
+    c.watches
+        .insert("empty".into(), make(700, vec![], None, None));
+
+    c.prepare_scans(2010, false);
+
+    assert!(!c.watches["fixed"].incomplete());
+    assert!(c.watches["fixed"].gaps(2000).is_empty());
+
+    assert!(c.watches["gapped"].incomplete());
+    assert_eq!(c.watches["gapped"].gaps(2000), [win(1300, 1800)]);
+
+    assert!(c.watches["partial"].incomplete());
+
+    assert_eq!(c.watches["empty"].start, 1000);
+    c.record_scans(vec![scope_report("empty", win(701, 2011), 2013, "")], 2013);
+    assert!(!c.watches["empty"].incomplete());
+    assert!(c.watches["empty"].gaps(2011).is_empty());
+}

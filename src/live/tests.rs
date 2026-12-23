@@ -791,6 +791,103 @@ fn coverage_distinguishes_a_stale_watch_from_historical_failures() {
 }
 
 #[test]
+fn bridge_coverage_shows_up_to_date_when_complete_report_arrives_after_window_end() {
+    let now = domain::now();
+    let hello: armageddon_proto::Hello = serde_json::from_value(serde_json::json!({
+        "protocol": "1.0",
+        "bridge": {"name": "GitLab", "version": "1"},
+        "base_url": "http://127.0.0.1:8888",
+        "system": "gitlab",
+        "state": "ok",
+        "scopes": [{"id": "mine", "kind": "author", "label": "My merge requests", "interval_seconds": 300}],
+        "event_kinds": [],
+        "action_kinds": [{"kind": "test.echo", "label": "Test"}],
+        "request_kinds": [{"kind": "scan"}, {"kind": "test.ping"}]
+    }))
+    .unwrap();
+    let mut c = Connection {
+        id: 6,
+        name: "GitLab".into(),
+        source: Source::Protocol,
+        scopes: vec!["mine".into()],
+        interval: 5,
+        enabled: true,
+        status: "Ready".into(),
+        wire: Some(Box::new(domain::Registration {
+            mode: domain::BridgeMode::Builtin(Source::GitLab),
+            hello: Some(hello),
+            online: true,
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    c.prepare_scans(now - 3, false);
+    // Window started 1 s after (hello - 300) and report arrived 2 s after window.to.
+    c.record_scans(
+        vec![domain::Coverage {
+            scope: "mine".into(),
+            window: Some(crate::scans::Window {
+                from: now - 302,
+                to: now - 2,
+            }),
+            at: now,
+            ..Default::default()
+        }],
+        now,
+    );
+    let mut s = state();
+    s.connections.push(c);
+    let mut h = Harness::new(s);
+    h.size.y = 1400.;
+    h.label("Settings");
+    h.frame(vec![]);
+    h.label("GitLab");
+    let labels = h.frame(vec![]);
+    assert!(labels.iter().any(|(s, _)| s == "Up to date"), "{labels:?}");
+    assert!(!labels.iter().any(|(s, _)| s == "Incomplete"), "{labels:?}");
+    assert!(
+        !labels.iter().any(|(s, _)| s.starts_with("Gap")),
+        "{labels:?}"
+    );
+
+    // A partial report shows Incomplete until a later complete report arrives.
+    let c = h.state.connections.iter_mut().find(|c| c.id == 6).unwrap();
+    c.record_scans(
+        vec![domain::Coverage {
+            scope: "mine".into(),
+            window: Some(crate::scans::Window {
+                from: now - 302,
+                to: now - 1,
+            }),
+            at: now,
+            partial: true,
+            error: Some("Rate limited".into()),
+            ..Default::default()
+        }],
+        now,
+    );
+    let labels = h.frame(vec![]);
+    assert!(labels.iter().any(|(s, _)| s == "Incomplete"), "{labels:?}");
+
+    let c = h.state.connections.iter_mut().find(|c| c.id == 6).unwrap();
+    c.record_scans(
+        vec![domain::Coverage {
+            scope: "mine".into(),
+            window: Some(crate::scans::Window {
+                from: now - 302,
+                to: now - 1,
+            }),
+            at: now + 1,
+            ..Default::default()
+        }],
+        now + 1,
+    );
+    let labels = h.frame(vec![]);
+    assert!(labels.iter().any(|(s, _)| s == "Up to date"), "{labels:?}");
+    assert!(!labels.iter().any(|(s, _)| s == "Incomplete"), "{labels:?}");
+}
+
+#[test]
 fn outdated_and_withdrawn_proposals_explain_the_change_without_approval_controls() {
     for (status, label) in [
         (Status::Superseded, "Outdated"),

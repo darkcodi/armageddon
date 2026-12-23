@@ -202,13 +202,15 @@ fn hello(s: &mut State, id: Id, mut h: p::Hello) -> Result<Value, ApiError> {
         .unwrap_or(300)
         .div_ceil(60)
         .max(1);
-    c.prepare_scans(now(), false);
-    w.complete.retain(|scope, _| c.watches.contains_key(scope));
-    w.reports.retain(|scope, _| c.watches.contains_key(scope));
     c.status = status(h.state, h.message.clone());
     w.hello = Some(h);
     w.online = true;
     c.wire = Some(w);
+    c.prepare_scans(now(), false);
+    if let Some(w) = &mut c.wire {
+        w.complete.retain(|scope, _| c.watches.contains_key(scope));
+        w.reports.retain(|scope, _| c.watches.contains_key(scope));
+    }
     let reads = c.reads.clone();
     if reset {
         s.notice = notice;
@@ -436,6 +438,7 @@ pub(super) fn apply(s: &mut State, id: Id, push: Push) -> Result<Value, ApiError
         Push::Scans(batch) => {
             let mut response = p::PushResponse::default();
             let (c, mut w) = connection(s, id).map_err(|_| ApiError(Code::Unauthorized))?;
+            let at = now();
             let mut reports = vec![];
             for (i, item) in batch.scans.into_vec().into_iter().enumerate() {
                 if let Some(r) = Rejection::of(i as u32, &item) {
@@ -476,7 +479,7 @@ pub(super) fn apply(s: &mut State, id: Id, push: Push) -> Result<Value, ApiError
                         from: r.window.from().as_jiff().as_second(),
                         to: r.window.to().as_jiff().as_second(),
                     }),
-                    at: now(),
+                    at,
                     count: r.events as usize,
                     partial: r.status == p::ScanStatus::Partial,
                     error: if r.status == p::ScanStatus::Complete {
@@ -490,10 +493,10 @@ pub(super) fn apply(s: &mut State, id: Id, push: Push) -> Result<Value, ApiError
                     },
                 });
             }
-            if !reports.is_empty() {
-                c.record_scans(reports, now());
-            }
             c.wire = Some(w);
+            if !reports.is_empty() {
+                c.record_scans(reports, at);
+            }
             return Ok(json!(response));
         }
         other => {

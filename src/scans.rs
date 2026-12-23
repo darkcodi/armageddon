@@ -49,10 +49,19 @@ impl Watch {
     fn new(c: &Connection, scope: &str, at: Time) -> Self {
         let mut history = c.coverage.iter().filter(|r| r.scope == scope).peekable();
         let first = history.peek().map_or(at, |r| r.at);
+        let bridge = c.wire.is_some();
         // Anchor the initial lookback once. A late poll must still cover
         // everything since the watch was declared, even after a restart.
+        // Protocol bridges choose their own initial lookback, so only time
+        // since the watch was declared counts before the first report arrives.
         let start = history.peek().and_then(|r| r.window).map_or_else(
-            || (first - i64::from(c.interval.clamp(1, 60)) * 60).max(0),
+            || {
+                if bridge {
+                    first
+                } else {
+                    (first - i64::from(c.interval.clamp(1, 60)) * 60).max(0)
+                }
+            },
             |window| window.from,
         );
         let mut watch = Self {
@@ -68,13 +77,18 @@ impl Watch {
             grow_after: 2,
             probing: false,
         };
+        let interval = c.scope_interval(scope);
         // Older profiles kept only the scan time. The first retained
         // success is a checkpoint, not evidence of a whole day of coverage.
         // Between known checkpoints the previous 24 h clamp can leave holes.
         let mut checkpoint: Option<Time> = None;
         for r in history {
             if r.window.is_some() {
-                watch.record(r, c.interval);
+                if bridge {
+                    watch.record_bridge(r, interval);
+                } else {
+                    watch.record(r, interval);
+                }
                 continue;
             }
             if r.error.is_some() {
@@ -240,6 +254,59 @@ impl Watch {
             self.backfill_from = None;
         }
     }
+
+    fn repair_bridge(&mut self, last_status: Option<armageddon_proto::ScanStatus>) {
+        match self.covered.first() {
+            Some(first) if self.start < first.from => {
+                self.start = self.start.max(first.from.min(self.watched_since));
+            }
+            None if self.start < self.watched_since => {
+                self.start = self.watched_since;
+            }
+            _ => {}
+        }
+        if last_status == Some(armageddon_proto::ScanStatus::Complete) && self.failures == 0 {
+            self.retry = None;
+        }
+        if self.retry.is_none()
+            && let Some(last) = self.covered.last()
+            && self.gaps(last.to).is_empty()
+        {
+            self.backfill_from = None;
+        }
+    }
+
+    // Protocol bridges choose their own scan windows and retry cadence; the
+    // daemon only tracks covered ranges, failures and real gaps up to the
+    // covered edge (not the few seconds a scan took to reach the daemon).
+    fn record_bridge(&mut self, r: &Coverage, interval: u32) {
+        let Some(w) = r.window else { return };
+        self.next_due = r.at + i64::from(interval) * 60;
+        if r.partial {
+            self.failures = 0;
+            self.retry = Some(w);
+            self.backfill_from.get_or_insert(w.from);
+            return;
+        }
+        if r.error.is_some() {
+            self.failures = self.failures.saturating_add(1);
+            self.retry = Some(w);
+            return;
+        }
+        self.failures = 0;
+        self.retry = None;
+        self.cover(w);
+        let end = self.covered.last().map_or(w.to, |c| c.to);
+        if !self.gaps(end).is_empty() {
+            self.backfill_from.get_or_insert(w.from);
+        } else {
+            self.backfill_from = None;
+        }
+        if self.health(interval, r.at) != Health::Fresh {
+            // Still catching up behind schedule: the bridge steps back-to-back.
+            self.next_due = r.at;
+        }
+    }
 }
 
 impl Connection {
@@ -277,6 +344,14 @@ impl Connection {
                 let mut watch = previous
                     .remove(scope)
                     .unwrap_or_else(|| Watch::new(self, scope, at));
+                if self.wire.is_some() {
+                    let last = self
+                        .wire
+                        .as_ref()
+                        .and_then(|w| w.reports.get(scope))
+                        .map(|r| r.status);
+                    watch.repair_bridge(last);
+                }
                 if resumed {
                     if watch.covered.is_empty() && !watch.incomplete() && !watch.failed() {
                         watch = Watch::new(self, scope, at);
@@ -288,6 +363,15 @@ impl Connection {
             .collect();
         self.coverage
             .retain(|r| self.watches.contains_key(&r.scope));
+    }
+
+    fn scope_interval(&self, scope: &str) -> u32 {
+        self.wire
+            .as_ref()
+            .and_then(|w| w.hello.as_ref())
+            .and_then(|h| h.scopes.iter().find(|d| d.id.as_str() == scope))
+            .and_then(|d| d.interval_seconds)
+            .map_or(self.interval, |seconds| seconds.div_ceil(60).max(1))
     }
 
     pub fn watch_health(&self, scope: &str, watch: &Watch, at: Time) -> Health {
@@ -329,16 +413,22 @@ impl Connection {
     }
 
     pub fn record_scans(&mut self, reports: Vec<Coverage>, at: Time) {
-        if self.last_scan == 0 {
+        if self.last_scan == 0 && self.wire.is_none() {
             // A forced scan may need several passes to fit the delivery cap.
             for watch in self.watches.values_mut() {
                 watch.next_due = 0;
             }
         }
         self.last_scan = at;
+        let bridge = self.wire.is_some();
         for report in reports {
+            let interval = self.scope_interval(&report.scope);
             if let Some(w) = self.watches.get_mut(&report.scope) {
-                w.record(&report, self.interval);
+                if bridge {
+                    w.record_bridge(&report, interval);
+                } else {
+                    w.record(&report, interval);
+                }
             }
             self.coverage.push(report);
         }

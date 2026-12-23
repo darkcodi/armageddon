@@ -8,6 +8,7 @@ mod events;
 pub(crate) mod failures;
 mod markdown;
 pub(crate) mod notices;
+mod resize;
 mod start;
 mod targets;
 mod unread;

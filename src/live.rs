@@ -24,6 +24,17 @@ pub(crate) mod start;
 use bridge::BridgeEdit;
 use layout::{Page, primary, timestamp};
 
+/// The sidebar's width while it shows names, until someone drags its edge.
+const SIDE: f32 = 264.;
+/// The narrowest a sidebar with names gets, with room for the title and its button.
+const SIDE_MIN: f32 = 232.;
+/// The widest a sidebar gets, however wide the window.
+const SIDE_MAX: f32 = 420.;
+/// The sidebar with only icons.
+const SIDE_SMALL: f32 = 68.;
+/// What the page keeps beside a wide sidebar in a narrow window.
+const PAGE_MIN: f32 = 560.;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Screen {
     Home,
@@ -90,6 +101,8 @@ enum Pending {
 pub struct Live {
     view: [TextureHandle; 2],
     small: bool,
+    /// The width chosen by dragging the sidebar's edge, for when it shows names.
+    side: f32,
     screen: Screen,
     workspace: Screen,
     before_new: Screen,
@@ -159,6 +172,7 @@ impl Live {
             view: [false, true]
                 .map(|dark| ctx.load_texture("Dusk", landscape(dark), TextureOptions::NEAREST)),
             small: false,
+            side: SIDE,
             screen: Home,
             workspace: Home,
             before_new: Home,
@@ -195,6 +209,24 @@ impl Live {
             anchor: None,
             from: None,
             bulk: None,
+        }
+    }
+
+    /// How wide the sidebar is in a window this wide.
+    fn side_width(&self, window: f32) -> f32 {
+        if self.small {
+            SIDE_SMALL
+        } else {
+            self.side.min(window - PAGE_MIN).clamp(SIDE_MIN, SIDE_MAX)
+        }
+    }
+
+    /// Follow the pointer while the sidebar's edge is dragged. Far enough left, it keeps
+    /// only icons; back out, it shows names again.
+    fn drag_side(&mut self, x: f32, window: f32) {
+        self.small = x < (SIDE_SMALL + SIDE_MIN) / 2.;
+        if !self.small {
+            self.side = x.min(window - PAGE_MIN).clamp(SIDE_MIN, SIDE_MAX);
         }
     }
 
@@ -350,7 +382,7 @@ impl Desktop<'_> {
         ui.visuals_mut().selection.bg_fill = t.warm;
         let area = ui.max_rect();
         let (w, h) = (area.width(), area.height());
-        let side = if self.v.small { 68. } else { 264. };
+        let side = self.v.side_width(w);
         let p = &ui.painter().clone();
         p.rect_filled(area, 0, t.bg);
         self.sidebar(ui, &t, side, h);
@@ -542,7 +574,36 @@ impl Desktop<'_> {
         if let Some(command) = save {
             (self.send)(command);
         }
+        // Last, so that the edge wins over the page and the sidebar beside it.
+        self.side_edge(ui, &t, side, w, h);
         if self.v.screen != screen {
+            ui.ctx().request_repaint();
+        }
+    }
+
+    /// The sidebar's right edge, which can be dragged to resize it. A double click
+    /// brings back the usual width.
+    fn side_edge(&mut self, ui: &mut Ui, t: &Theme, side: f32, w: f32, h: f32) {
+        let edge = ui
+            .interact(
+                rect(side - 3., 0., 6., h),
+                ui.scope_id().with("sidebar-edge"),
+                Sense::click_and_drag(),
+            )
+            .on_hover_cursor(CursorIcon::ResizeHorizontal);
+        if edge.dragged()
+            && let Some(pos) = edge.interact_pointer_pos()
+        {
+            self.v.drag_side(pos.x, w);
+        }
+        if edge.double_clicked() {
+            self.v.small = false;
+            self.v.side = SIDE;
+        }
+        if edge.hovered() || edge.dragged() {
+            ui.painter().vline(side, 0.0..=h, (2., t.orange));
+        }
+        if edge.dragged() || edge.double_clicked() {
             ui.ctx().request_repaint();
         }
     }
@@ -683,7 +744,7 @@ impl Desktop<'_> {
         p.rect_filled(rect(0., 0., w, h), 0, t.side);
         if full {
             logo(ui.ctx(), p, pos2(34., 34.), 29.);
-            label(
+            let title = label(
                 p,
                 56.,
                 34.,
@@ -692,8 +753,10 @@ impl Desktop<'_> {
                 "B",
                 t.text,
             );
-            if self.s.demo {
-                label(p, 167., 34., "Demo", 13., "B", t.orange);
+            // Only while it clears the button that narrows the sidebar.
+            let demo = 167_f32.max(56. + title + 8.);
+            if self.s.demo && demo + measure(p, "Demo", 13., "B") < w - 55. {
+                label(p, demo, 34., "Demo", 13., "B", t.orange);
             }
             if ui
                 .interact(

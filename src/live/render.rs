@@ -103,6 +103,8 @@ pub fn generate() -> Result<(), Box<dyn std::error::Error>> {
             ("waiting-narrow", Queue),
             ("undelivered", Review(reply.id)),
             ("edit", Chat(checkout)),
+            ("sidebar-wide", Chat(checkout)),
+            ("sidebar-min", Chat(checkout)),
             ("start-error", Home),
         ] {
             app.go(screen);
@@ -112,6 +114,11 @@ pub fn generate() -> Result<(), Box<dyn std::error::Error>> {
             });
             let mut preview = state.clone();
             app.small = name == "waiting-narrow";
+            app.side = match name {
+                "sidebar-wide" => SIDE_MAX,
+                "sidebar-min" => SIDE_MIN,
+                _ => SIDE,
+            };
             if name.starts_with("waiting") || name == "undelivered" {
                 needs_you(&mut preview, checkout, reply.id);
             }

@@ -84,7 +84,7 @@ impl Harness {
                 .show(ui, &self.state, &mut |command| self.commands.push(command))
         });
         output.textures_delta.clear();
-        let side = if self.live.small { 68. } else { 264. };
+        let side = self.live.side_width(self.size.x);
         let theme = Theme::new(self.state.settings.dark);
         let mut look = Look {
             texts: vec![],

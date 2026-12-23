@@ -18,6 +18,7 @@ mod layout;
 pub(crate) mod render;
 mod review;
 mod settings;
+mod slack;
 pub(crate) mod start;
 
 use bridge::BridgeEdit;
@@ -380,7 +381,7 @@ impl Desktop<'_> {
         let chat =
             matches!(screen, Chat(id) if id == 0 || self.s.stream(id).is_some_and(|s| !s.archived));
         let composer_top = h - 128.;
-        let max_tray = ((composer_top - top - 120.).max(120.)).min((composer_top - top) * 0.58);
+        let max_tray = ((composer_top - top - 120.).max(120.)).min((composer_top - top) * 0.66);
         let pinned_count = if chat && let Chat(id) = screen {
             self.s
                 .proposals

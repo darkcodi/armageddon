@@ -93,6 +93,8 @@ pub fn generate() -> Result<(), Box<dyn std::error::Error>> {
             ("guideline-update", review(Change::Guideline(guideline))?),
             ("reply-unlinked", Review(state.next + 1)),
             ("mr-comment", Review(state.next + 1)),
+            ("slack-reply", Review(state.next + 1)),
+            ("slack-react", Review(state.next + 1)),
             ("permission", Review(state.next + 1)),
             ("waiting", Queue),
             ("waiting-narrow", Queue),
@@ -344,6 +346,75 @@ pub fn generate() -> Result<(), Box<dyn std::error::Error>> {
                     events: cause.into_iter().map(|e| e.id).collect(),
                     ..Default::default()
                 });
+            }
+            if matches!(name, "slack-reply" | "slack-react")
+                && let Bridge(slack_id) = connection(Source::Slack)?
+            {
+                let c = state
+                    .connection(slack_id)
+                    .ok_or("Missing preview connection")?;
+                let now = domain::now();
+                let msg = domain::Event {
+                    id: state.next + 2,
+                    connection: slack_id,
+                    source: Source::Slack,
+                    received: now - 180,
+                    links: vec![checkout],
+                    data: domain::Delivery {
+                        key: "slack:msg:C01PAY:1700000180.000200".into(),
+                        scope: "#payments".into(),
+                        at: now - 180,
+                        title: "Maya Chen in #payments".into(),
+                        body: "Is the fix ready to ship, or should we roll back 3.18?".into(),
+                        target: serde_json::json!({
+                            "v1": {
+                                "id": "slack:msg:C01PAY:1700000180.000200",
+                                "kind": "message.thread_reply",
+                                "subject": "slack:msg:C01PAY:1700000000.000100",
+                                "actor": { "id": "U2", "name": "Maya Chen", "is_me": false, "is_bot": false },
+                                "location": { "ref": "slack:channel:C01PAY", "label": "#payments" },
+                                "fields": { "reactions": ["eyes:2", "warning:1"] },
+                                "context": [
+                                    {
+                                        "id": "slack:msg:C01PAY:1700000000.000100",
+                                        "text": "Seeing timeouts on checkout since the 3.18 deploy. Does anyone know what changed?",
+                                        "actor": { "id": "U2", "name": "Maya Chen", "is_me": false, "is_bot": false },
+                                        "occurred_at": now - 600
+                                    },
+                                    {
+                                        "id": "slack:msg:C01PAY:1700000090.000150",
+                                        "text": "Confirmed in Splunk — p95 jumped from 820 ms to 5.2 s on the retry path.",
+                                        "actor": { "id": "U3", "name": "Sam Patel", "is_me": false, "is_bot": false },
+                                        "occurred_at": now - 420
+                                    }
+                                ]
+                            }
+                        }),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let (kind, body) = if name == "slack-react" {
+                    ("message.react", "eyes")
+                } else {
+                    (
+                        "message.reply",
+                        "Found the cause: both retries share one 5-second timeout. I have a local fix with a passing regression test — ready for review before deploy.",
+                    )
+                };
+                preview.proposals.push(Proposal {
+                    id: state.next + 1,
+                    stream: checkout,
+                    change: Change::Action(kind.into()),
+                    events: vec![msg.id],
+                    target: format!(
+                        "{} · {} · {}\n#payments: Seeing timeouts on checkout since the 3.18 deploy.",
+                        c.name, c.address, c.account
+                    ),
+                    body: body.into(),
+                    ..Default::default()
+                });
+                preview.events.push(msg);
             }
             if name == "permission" {
                 preview.proposals.push(Proposal {

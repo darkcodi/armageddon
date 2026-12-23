@@ -568,6 +568,7 @@ impl Desktop<'_> {
             .or_else(|| reply_ctx.as_ref().and_then(|r| r.position.as_ref()));
         let comment_excerpt =
             comment_pos.and_then(|pos| comment::find_diff_excerpt(self.s, q, pos));
+        let slack_ctx = slack::slack_kind(q).map(|k| slack::resolve_context(self.s, q, k));
         let editing = self.v.edits.get_mut(&q.id);
         if let Some(edit) = editing {
             if comment_pos.is_some() || reply_ctx.as_ref().is_some_and(|r| !r.text.is_empty()) {
@@ -581,6 +582,10 @@ impl Desktop<'_> {
                     comment_excerpt.as_ref(),
                     reply_ctx.as_ref(),
                 ) + 14.;
+            } else if let Some(sctx) = &slack_ctx
+                && (!sctx.messages.is_empty() || sctx.channel.is_some())
+            {
+                b.y = slack::render_edit_context(&p, t, sctx, left, b.y, width) + 14.;
             }
             b.field("Draft", &mut edit.body, "Draft", 120.);
             let valid = edit.revision == q.revision && (pending(q) || q.failed_send());
@@ -623,6 +628,8 @@ impl Desktop<'_> {
                         b.y,
                         width,
                     ) + 15.;
+                } else if let Some(sctx) = &slack_ctx {
+                    b.y = slack::render_slack(&p, t, sctx, &q.body, left, b.y, width) + 15.;
                 } else {
                     b.y = show_payload(b.y, &q.body, 16., t.text) + 15.;
                 }

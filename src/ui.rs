@@ -134,16 +134,19 @@ impl Theme {
             24.
         };
         let l = r.center().x - (w + gap) / 2.;
+        let trailing = !name.is_empty() && glyph == "arrow";
         if gap > 0. {
+            let icon_x = if trailing { l + w + gap - 9. } else { l + 9. };
             icon(
                 p,
                 glyph,
-                pos2(l + 9., r.center().y),
+                pos2(icon_x, r.center().y),
                 if name.is_empty() { 19. } else { 17. },
                 fg,
             );
         }
-        label(p, l + gap, r.center().y, name, 14., "M", fg);
+        let text_x = if trailing { l } else { l + gap };
+        label(p, text_x, r.center().y, name, 14., "M", fg);
         a.clicked() && style != "off"
     }
     pub fn segments<'a, T: Copy + PartialEq>(

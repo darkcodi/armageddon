@@ -62,28 +62,38 @@ impl Page<'_> {
     }
 
     pub fn back(&mut self, name: &str) -> bool {
-        let width = measure(self.ui.painter(), name, 14., "M") + 40.;
-        let click = self.t.button(
-            self.ui,
-            rect(self.x - 8., self.y, width, 34.),
-            name,
-            "back",
-            "",
-        );
+        let click = self
+            .t
+            .ghost_button(self.ui, self.x, self.y, 34., name, Some(Icon::Back));
         self.y += 53.;
         click
     }
 
-    pub fn action(&self, name: &str, glyph: &str, style: &str) -> bool {
-        let width =
-            measure(self.ui.painter(), name, 14., "M") + if glyph.is_empty() { 36. } else { 60. };
-        self.t.button(
+    pub fn action_width(&self, name: &str, glyph: Option<Icon>) -> f32 {
+        measure(self.ui.painter(), name, 14., "M") + if glyph.is_none() { 36. } else { 60. }
+    }
+
+    pub fn action_at(
+        &self,
+        right: f32,
+        name: &str,
+        glyph: Option<Icon>,
+        style: ButtonStyle,
+    ) -> (bool, f32) {
+        let width = self.action_width(name, glyph);
+        let left = right - width;
+        let clicked = self.t.button(
             self.ui,
-            rect(self.end() - width, self.y, width, 37.),
+            rect(left, self.y, width, BTN_MD),
             name,
             glyph,
             style,
-        )
+        );
+        (clicked, left)
+    }
+
+    pub fn action(&self, name: &str, glyph: Option<Icon>, style: ButtonStyle) -> bool {
+        self.action_at(self.end(), name, glyph, style).0
     }
 
     pub fn field(
@@ -149,7 +159,7 @@ impl Page<'_> {
     pub fn row(
         &mut self,
         key: &str,
-        glyph: &str,
+        glyph: Icon,
         title: &str,
         detail: &str,
         status: &str,
@@ -186,14 +196,24 @@ impl Page<'_> {
             self.t.muted,
         );
         right(p, self.end() - 35., cy, status, 14., color);
-        icon(p, "arrow", pos2(self.end() - 10., cy), 16., self.t.subtle);
+        icon(
+            p,
+            Icon::Arrow,
+            pos2(self.end() - 10., cy),
+            16.,
+            self.t.subtle,
+        );
         self.y += 86.;
         click
     }
 }
 
-pub(super) fn primary(ready: bool) -> &'static str {
-    if ready { "main" } else { "off" }
+pub(super) fn primary(ready: bool) -> ButtonStyle {
+    if ready {
+        ButtonStyle::Primary
+    } else {
+        ButtonStyle::Disabled
+    }
 }
 
 pub(super) fn timestamp(seconds: i64) -> String {

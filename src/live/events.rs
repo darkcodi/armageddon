@@ -36,10 +36,10 @@ impl Desktop<'_> {
                 );
                 if t.button(
                     a.ui,
-                    rect(x, a.y, 173., 38.),
+                    rect(x, a.y, 173., BTN_MD),
                     "Manage bridges",
-                    "plug",
-                    "outline",
+                    Some(Icon::Plug),
+                    ButtonStyle::Secondary,
                 ) {
                     self.v.go(Bridges);
                 }
@@ -50,10 +50,10 @@ impl Desktop<'_> {
                 );
                 if t.button(
                     a.ui,
-                    rect(x, a.y, 136., 38.),
+                    rect(x, a.y, 136., BTN_MD),
                     "All events",
-                    "events",
-                    "outline",
+                    Some(Icon::Events),
+                    ButtonStyle::Secondary,
                 ) {
                     self.v.go(Events(None));
                 }
@@ -172,15 +172,18 @@ impl Desktop<'_> {
                         a.ui.interact(r, a.ui.scope_id().with(("unlink", e.id)), Sense::click())
                             .on_hover_cursor(CursorIcon::PointingHand)
                             .on_hover_text("Unlink from this workstream");
-                    if response.hovered() {
-                        p.rect_filled(r, 7, t.hover);
+                    if response.hovered() || response.has_focus() {
+                        p.rect_filled(r, RADIUS_MD, t.hover);
                     }
-                    icon(&p, "unlink", r.center(), 17., t.subtle);
+                    if response.has_focus() {
+                        p.rect_stroke(r, RADIUS_MD, (1.5, t.orange), StrokeKind::Inside);
+                    }
+                    icon(&p, Icon::Unlink, r.center(), 17., t.subtle);
                     if response.clicked() {
                         self.link(e, Some(id), None);
                     }
                 } else {
-                    icon(&p, "check", r.center(), 16., t.subtle);
+                    icon(&p, Icon::Check, r.center(), 16., t.subtle);
                 }
             }
             for slot in 0..slots {
@@ -199,7 +202,11 @@ impl Desktop<'_> {
         }
         if events.next().is_some() {
             a.y += 20.;
-            if a.action("Show older events", "down", "outline") {
+            if a.action(
+                "Show older events",
+                Some(Icon::Down),
+                ButtonStyle::Secondary,
+            ) {
                 self.v.limit += 100;
             }
             a.y += 45.;
@@ -227,7 +234,7 @@ impl Desktop<'_> {
             .on_hover_cursor(CursorIcon::PointingHand);
         let popup = Popup::from_toggle_button_response(&response).align(RectAlign::BOTTOM_END);
         if response.hovered() || response.has_focus() || popup.is_open() {
-            p.rect_filled(r, 8, t.hover);
+            p.rect_filled(r, RADIUS_MD, t.hover);
         }
         let suggestion = self
             .s
@@ -272,124 +279,140 @@ impl Desktop<'_> {
                 },
             );
         }
-        icon(p, "down", pos2(r.right() - 11., cy), 14., t.subtle);
+        icon(p, Icon::Down, pos2(r.right() - 11., cy), 14., t.subtle);
         let frame = Frame::popup(ui.style())
             .inner_margin(6)
             .fill(t.pop)
             .stroke((1., t.line))
-            .corner_radius(11);
+            .corner_radius(RADIUS_LG);
         popup.width(248.).frame(frame).show(|ui| {
             ui.set_width(236.);
             ui.spacing_mut().item_spacing.y = 0.;
-            ScrollArea::vertical().max_height(290.).show(ui, |ui| {
-                let item = |ui: &mut Ui, key: &str| {
-                    let (_, r) = ui.allocate_space(vec2(236., 34.));
-                    (r, t.hit(ui, r, key))
-                };
-                if let Some(q) = suggestion {
-                    let (r, clicked) = item(ui, "suggested");
-                    fit(
-                        ui.painter(),
-                        r.left() + 10.,
-                        r.center().y,
-                        &format!("Review “{}”", q.body),
-                        216.,
-                        14.,
-                        "M",
-                        t.orange,
-                    );
-                    if clicked {
-                        self.v.go(Review(q.id));
-                    }
-                }
-                for s in self
+            let item = |ui: &mut Ui, key: &str| {
+                let (_, r) = ui.allocate_space(vec2(236., 34.));
+                (r, t.hit(ui, r, key))
+            };
+            let has_items = suggestion.is_some()
+                || current.is_some()
+                || self
                     .s
                     .streams
                     .iter()
-                    .filter(|s| !s.archived && !e.links.contains(&s.id))
-                {
-                    let (r, clicked) = item(ui, &format!("target-{}", s.id));
-                    sprite(
-                        ui.painter(),
-                        s.id as usize,
-                        pos2(r.left() + 18., r.center().y),
-                        1.5,
-                        t.dark,
-                    );
-                    fit(
-                        ui.painter(),
-                        r.left() + 35.,
-                        r.center().y,
-                        &s.name,
-                        189.,
-                        14.,
-                        "R",
-                        t.text,
-                    );
-                    if clicked {
-                        self.link(e, current, Some(s.id));
+                    .any(|s| !s.archived && !e.links.contains(&s.id));
+            if has_items {
+                ScrollArea::vertical().max_height(272.).show(ui, |ui| {
+                    if let Some(q) = suggestion {
+                        let (r, clicked) = item(ui, "suggested");
+                        fit(
+                            ui.painter(),
+                            r.left() + 10.,
+                            r.center().y,
+                            &format!("Review “{}”", q.body),
+                            216.,
+                            14.,
+                            "M",
+                            t.orange,
+                        );
+                        if clicked {
+                            self.v.go(Review(q.id));
+                        }
                     }
-                }
-                if let Some(id) = current {
-                    let (r, clicked) = item(ui, "open");
-                    label(
-                        ui.painter(),
-                        r.left() + 10.,
-                        r.center().y,
-                        "Open workstream",
-                        14.,
-                        "M",
-                        t.muted,
-                    );
-                    if clicked {
-                        self.v.go(Chat(id));
+                    for s in self
+                        .s
+                        .streams
+                        .iter()
+                        .filter(|s| !s.archived && !e.links.contains(&s.id))
+                    {
+                        let (r, clicked) = item(ui, &format!("target-{}", s.id));
+                        sprite(
+                            ui.painter(),
+                            s.id as usize,
+                            pos2(r.left() + 18., r.center().y),
+                            1.5,
+                            t.dark,
+                        );
+                        fit(
+                            ui.painter(),
+                            r.left() + 35.,
+                            r.center().y,
+                            &s.name,
+                            189.,
+                            14.,
+                            "R",
+                            t.text,
+                        );
+                        if clicked {
+                            self.link(e, current, Some(s.id));
+                        }
                     }
-                    let (r, clicked) = item(ui, "unlink");
-                    label(
-                        ui.painter(),
-                        r.left() + 10.,
-                        r.center().y,
-                        "Unlink",
-                        14.,
-                        "M",
-                        t.muted,
-                    );
-                    if clicked {
-                        self.link(e, current, None);
+                    if let Some(id) = current {
+                        let (r, clicked) = item(ui, "open");
+                        label(
+                            ui.painter(),
+                            r.left() + 10.,
+                            r.center().y,
+                            "Open workstream",
+                            14.,
+                            "M",
+                            t.muted,
+                        );
+                        if clicked {
+                            self.v.go(Chat(id));
+                        }
+                        let (r, clicked) = item(ui, "unlink");
+                        label(
+                            ui.painter(),
+                            r.left() + 10.,
+                            r.center().y,
+                            "Unlink",
+                            14.,
+                            "M",
+                            t.muted,
+                        );
+                        if clicked {
+                            self.link(e, current, None);
+                        }
                     }
-                }
-                if e.links.is_empty() && !e.pending && suggestion.is_none() {
-                    let (r, clicked) = item(ui, "resort");
-                    label(
-                        ui.painter(),
-                        r.left() + 10.,
-                        r.center().y,
-                        "Send to Sorting Hat",
-                        14.,
-                        "M",
-                        t.ink,
-                    );
-                    if clicked {
-                        (self.send)(Command::Resort {
-                            event: e.id,
-                            revision: e.revision,
-                        });
-                    }
-                }
-                let (r, clicked) = item(ui, "new");
+                });
+                let (_, div) = ui.allocate_space(vec2(236., 9.));
+                t.rule(
+                    ui.painter(),
+                    div.left() + 6.,
+                    div.center().y,
+                    div.width() - 12.,
+                );
+            }
+            if e.links.is_empty() && !e.pending && suggestion.is_none() {
+                let (r, clicked) = item(ui, "resort");
                 label(
                     ui.painter(),
                     r.left() + 10.,
                     r.center().y,
-                    "New workstream",
+                    "Send to Sorting Hat",
                     14.,
                     "M",
-                    t.orange,
+                    t.ink,
                 );
                 if clicked {
-                    self.v.go(New);
+                    (self.send)(Command::Resort {
+                        event: e.id,
+                        revision: e.revision,
+                    });
                 }
-            });
+            }
+            let (r, clicked) = item(ui, "new");
+            label(
+                ui.painter(),
+                r.left() + 10.,
+                r.center().y,
+                "New workstream",
+                14.,
+                "M",
+                t.orange,
+            );
+            if clicked {
+                self.v.go(New);
+            }
         });
     }
 
@@ -424,7 +447,7 @@ impl Desktop<'_> {
             );
             icon(
                 &p,
-                if selected { "down" } else { "arrow" },
+                if selected { Icon::Down } else { Icon::Arrow },
                 pos2(a.end() - 13., r.center().y),
                 16.,
                 a.t.subtle,
@@ -458,7 +481,7 @@ fn source_link(a: &Page, x: f32, y: f32, width: f32, url: &str) {
         .on_hover_cursor(CursorIcon::PointingHand)
         .on_hover_text(url);
     if row.hovered() {
-        a.ui.painter().rect_filled(r, 7, a.t.hover);
+        a.ui.painter().rect_filled(r, RADIUS_MD, a.t.hover);
     }
     label(
         a.ui.painter(),
@@ -484,10 +507,10 @@ fn source_link(a: &Page, x: f32, y: f32, width: f32, url: &str) {
     }
 }
 
-pub(super) fn source_icon(source: Source) -> &'static str {
+pub(super) fn source_icon(source: Source) -> Icon {
     if source == Source::Archived {
-        "events"
+        Icon::Events
     } else {
-        source.name()
+        Icon::from_source(source)
     }
 }

@@ -346,8 +346,8 @@ impl Desktop<'_> {
                 ui,
                 rect(w - 108., r.center().y - 17., 90., 34.),
                 "Dismiss",
-                "",
-                "",
+                None,
+                ButtonStyle::Ghost,
             ) {
                 (self.send)(Command::ClearNotice);
             }
@@ -485,7 +485,13 @@ impl Desktop<'_> {
         if let Some(id) = stream
             && !matches!(screen, Chat(_))
         {
-            if t.button(ui, rect(side + 15., 17., 34., 34.), "", "back", "") {
+            if t.button(
+                ui,
+                rect(side + 15., 17., 34., 34.),
+                "",
+                Some(Icon::Back),
+                ButtonStyle::Ghost,
+            ) {
                 self.v.go(Chat(id));
             }
             x += 29.;
@@ -506,28 +512,34 @@ impl Desktop<'_> {
                     )
                     .on_hover_cursor(CursorIcon::PointingHand)
                     .on_hover_text("Workstream settings");
-                if hit.hovered() {
-                    p.rect_filled(settings, 8, t.hover);
+                if screen == Workspace(id) {
+                    p.rect_filled(settings, RADIUS_MD, t.side);
+                } else if hit.hovered() || hit.has_focus() {
+                    p.rect_filled(settings, RADIUS_MD, t.hover);
                 }
-                icon(p, "settings", settings.center(), 18., t.muted);
-                if hit.clicked()
-                    && let Some(s) = self.s.stream(id)
-                {
-                    self.v.folder = s.folder.clone();
-
-                    self.v.go(Workspace(id));
+                if hit.has_focus() {
+                    p.rect_stroke(settings, RADIUS_MD, (1.5, t.orange), StrokeKind::Inside);
+                }
+                icon(p, Icon::Settings, settings.center(), 18., t.muted);
+                if hit.clicked() {
+                    if screen == Workspace(id) {
+                        self.v.go(Chat(id));
+                    } else if let Some(s) = self.s.stream(id) {
+                        self.v.folder = s.folder.clone();
+                        self.v.go(Workspace(id));
+                    }
                 }
                 end -= 46.;
                 for (next, glyph, name, count) in [
                     (
                         Agents(id),
-                        "agents",
+                        Icon::Agents,
                         "Agents",
                         self.s.tasks.iter().filter(|task| task.stream == id).count(),
                     ),
                     (
                         Events(Some(id)),
-                        "events",
+                        Icon::Events,
                         "Events",
                         self.s
                             .events
@@ -538,16 +550,16 @@ impl Desktop<'_> {
                 ] {
                     let text = count.to_string();
                     let size = (measure(p, &text, 12., "M") + 10.).max(20.);
-                    let r = rect(end - size - 88., 16., size + 88., 36.);
-                    if t.hit(ui, r, glyph) {
+                    let r = rect(end - size - 88., 16., size + 88., BTN_MD);
+                    if t.hit(ui, r, glyph.key()) {
                         self.v.go(if screen == next { Chat(id) } else { next });
                     }
                     if screen == next {
-                        p.rect_filled(r, 8, t.side);
+                        p.rect_filled(r, RADIUS_MD, t.side);
                     }
                     icon(p, glyph, pos2(r.left() + 17., 34.), 17., t.muted);
                     label(p, r.left() + 32., 34., name, 14., "M", t.ink);
-                    p.rect_filled(rect(end - size - 7., 24., size, 20.), 6, t.hover);
+                    p.rect_filled(rect(end - size - 7., 24., size, 20.), RADIUS_SM, t.hover);
                     p.text(
                         pos2(end - size / 2. - 7., 34.),
                         Align2::CENTER_CENTER,
@@ -592,7 +604,13 @@ impl Desktop<'_> {
                 self.v.go(Home);
             }
         }
-        if t.button(ui, rect(w - 51., 17., 34., 34.), "", "sidebar", "") {
+        if t.button(
+            ui,
+            rect(w - 51., 17., 34., 34.),
+            "",
+            Some(Icon::Sidebar),
+            ButtonStyle::Ghost,
+        ) {
             self.v.small = !self.v.small;
         }
         let screen = self.v.screen;
@@ -609,21 +627,21 @@ impl Desktop<'_> {
             (
                 Queue,
                 "Proposals",
-                "queue",
+                Some(Icon::Queue),
                 92.,
                 matches!(screen, Queue | Review(_)),
             ),
             (
                 Events(None),
                 "Events",
-                "events",
+                Some(Icon::Events),
                 133.,
                 screen == Events(None),
             ),
             (
                 Chat(0),
                 "The Sorting Hat",
-                "hat",
+                None,
                 174.,
                 screen.thread() == Some(0),
             ),
@@ -635,7 +653,7 @@ impl Desktop<'_> {
                 if full {
                     let text = count.to_string();
                     let size = (measure(p, &text, 13., "B") + 12.).max(23.);
-                    p.rect_filled(rect(w - 23. - size, cy - 11., size, 22.), 7, t.warm);
+                    p.rect_filled(rect(w - 23. - size, cy - 11., size, 22.), RADIUS_MD, t.warm);
                     p.text(
                         pos2(w - 23. - size / 2., cy),
                         Align2::CENTER_CENTER,
@@ -657,20 +675,28 @@ impl Desktop<'_> {
         if full {
             label(p, 24., 231., heading, 13., "M", t.subtle);
         }
-        if section.is_none() && t.button(ui, rect(w - 50., 215., 32., 32.), "", "plus", "") {
+        if section.is_none()
+            && t.button(
+                ui,
+                rect(w - 50., 215., BTN_SM, BTN_SM),
+                "",
+                Some(Icon::Plus),
+                ButtonStyle::Ghost,
+            )
+        {
             self.v.go(New);
         }
         let archive = self.s.streams.iter().any(|s| s.archived);
         let sections = [
-            (Bridges, "Bridges", "plug", !troubles.is_empty()),
-            (Tools, "MCP & Tools", "code", self.v.tools.is_some()),
+            (Bridges, "Bridges", Icon::Plug, !troubles.is_empty()),
+            (Tools, "MCP & Tools", Icon::Code, self.v.tools.is_some()),
             (
                 Models,
                 "Models & Sessions",
-                "agents",
+                Icon::Agents,
                 self.v.models.is_some(),
             ),
-            (Guidelines, "Guidelines", "Guideline", false),
+            (Guidelines, "Guidelines", Icon::Guideline, false),
         ];
         let rows = if section.is_some() {
             sections.len()
@@ -694,16 +720,16 @@ impl Desktop<'_> {
             ui.set_min_height(height);
             if let Some(active) = section {
                 for (s, name, glyph, dirty) in sections {
-                    if nav(ui, t, w, cy, name, glyph, active == s, None) {
+                    if nav(ui, t, w, cy, name, Some(glyph), active == s, None) {
                         self.v.go(s);
                     }
                     if dirty {
-                        let at = if full {
-                            pos2(w - 25., cy)
+                        let (at, r) = if full {
+                            (pos2(w - 25., cy), 3.5)
                         } else {
-                            pos2(47., cy - 9.)
+                            (pos2(47., cy - 9.), 3.)
                         };
-                        ui.painter().circle_filled(at, 3.5, t.orange);
+                        ui.painter().circle_filled(at, r, t.orange);
                     }
                     cy += 42.;
                 }
@@ -717,18 +743,34 @@ impl Desktop<'_> {
                     w,
                     cy,
                     &stream.name,
-                    "",
+                    None,
                     screen.thread() == Some(id),
                     Some(id),
                 ) {
                     self.v.go(Chat(id));
                 }
                 if waiting.iter().any(|item| item.stream() == id) {
-                    ui.painter().circle_filled(pos2(w - 25., cy), 3.5, t.orange);
+                    let (at, r) = if full {
+                        (pos2(w - 25., cy), 3.5)
+                    } else {
+                        (pos2(47., cy - 9.), 3.)
+                    };
+                    ui.painter().circle_filled(at, r, t.orange);
                 }
                 cy += 42.;
             }
-            if archive && nav(ui, t, w, cy, "Archived", "Archive", screen == Archive, None) {
+            if archive
+                && nav(
+                    ui,
+                    t,
+                    w,
+                    cy,
+                    "Archived",
+                    Some(Icon::Archive),
+                    screen == Archive,
+                    None,
+                )
+            {
                 self.v.go(Archive);
             }
         });
@@ -749,14 +791,14 @@ impl Desktop<'_> {
             } else {
                 format!("{before}{}{after}", c.name)
             };
-            let r = rect(13., cy - 16., w - 26., 32.);
+            let r = rect(13., cy - 16., w - 26., BTN_SM);
             let line = ui
                 .interact(r, ui.scope_id().with(("trouble", i)), Sense::click())
                 .on_hover_cursor(CursorIcon::PointingHand);
             if line.hovered() || line.has_focus() {
-                p.rect_filled(r, 9, t.hover);
+                p.rect_filled(r, RADIUS_MD, t.hover);
             }
-            p.circle_filled(pos2(34., cy), 3.5, t.orange);
+            p.circle_filled(pos2(34., cy), 3.5, t.danger);
             // Cut a long name, never the problem.
             let mut shown = text.clone();
             let mut keep = c.name.chars().count();
@@ -778,10 +820,13 @@ impl Desktop<'_> {
                 }
             }
         }
+        if full && lines > 0 {
+            t.rule(p, 13., h - 56., w - 26.);
+        }
         let (glyph, name) = if section.is_some() {
-            ("back", "Back to workspace")
+            (Icon::Back, "Back to workspace")
         } else {
-            ("settings", "Settings")
+            (Icon::Settings, "Settings")
         };
         if nav(
             ui,
@@ -789,7 +834,7 @@ impl Desktop<'_> {
             if full { w - 46. } else { w },
             h - 31.,
             name,
-            glyph,
+            Some(glyph),
             false,
             None,
         ) {
@@ -800,15 +845,15 @@ impl Desktop<'_> {
             });
         }
         if !full && section.is_none() && !troubles.is_empty() {
-            p.circle_filled(pos2(47., h - 40.), 3., t.orange);
+            p.circle_filled(pos2(47., h - 40.), 3., t.danger);
         }
         if full
             && t.button(
                 ui,
                 rect(w - 51., h - 48., 34., 34.),
                 "",
-                if t.dark { "sun" } else { "moon" },
-                "",
+                Some(if t.dark { Icon::Sun } else { Icon::Moon }),
+                ButtonStyle::Ghost,
             )
         {
             (self.send)(Command::SetDark(!t.dark));
@@ -836,19 +881,19 @@ impl Desktop<'_> {
         );
         if t.button(
             a.ui,
-            rect(mid - 183., a.y, 188., 40.),
+            rect(mid - 183., a.y, 188., BTN_LG),
             "Create workstream",
-            "plus",
-            "main",
+            Some(Icon::Plus),
+            ButtonStyle::Primary,
         ) {
             self.v.go(New);
         }
         if t.button(
             a.ui,
-            rect(mid + 16., a.y, 167., 40.),
+            rect(mid + 16., a.y, 167., BTN_LG),
             "Connect bridge",
-            "plug",
-            "outline",
+            Some(Icon::Plug),
+            ButtonStyle::Secondary,
         ) {
             self.v.go(Bridges);
         }
@@ -877,7 +922,7 @@ impl Desktop<'_> {
         );
         if a.action(
             "Create workstream",
-            "plus",
+            Some(Icon::Plus),
             primary(!self.v.name.trim().is_empty() && self.v.pending.is_none()),
         ) {
             self.v.pending = Some(Pending::Create(self.s.streams.last().map_or(0, |s| s.id)));
@@ -897,7 +942,7 @@ impl Desktop<'_> {
         for s in self.s.streams.iter().filter(|s| s.archived) {
             if a.row(
                 &format!("archive-{}", s.id),
-                "Archive",
+                Icon::Archive,
                 &s.name,
                 &s.folder,
                 "Open conversation",
@@ -915,27 +960,28 @@ fn nav(
     w: f32,
     cy: f32,
     name: &str,
-    glyph: &str,
+    glyph: Option<Icon>,
     selected: bool,
     stream: Option<Id>,
 ) -> bool {
     let p = ui.painter();
     let r = rect(13., cy - 19., w - 26., 38.);
+    let key = glyph.map(Icon::key).unwrap_or("hat");
     let row = ui
-        .interact(r, ui.scope_id().with((glyph, stream)), Sense::click())
+        .interact(r, ui.scope_id().with((key, stream)), Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand);
     if selected {
-        t.box_at(p, r, 9);
+        t.box_at(p, r, RADIUS_MD);
     } else if row.hovered() || row.has_focus() {
-        p.rect_filled(r, 9, t.hover);
+        p.rect_filled(r, RADIUS_MD, t.hover);
     }
     let at = pos2(34., cy);
     if let Some(id) = stream {
         sprite(p, id as usize, at, 1.7, t.dark);
-    } else if glyph == "hat" {
-        sorting_hat(p, at, 1.6, t.dark);
-    } else {
+    } else if let Some(glyph) = glyph {
         icon(p, glyph, at, 19., t.ink);
+    } else {
+        sorting_hat(p, at, 1.6, t.dark);
     }
     if w > 100. {
         fit(

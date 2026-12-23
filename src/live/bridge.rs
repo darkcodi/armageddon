@@ -117,30 +117,14 @@ impl BridgeEdit {
             t.muted,
         );
         let r = rect(a.x, a.y + 31., a.w, 46.);
-        p.rect(r, 9, t.bg, (1., t.line), StrokeKind::Inside);
-        let mut inner = a.ui.new_child(
-            UiBuilder::new()
-                .max_rect(r.shrink(12.))
-                .id_salt("credential"),
-        );
-        inner.set_clip_rect(a.ui.clip_rect().intersect(r));
-        let mut response = TextEdit::singleline(&mut *self.secret)
-            .interactive(!demo)
-            .password(true)
-            .margin(0)
-            .frame(Frame::NONE)
-            .font(font(16., "R"))
-            .text_color(t.text)
-            .desired_width(a.w - 24.)
-            .hint_text(if demo {
-                "No token needed"
-            } else if !stored {
-                "Enter token"
-            } else {
-                "Leave blank to keep current token"
-            })
-            .show(&mut inner);
-        response.state.clear_undoer();
+        let hint = if demo {
+            "No token needed"
+        } else if !stored {
+            "Enter token"
+        } else {
+            "Leave blank to keep current token"
+        };
+        t.password_input(a.ui, r, "credential", &mut self.secret, hint, !demo);
         a.y += 99.;
     }
 }
@@ -168,7 +152,7 @@ impl Desktop<'_> {
                     let open = self.v.expanded == Some(first.id);
                     if a.row(
                         source.name(),
-                        source.name(),
+                        Icon::from_source(source),
                         source.name(),
                         &format!("{} saved connections", saved.len()),
                         if open { "Hide" } else { "Manage" },
@@ -190,7 +174,7 @@ impl Desktop<'_> {
             }
             if a.row(
                 source.name(),
-                source.name(),
+                Icon::from_source(source),
                 source.name(),
                 description(source),
                 "Connect",
@@ -206,7 +190,7 @@ impl Desktop<'_> {
             }
             if a.row(
                 "custom-bridge",
-                "plus",
+                Icon::Plus,
                 "Custom bridge",
                 "Connect another tool using a bridge on this computer",
                 "Add",
@@ -229,7 +213,7 @@ impl Desktop<'_> {
         let detail = bridge_detail(c);
         if a.row(
             &format!("connection-{}", c.id),
-            source.name(),
+            Icon::from_source(source),
             &c.name,
             &detail,
             status,
@@ -277,7 +261,7 @@ impl Desktop<'_> {
             let (status, color) = connection_status(c, t);
             icon(
                 &p,
-                c.builtin().unwrap_or(Source::Protocol).name(),
+                Icon::from_source(c.builtin().unwrap_or(Source::Protocol)),
                 pos2(a.x + 21., a.y + 26.),
                 40.,
                 t.text,
@@ -309,8 +293,8 @@ impl Desktop<'_> {
                 } else {
                     "Resume bridge"
                 },
-                "",
-                "outline",
+                None,
+                ButtonStyle::Secondary,
             ) {
                 (self.send)(Command::Enable(id, !c.enabled));
             }
@@ -345,7 +329,13 @@ impl Desktop<'_> {
             } else {
                 format!("Connect {}", source.name())
             };
-            icon(&p, source.name(), pos2(a.x + 16., a.y + 16.), 29., t.text);
+            icon(
+                &p,
+                Icon::from_source(source),
+                pos2(a.x + 16., a.y + 16.),
+                29.,
+                t.text,
+            );
             label(&p, a.x + 46., a.y + 16., &title, 24., "B", t.text);
             a.y += 62.;
         } else {
@@ -386,14 +376,14 @@ impl Desktop<'_> {
                     "Remove the connection and its stored credential? Past deliveries remain in Events."
                 });
                 a.y += 15.;
-                if a.action("Confirm disconnect", "", "outline") {
+                if a.action("Confirm disconnect", None, ButtonStyle::Danger) {
                     self.v.pending = Some(Pending::Disconnect(id));
                     (self.send)(Command::Disconnect(id));
                 }
-                if t.button(a.ui, rect(a.x, a.y, 90., 37.), "Cancel", "", "") {
+                if t.ghost_button(a.ui, a.x, a.y, BTN_MD, "Cancel", None) {
                     self.v.bridge.disconnect = false;
                 }
-            } else if t.button(a.ui, rect(a.x, a.y, 165., 37.), "Disconnect bridge", "", "") {
+            } else if t.ghost_button(a.ui, a.x, a.y, BTN_MD, "Disconnect bridge", None) {
                 self.v.bridge.disconnect = true;
             }
             a.y += 48.;
@@ -502,13 +492,13 @@ impl Desktop<'_> {
                 } else {
                     "Save countdown"
                 };
-                if a.action(title, "", primary(level.is_some()))
-                    && let Some(level) = level
-                {
+                let (confirm, left) = a.action_at(a.end(), title, None, primary(level.is_some()));
+                if confirm && let Some(level) = level {
                     (self.send)(Command::Policy(c.id, kind.clone(), level));
                     self.v.bridge.permission = None;
                 }
-                if t.button(a.ui, rect(a.end() - 282., a.y, 85., 37.), "Cancel", "", "") {
+                let (cancel, _) = a.action_at(left - 10., "Cancel", None, ButtonStyle::Ghost);
+                if cancel {
                     self.v.bridge.permission = None;
                 }
                 a.y += 64.;
@@ -585,9 +575,9 @@ fn connection_status(c: &Connection, t: &Theme) -> (&'static str, Color32) {
     match c.condition(domain::now()) {
         Condition::Paused => ("Paused", t.subtle),
         Condition::Starting => ("Starting…", t.muted),
-        Condition::Offline => ("Offline", t.orange),
-        Condition::NeedsSettings if signs_in(c) => ("Can’t sign in", t.orange),
-        Condition::Failed => ("Failed", t.orange),
+        Condition::Offline => ("Offline", t.danger),
+        Condition::NeedsSettings if signs_in(c) => ("Can’t sign in", t.danger),
+        Condition::Failed => ("Failed", t.danger),
         Condition::Behind => ("Behind schedule", t.orange),
         Condition::CatchingUp => ("Catching up", t.muted),
         Condition::Scanning => ("Scanning…", t.muted),
@@ -613,4 +603,127 @@ pub(super) fn trouble(c: &Connection) -> Option<(&'static str, &'static str)> {
         }
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wired_connection(
+        source: Source,
+        online: bool,
+        state: armageddon_proto::BridgeState,
+        status: &str,
+    ) -> Connection {
+        let hello: armageddon_proto::Hello = serde_json::from_value(serde_json::json!({
+            "protocol": "1.0",
+            "bridge": {"name": "Test", "version": "1"},
+            "base_url": "http://127.0.0.1:8888",
+            "system": "gitlab",
+            "state": state,
+            "scopes": [],
+            "event_kinds": [],
+            "action_kinds": [],
+            "request_kinds": []
+        }))
+        .unwrap();
+        Connection {
+            id: 1,
+            source: Source::Protocol,
+            name: source.name().into(),
+            enabled: true,
+            status: status.into(),
+            wire: Some(Box::new(domain::Registration {
+                mode: if source == Source::Protocol {
+                    domain::BridgeMode::Url
+                } else {
+                    domain::BridgeMode::Builtin(source)
+                },
+                hello: Some(hello),
+                online,
+                ..Default::default()
+            })),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn connection_status_uses_danger_for_offline_failed_and_sign_in_errors() {
+        for dark in [false, true] {
+            let t = Theme::new(dark);
+
+            let offline = wired_connection(
+                Source::GitLab,
+                false,
+                armageddon_proto::BridgeState::Ok,
+                "Offline",
+            );
+            assert_eq!(connection_status(&offline, &t), ("Offline", t.danger));
+
+            let cant_sign_in = wired_connection(
+                Source::GitLab,
+                true,
+                armageddon_proto::BridgeState::NeedsSettings,
+                "Unauthorized",
+            );
+            assert_eq!(
+                connection_status(&cant_sign_in, &t),
+                ("Can’t sign in", t.danger)
+            );
+
+            let slack_needs_settings = wired_connection(
+                Source::Slack,
+                true,
+                armageddon_proto::BridgeState::NeedsSettings,
+                "Configure",
+            );
+            assert_eq!(
+                connection_status(&slack_needs_settings, &t),
+                ("Needs attention", t.orange)
+            );
+
+            let mut failed = wired_connection(
+                Source::GitLab,
+                true,
+                armageddon_proto::BridgeState::Ok,
+                "Ready",
+            );
+            failed.interval = 5;
+            failed.scopes = vec!["acme/repo".into()];
+            failed
+                .wire
+                .as_mut()
+                .unwrap()
+                .hello
+                .as_mut()
+                .unwrap()
+                .scopes
+                .try_push(
+                    serde_json::from_value(serde_json::json!({
+                        "id": "acme/repo",
+                        "kind": "project",
+                        "label": "acme/repo",
+                        "interval_seconds": 300
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+            let now = domain::now();
+            failed.prepare_scans(now - 600, false);
+            for i in 0..3 {
+                let to = now - 300 + i * 60;
+                failed.record_scans(
+                    vec![domain::Coverage {
+                        at: to,
+                        window: Some(Window { from: to - 60, to }),
+                        scope: "acme/repo".into(),
+                        error: Some("500".into()),
+                        ..Default::default()
+                    }],
+                    to,
+                );
+            }
+            assert_eq!(connection_status(&failed, &t), ("Failed", t.danger));
+        }
+    }
 }

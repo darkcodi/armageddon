@@ -20,15 +20,21 @@ impl Slot {
     fn style(self, t: &Theme) -> (&'static str, Color32) {
         match self {
             Self::Complete => ("Complete", t.green),
-            Self::Partial => (
-                "Partial",
-                if t.dark { rgb(0xf7c56c) } else { rgb(0xd89319) },
-            ),
-            Self::Failed => ("Failed", if t.dark { rgb(0xff8387) } else { rgb(0xd14350) }),
+            Self::Partial => ("Partial", t.warning),
+            Self::Failed => ("Failed", t.danger),
             Self::Gap => (
                 "No data",
                 if t.dark { rgb(0x515357) } else { rgb(0xd6d7d8) },
             ),
+        }
+    }
+
+    fn text_color(self, t: &Theme) -> Color32 {
+        match self {
+            Self::Complete => t.green,
+            Self::Partial => t.warning_text,
+            Self::Failed => t.danger,
+            Self::Gap => t.muted,
         }
     }
 }
@@ -194,14 +200,14 @@ fn scope_status(
         return ("Paused", t.muted);
     }
     if bar.health == Health::Broken {
-        return ("Three consecutive failures", Slot::Failed.style(t).1);
+        return ("Three consecutive failures", Slot::Failed.text_color(t));
     }
     let latest = bar.slots[SLOTS - 1];
     match latest {
-        Slot::Failed => ("Last scan failed", Slot::Failed.style(t).1),
-        Slot::Partial => ("Last scan partial", Slot::Partial.style(t).1),
-        _ if bar.health == Health::Stale => ("Behind schedule", Slot::Partial.style(t).1),
-        _ if watch.incomplete() => ("Incomplete", Slot::Partial.style(t).1),
+        Slot::Failed => ("Last scan failed", Slot::Failed.text_color(t)),
+        Slot::Partial => ("Last scan partial", Slot::Partial.text_color(t)),
+        _ if bar.health == Health::Stale => ("Behind schedule", Slot::Partial.text_color(t)),
+        _ if watch.incomplete() => ("Incomplete", Slot::Partial.text_color(t)),
         _ if watch.covered.is_empty() => ("Awaiting first scan", t.muted),
         _ => ("Last scan complete", t.green),
     }
@@ -245,7 +251,7 @@ impl Desktop<'_> {
             && c.wire.as_ref().is_none_or(|w| w.online);
 
         label(&p, a.x, a.y + 18., "Last 24 hours", 18., "B", t.text);
-        if a.action("Scan now", "scan", if can_scan { "main" } else { "off" }) {
+        if a.action("Scan now", Some(Icon::Scan), primary(can_scan)) {
             (self.send)(Command::Scan(c.id));
         }
 
@@ -375,27 +381,36 @@ impl Desktop<'_> {
             let mid = a.y + SCAN_ROW_HEIGHT / 2.;
             let name = scope_label(c, &r.scope);
             let at = timestamp(r.at);
-            let at_w = measure(&p, &at, 12.5, "R");
-            let (state, color) = if let Some(error) = &r.error {
+            let at_w = measure(&p, &at, 12., "R");
+            let (state, slot) = if let Some(error) = &r.error {
                 let status = if r.partial { "Partial" } else { "Failed" };
-                let color = if r.partial {
-                    Slot::Partial.style(t).1
+                let slot = if r.partial {
+                    Slot::Partial
                 } else {
-                    Slot::Failed.style(t).1
+                    Slot::Failed
                 };
-                (format!("{status} · {error}"), color)
+                (format!("{status} · {error}"), slot)
             } else {
                 let noun = if r.count == 1 { "event" } else { "events" };
-                (format!("Complete · {} {noun}", r.count), t.green)
+                (format!("Complete · {} {noun}", r.count), Slot::Complete)
             };
-            p.rect_filled(rect(a.x, mid - 3.5, 7., 7.), 2, color);
+            p.rect_filled(rect(a.x, mid - 3.5, 7., 7.), 2, slot.style(t).1);
             let name_x = a.x + 15.;
             let name_w = (a.w * 0.28).clamp(90., 190.);
             let state_x = name_x + name_w + 12.;
             let state_w = (a.end() - at_w - 12. - state_x).max(60.);
             fit(&p, name_x, mid, name, name_w, 13., "M", t.text);
-            fit(&p, state_x, mid, &state, state_w, 13., "R", color);
-            right(&p, a.end(), mid, &at, 12.5, t.muted);
+            fit(
+                &p,
+                state_x,
+                mid,
+                &state,
+                state_w,
+                13.,
+                "R",
+                slot.text_color(t),
+            );
+            right(&p, a.end(), mid, &at, 12., t.muted);
             let tip = match r.window {
                 Some(w) => format!("{name}  ·  {state}\n{}", scan_range(w)),
                 None => format!("{name}  ·  {state}"),
@@ -565,5 +580,43 @@ mod tests {
                 "acme/beta"
             ]
         );
+    }
+
+    fn contrast_ratio(a: Color32, b: Color32) -> f64 {
+        let luminance = |c: Color32| {
+            let ch = |v: u8| {
+                let s = v as f64 / 255.0;
+                if s <= 0.03928 {
+                    s / 12.92
+                } else {
+                    ((s + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * ch(c.r()) + 0.7152 * ch(c.g()) + 0.0722 * ch(c.b())
+        };
+        let (l1, l2) = (luminance(a), luminance(b));
+        let (hi, lo) = if l1 > l2 { (l1, l2) } else { (l2, l1) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn slot_colors_use_semantic_tokens_and_pass_aa_text_contrast() {
+        for dark in [false, true] {
+            let t = Theme::new(dark);
+            assert_eq!(Slot::Partial.style(&t).1, t.warning);
+            assert_eq!(Slot::Partial.text_color(&t), t.warning_text);
+            assert!(
+                contrast_ratio(Slot::Partial.text_color(&t), t.bg) >= 4.5,
+                "Partial text contrast failed (dark={dark})"
+            );
+            assert_eq!(Slot::Failed.style(&t).1, t.danger);
+            assert_eq!(Slot::Failed.text_color(&t), t.danger);
+            assert!(
+                contrast_ratio(Slot::Failed.text_color(&t), t.bg) >= 4.5,
+                "Failed text contrast failed (dark={dark})"
+            );
+            assert_eq!(Slot::Complete.text_color(&t), t.green);
+            assert_eq!(Slot::Gap.text_color(&t), t.muted);
+        }
     }
 }

@@ -63,7 +63,7 @@ fn status(q: &Proposal, t: &Theme) -> (&'static str, Color32) {
         Status::Sent if matches!(q.change, Change::Tool(_)) => ("Completed", t.green),
         Status::Sent => ("Sent", t.green),
         Status::Unknown => ("Unconfirmed", t.orange),
-        Status::Failed if q.waiting() => ("Failed", t.orange),
+        Status::Failed if q.waiting() => ("Failed", t.danger),
         Status::Failed => ("Failed", t.muted),
     }
 }
@@ -111,19 +111,21 @@ fn changes(diff: &str) -> Cow<'_, str> {
 }
 
 impl Desktop<'_> {
-    fn glyph(&self, q: &Proposal) -> &'static str {
+    fn glyph(&self, q: &Proposal) -> Icon {
         match q.change {
-            Change::Archive => "Archive",
-            Change::Guideline(_) => "Guideline",
-            Change::Tool(_) | Change::Push => "code",
-            _ if let Some(to) = &q.item => self.s.connection(to.connection).map_or("agents", |c| {
-                events::source_icon(c.builtin().unwrap_or(c.source))
-            }),
+            Change::Archive => Icon::Archive,
+            Change::Guideline(_) => Icon::Guideline,
+            Change::Tool(_) | Change::Push => Icon::Code,
+            _ if let Some(to) = &q.item => {
+                self.s.connection(to.connection).map_or(Icon::Agents, |c| {
+                    events::source_icon(c.builtin().unwrap_or(c.source))
+                })
+            }
             _ => q
                 .events
                 .first()
                 .and_then(|id| self.s.event(*id))
-                .map_or("agents", |e| events::source_icon(e.source)),
+                .map_or(Icon::Agents, |e| events::source_icon(e.source)),
         }
     }
 
@@ -169,7 +171,7 @@ impl Desktop<'_> {
                 }
             }
             if rows.next().is_some() {
-                if a.action("Show more", "down", "outline") {
+                if a.action("Show more", Some(Icon::Down), ButtonStyle::Secondary) {
                     self.v.limit += 100;
                 }
                 a.y += 43.;
@@ -204,7 +206,7 @@ impl Desktop<'_> {
             );
             if !a.row(
                 &format!("question-{id}"),
-                "question",
+                Icon::Question,
                 if preview.is_empty() {
                     "Question"
                 } else {
@@ -255,7 +257,7 @@ impl Desktop<'_> {
                 "B",
                 a.t.text,
             );
-            if a.action("Open workstream", "arrow", "") {
+            if a.action("Open workstream", Some(Icon::Arrow), ButtonStyle::Ghost) {
                 self.v.go(Chat(s.id));
             }
             a.y += 60.;
@@ -289,14 +291,15 @@ impl Desktop<'_> {
 
     fn merge_picker(&mut self, b: &mut Page, q: &Proposal) {
         let t = b.t;
-        let r = rect(b.x + 84., b.y, 132., 37.);
+        let left = b.x + measure(b.ui.painter(), "Reject", 14., "M") + 18.;
+        let r = rect(left, b.y, 132., BTN_MD);
         let response =
             b.ui.interact(r, b.ui.scope_id().with("merge"), Sense::click())
                 .on_hover_cursor(CursorIcon::PointingHand);
         let popup = Popup::from_toggle_button_response(&response).align(RectAlign::BOTTOM_START);
         let p = b.ui.painter();
         if response.hovered() || response.has_focus() || popup.is_open() {
-            p.rect_filled(r, 8, t.hover);
+            p.rect_filled(r, RADIUS_MD, t.hover);
         }
         label(
             p,
@@ -309,7 +312,7 @@ impl Desktop<'_> {
         );
         icon(
             p,
-            "down",
+            Icon::Down,
             pos2(r.right() - 16., r.center().y),
             14.,
             t.subtle,
@@ -318,12 +321,12 @@ impl Desktop<'_> {
             .inner_margin(6)
             .fill(t.pop)
             .stroke((1., t.line))
-            .corner_radius(11);
+            .corner_radius(RADIUS_LG);
         popup.width(294.).frame(frame).show(|ui| {
             ui.set_width(282.);
             ScrollArea::vertical().max_height(260.).show(ui, |ui| {
                 for s in self.s.streams.iter().filter(|s| !s.archived) {
-                    let (_, r) = ui.allocate_space(vec2(282., 36.));
+                    let (_, r) = ui.allocate_space(vec2(282., BTN_MD));
                     if t.hit(ui, r, &format!("merge-{}-{}-{}", q.id, q.revision, s.id)) {
                         (self.send)(Command::Merge {
                             id: q.id,
@@ -414,6 +417,14 @@ impl Desktop<'_> {
             let draw = if exact { verbatim } else { para };
             draw(&p, left, y, width, &visible(&p, text, exact), size, color)
         };
+        let show_payload = |y, text: &str, size, color| {
+            let shown = visible(&p, text, exact);
+            if exact {
+                t.code_box(&p, left, y, width, &shown, 14.)
+            } else {
+                para(&p, left, y, width, &shown, size, color)
+            }
+        };
         if q.change == Change::Create && q.events.len() > 1 {
             b.note(&format!("{} related events", q.events.len()));
             b.y += 15.;
@@ -439,7 +450,7 @@ impl Desktop<'_> {
             } else {
                 q.original.as_str().into()
             };
-            b.y = show(b.y + 5., &original, 15., t.ink) + 16.;
+            b.y = show_payload(b.y + 5., &original, 15., t.ink) + 16.;
             if q.change != Change::Push {
                 b.note("Proposed");
                 b.y += 5.;
@@ -455,7 +466,7 @@ impl Desktop<'_> {
             }
             if b.action(
                 "Save draft",
-                "",
+                None,
                 primary(valid && !edit.body.trim().is_empty()),
             ) {
                 (self.send)(Command::Edit {
@@ -464,13 +475,13 @@ impl Desktop<'_> {
                     body: edit.body.trim().into(),
                 });
             }
-            if t.button(b.ui, rect(b.x, b.y, 87., 36.), "Cancel", "", "") {
+            if t.ghost_button(b.ui, b.x, b.y, BTN_MD, "Cancel", None) {
                 self.v.edits.remove(&q.id);
             }
-            b.y += 36.;
+            b.y += BTN_MD;
         } else {
             if !q.body.is_empty() {
-                b.y = show(b.y, &q.body, 16., t.text) + 15.;
+                b.y = show_payload(b.y, &q.body, 16., t.text) + 15.;
             }
             if !q.note.is_empty() {
                 b.y = show(b.y, &q.note, 15., t.muted) + 14.;
@@ -499,28 +510,28 @@ impl Desktop<'_> {
             if q.status == Status::Unknown {
                 b.note("Check the destination before recording the outcome. Neither button resends the action.");
                 b.y += 14.;
-                if b.action("Verified sent", "check", "outline") {
+                if b.action("Verified sent", Some(Icon::Check), ButtonStyle::Secondary) {
                     (self.send)(decide(true));
                 }
                 if t.button(
                     b.ui,
-                    rect(b.x, b.y, 160., 37.),
+                    rect(b.x, b.y, 160., BTN_MD),
                     "Verified not sent",
-                    "",
-                    "outline",
+                    None,
+                    ButtonStyle::Secondary,
                 ) {
                     (self.send)(decide(false));
                 }
-                b.y += 37.;
+                b.y += BTN_MD;
             } else if pending(q) {
-                if t.button(b.ui, rect(b.x - 8., b.y, 82., 37.), "Reject", "", "") {
+                if t.ghost_button(b.ui, b.x, b.y, BTN_MD, "Reject", None) {
                     (self.send)(decide(false));
                 }
                 if q.change == Change::Create && self.s.streams.iter().any(|s| !s.archived) {
                     self.merge_picker(&mut b, q);
                 }
                 if matches!(q.status, Status::Countdown(_)) {
-                    if b.action("Hold for review", "", "outline") {
+                    if b.action("Hold for review", None, ButtonStyle::Secondary) {
                         (self.send)(Command::Edit {
                             id: q.id,
                             revision: q.revision,
@@ -528,50 +539,17 @@ impl Desktop<'_> {
                         });
                     }
                 } else {
-                    if b.action("Approve", "check", "main") {
+                    let (approve, left) =
+                        b.action_at(b.end(), "Approve", Some(Icon::Check), ButtonStyle::Primary);
+                    if approve {
                         (self.send)(decide(true));
                     }
                     if matches!(
                         q.change,
                         Change::Action(_) | Change::Create | Change::Guideline(_)
-                    ) && t.button(
-                        b.ui,
-                        rect(b.end() - 218., b.y, 80., 37.),
-                        "Edit",
-                        "edit",
-                        "outline",
-                    ) {
-                        self.v.edits.insert(
-                            q.id,
-                            TextEditState {
-                                revision: q.revision,
-                                body: q.body.clone(),
-                            },
-                        );
-                    }
-                }
-                b.y += 37.;
-            } else if q.waiting() || self.s.can_send_again(q) {
-                // A send that failed, until it is put aside.
-                if !q.waiting() {
-                    let made = format!("{}   ·   Proposal #{}", timestamp(q.at), q.id);
-                    fit(&p, b.x, b.y + 18., &made, b.w - 210., 15., "R", t.muted);
-                } else if t.button(b.ui, rect(b.x - 8., b.y, 94., 37.), "Put aside", "", "") {
-                    (self.send)(decide(false));
-                }
-                if self.s.can_send_again(q) {
-                    let style = if q.waiting() { "main" } else { "outline" };
-                    if b.action("Try again", "", style) {
-                        (self.send)(decide(true));
-                    }
-                    if matches!(q.change, Change::Action(_))
-                        && t.button(
-                            b.ui,
-                            rect(b.end() - 192., b.y, 80., 37.),
-                            "Edit",
-                            "edit",
-                            "outline",
-                        )
+                    ) && b
+                        .action_at(left - 10., "Edit", Some(Icon::Edit), ButtonStyle::Secondary)
+                        .0
                     {
                         self.v.edits.insert(
                             q.id,
@@ -582,14 +560,188 @@ impl Desktop<'_> {
                         );
                     }
                 }
-                b.y += 37.;
+                b.y += BTN_MD;
+            } else if q.waiting() || self.s.can_send_again(q) {
+                // A send that failed, until it is put aside.
+                if !q.waiting() {
+                    let made = format!("{}   ·   Proposal #{}", timestamp(q.at), q.id);
+                    fit(&p, b.x, b.y + 18., &made, b.w - 210., 15., "R", t.muted);
+                } else if t.ghost_button(b.ui, b.x, b.y, BTN_MD, "Put aside", None) {
+                    (self.send)(decide(false));
+                }
+                if self.s.can_send_again(q) {
+                    let style = if q.waiting() {
+                        ButtonStyle::Primary
+                    } else {
+                        ButtonStyle::Secondary
+                    };
+                    let (retry, left) = b.action_at(b.end(), "Try again", None, style);
+                    if retry {
+                        (self.send)(decide(true));
+                    }
+                    if matches!(q.change, Change::Action(_))
+                        && b.action_at(left - 10., "Edit", Some(Icon::Edit), ButtonStyle::Secondary)
+                            .0
+                    {
+                        self.v.edits.insert(
+                            q.id,
+                            TextEditState {
+                                revision: q.revision,
+                                body: q.body.clone(),
+                            },
+                        );
+                    }
+                }
+                b.y += BTN_MD;
             } else {
                 b.note(&format!("{}   ·   Proposal #{}", timestamp(q.at), q.id));
             }
         }
         let r = rect(x, y, w, b.y - y + 20.);
-        p.set(bg, Shape::rect_filled(r, 15, t.pop));
-        p.rect_stroke(r, 15, (1., t.line), StrokeKind::Inside);
+        p.set(bg, Shape::rect_filled(r, RADIUS_XL, t.pop));
+        p.rect_stroke(r, RADIUS_XL, (1., t.line), StrokeKind::Inside);
         a.y = r.bottom() + 12.;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_waiting_proposal_uses_danger_color() {
+        let mut q = Proposal {
+            change: Change::Action("message.send".into()),
+            status: Status::Failed,
+            undelivered: true,
+            ..Default::default()
+        };
+        for dark in [false, true] {
+            let t = Theme::new(dark);
+            let (label, color) = status(&q, &t);
+            assert_eq!(label, "Failed");
+            assert_eq!(color, t.danger);
+        }
+        q.undelivered = false;
+        let t = Theme::new(false);
+        assert_eq!(status(&q, &t), ("Failed", t.muted));
+    }
+
+    #[test]
+    fn permission_card_draws_recessed_code_box_with_escaped_command() {
+        let ctx = Context::default();
+        setup(&ctx);
+        let t = Theme::new(false);
+        let mut live = Live::new(&ctx);
+        let state = State::default();
+        let q = Proposal {
+            id: 1,
+            change: Change::Permission(0),
+            target: "Subagent · Bash".into(),
+            body: "echo \u{202e}safe".into(),
+            status: Status::Pending,
+            ..Default::default()
+        };
+
+        let mut send = |_cmd| {};
+        let mut out = ctx.run_ui(RawInput::default(), |ui| {
+            let mut page = Page {
+                ui,
+                t: &t,
+                x: 20.,
+                y: 20.,
+                w: 600.,
+            };
+            let mut desktop = Desktop {
+                v: &mut live,
+                s: &state,
+                send: &mut send,
+                reasons: BTreeMap::new(),
+            };
+            desktop.card(&mut page, &q);
+        });
+        out.textures_delta.clear();
+
+        assert!(out.shapes.iter().any(|s| {
+            matches!(&s.shape, Shape::Rect(r) if r.fill == t.side && r.stroke.color == t.line)
+        }));
+        assert!(out.shapes.iter().any(|s| {
+            matches!(
+                &s.shape,
+                Shape::Text(text)
+                    if text.galley.job.sections.iter().all(|sec| sec.format.font_id.family == FontFamily::Monospace)
+                        && text.galley.text().contains("echo \\u{202e}safe")
+            )
+        }));
+    }
+
+    #[test]
+    fn edit_and_approve_buttons_have_exact_ten_pixel_gap() {
+        let ctx = Context::default();
+        setup(&ctx);
+        let t = Theme::new(false);
+        let mut live = Live::new(&ctx);
+        let state = State::default();
+        let q = Proposal {
+            id: 2,
+            change: Change::Action("message.send".into()),
+            target: "#eng".into(),
+            body: "Shipped the fix.".into(),
+            status: Status::Pending,
+            ..Default::default()
+        };
+
+        let mut send = |_cmd| {};
+        let mut out = ctx.run_ui(RawInput::default(), |ui| {
+            let mut page = Page {
+                ui,
+                t: &t,
+                x: 20.,
+                y: 20.,
+                w: 600.,
+            };
+            let mut desktop = Desktop {
+                v: &mut live,
+                s: &state,
+                send: &mut send,
+                reasons: BTreeMap::new(),
+            };
+            desktop.card(&mut page, &q);
+        });
+        out.textures_delta.clear();
+
+        let approve_rect = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Rect(r)
+                    if r.fill == rgb(0xd14111) && (r.rect.height() - BTN_MD).abs() < 0.1 =>
+                {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+            .expect("Approve button rect should be drawn");
+
+        let edit_rect = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Rect(r) if r.fill == t.pop && (r.rect.height() - BTN_MD).abs() < 0.1 => {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+            .expect("Edit button rect should be drawn");
+
+        assert!(
+            edit_rect.right() < approve_rect.left(),
+            "Edit ({edit_rect:?}) and Approve ({approve_rect:?}) must not overlap"
+        );
+        assert!(
+            (approve_rect.left() - edit_rect.right() - 10.).abs() < 0.1,
+            "Expected 10px gap, got {}",
+            approve_rect.left() - edit_rect.right()
+        );
     }
 }

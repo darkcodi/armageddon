@@ -85,7 +85,7 @@ impl Harness {
         });
         output.textures_delta.clear();
         let side = if self.live.small { 68. } else { 264. };
-        let orange = Theme::new(self.state.settings.dark).orange;
+        let theme = Theme::new(self.state.settings.dark);
         let mut look = Look {
             texts: vec![],
             dots: vec![],
@@ -97,7 +97,9 @@ impl Harness {
                 Shape::Text(t) => look
                     .texts
                     .push((t.galley.text().to_owned(), t.pos + t.galley.size() / 2.)),
-                Shape::Circle(c) if c.fill == orange && c.center.x < side => {
+                Shape::Circle(c)
+                    if (c.fill == theme.orange || c.fill == theme.danger) && c.center.x < side =>
+                {
                     look.dots.push(c.center)
                 }
                 _ => {}

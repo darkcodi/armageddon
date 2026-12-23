@@ -37,9 +37,9 @@ impl BridgeEdit {
                 ),
             ] {
                 let glyph = if mode == BridgeMode::Command {
-                    "Custom bridge"
+                    Icon::Custom
                 } else {
-                    "plug"
+                    Icon::Plug
                 };
                 if a.row(title, glyph, title, detail, "", a.t.muted) {
                     c.wire = Some(Box::new(Registration {
@@ -80,8 +80,8 @@ impl BridgeEdit {
                     } else {
                         "Copy bridge token"
                     },
-                    "",
-                    "outline",
+                    None,
+                    ButtonStyle::Secondary,
                 ) {
                     a.ui.ctx().copy_text(self.secret.to_string());
                     self.copied = true;
@@ -96,7 +96,7 @@ impl BridgeEdit {
             && !c.name.trim().is_empty()
             && !c.address.trim().is_empty()
             && (w.mode != BridgeMode::Url || self.copied && !self.secret.is_empty());
-        if a.action("Connect bridge", "", primary(ready)) {
+        if a.action("Connect bridge", None, primary(ready)) {
             c.name = c.name.trim().into();
             c.address = c.address.trim().into();
             return Some(Command::Connect {
@@ -172,29 +172,20 @@ impl BridgeEdit {
                 let secret = self.secrets.entry(prop.name.clone()).or_default();
                 label(a.ui.painter(), a.x, a.y + 10., &title, 15., "M", a.t.text);
                 let r = rect(a.x, a.y + 31., a.w, 46.);
-                a.ui.painter()
-                    .rect(r, 9, a.t.bg, (1., a.t.line), StrokeKind::Inside);
-                let mut inner = a.ui.new_child(
-                    UiBuilder::new()
-                        .max_rect(r.shrink(12.))
-                        .id_salt(("v1-secret", &prop.name)),
-                );
-                inner.set_clip_rect(a.ui.clip_rect().intersect(r));
                 let stored = settings.secrets_set.contains(&key);
-                let mut field = TextEdit::singleline(&mut **secret)
-                    .password(true)
-                    .margin(0)
-                    .frame(Frame::NONE)
-                    .font(font(16., "R"))
-                    .text_color(a.t.text)
-                    .desired_width(a.w - 24.)
-                    .hint_text(if stored {
-                        "Leave blank to keep the saved value"
-                    } else {
-                        "Enter secret"
-                    })
-                    .show(&mut inner);
-                field.state.clear_undoer();
+                let hint = if stored {
+                    "Leave blank to keep the saved value"
+                } else {
+                    "Enter secret"
+                };
+                a.t.password_input(
+                    a.ui,
+                    r,
+                    &format!("v1-secret-{}", prop.name),
+                    secret,
+                    hint,
+                    true,
+                );
                 a.y += 99.;
                 if !secret.is_empty() {
                     put.secrets
@@ -291,7 +282,7 @@ impl BridgeEdit {
         }
         a.note("Saving resets permissions and invalidates pending approvals for this bridge.");
         a.y += 18.;
-        let save = a.action("Save settings", "", primary(!invalid));
+        let save = a.action("Save settings", None, primary(!invalid));
         a.y += 54.;
         if save {
             self.secrets.clear();

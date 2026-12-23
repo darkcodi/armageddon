@@ -44,13 +44,19 @@ pub(super) fn page(ui: &mut Ui, phase: &Phase, dark: bool) -> Option<Choice> {
     }
     let (first, second) = (measure(p, "Try again", 14., "M") + 36., 76.);
     let left = mid - (first + 12. + second) / 2.;
-    let retry = t.button(ui, rect(left, y, first, 38.), "Try again", "", "main");
+    let retry = t.button(
+        ui,
+        rect(left, y, first, BTN_MD),
+        "Try again",
+        None,
+        ButtonStyle::Primary,
+    );
     let quit = t.button(
         ui,
-        rect(left + first + 12., y, second, 38.),
+        rect(left + first + 12., y, second, BTN_MD),
         "Quit",
-        "",
-        "outline",
+        None,
+        ButtonStyle::Secondary,
     );
     if retry {
         Some(Choice::Retry)

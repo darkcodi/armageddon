@@ -77,13 +77,21 @@ pub(super) fn actions<T: Clone>(
     let dirty = draft.is_some();
     let save = t.button(
         bar,
-        rect(right - 142., 16., 142., 37.),
+        rect(right - 142., 16., 142., BTN_MD),
         "Save changes",
-        "",
+        None,
         primary(dirty),
     );
     let shortcut = bar.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::S));
-    if dirty && t.button(bar, rect(right - 235., 16., 88., 37.), "Discard", "", "") {
+    if dirty
+        && t.button(
+            bar,
+            rect(right - 235., 16., 88., BTN_MD),
+            "Discard",
+            None,
+            ButtonStyle::Ghost,
+        )
+    {
         *draft = None;
     }
     if save || shortcut {
@@ -125,7 +133,7 @@ impl Desktop<'_> {
                 "M",
                 a.t.text,
             );
-            if a.action("Revoke", "", "outline") {
+            if a.action("Revoke", None, ButtonStyle::Secondary) {
                 (self.send)(Command::Grant(id, folder.clone(), false));
             }
             a.y += 48.;
@@ -139,7 +147,7 @@ impl Desktop<'_> {
         let folder = self.v.folder.trim().to_string();
         if a.action(
             "Grant folder access",
-            "",
+            None,
             primary(!folder.is_empty() && !s.folders.contains(&folder)),
         ) {
             (self.send)(Command::Grant(id, folder, true));
@@ -148,7 +156,7 @@ impl Desktop<'_> {
         if !s.files.is_empty() && s.folders.is_empty() {
             a.note("Only copies of your previous Git selection are shared until you grant a folder. Clear the selection to use live sessions without granting a folder.");
             a.y += 14.;
-            if a.action("Clear file selection", "", "outline") {
+            if a.action("Clear file selection", None, ButtonStyle::Secondary) {
                 (self.send)(Command::Files(id, vec![]));
             }
             a.y += 54.;
@@ -206,14 +214,18 @@ impl Desktop<'_> {
         a.note("Stop active tasks and close pending decisions. You can still read the conversation and its linked events.");
         a.y += 17.;
         if self.v.confirm {
-            if a.action("Confirm archive", "Archive", "main") {
+            if a.action("Confirm archive", Some(Icon::Archive), ButtonStyle::Danger) {
                 (self.send)(Command::Archive(id));
                 self.v.go(Chat(id));
             }
-            if a.t.button(a.ui, rect(a.x, a.y, 89., 37.), "Cancel", "", "") {
+            if a.t.ghost_button(a.ui, a.x, a.y, BTN_MD, "Cancel", None) {
                 self.v.confirm = false;
             }
-        } else if a.action("Archive workstream", "Archive", "outline") {
+        } else if a.action(
+            "Archive workstream",
+            Some(Icon::Archive),
+            ButtonStyle::Secondary,
+        ) {
             self.v.confirm = true;
         }
         a.y += 54.;
@@ -243,7 +255,7 @@ impl Desktop<'_> {
         }
         a.rule();
         a.y += 22.;
-        if a.action("Refresh", "scan", "outline") {
+        if a.action("Refresh", Some(Icon::Scan), ButtonStyle::Secondary) {
             (self.send)(Command::Discover);
         }
         a.subhead("MCP servers");
@@ -258,7 +270,7 @@ impl Desktop<'_> {
                 continue;
             };
             a.rule();
-            icon(&p, "plug", pos2(a.x + 13., a.y + 28.), 19., t.muted);
+            icon(&p, Icon::Plug, pos2(a.x + 13., a.y + 28.), 19., t.muted);
             fit(
                 &p,
                 a.x + 38.,
@@ -343,7 +355,7 @@ impl Desktop<'_> {
     }
 
     pub(super) fn guidelines(&mut self, a: &mut Page) {
-        if a.action("New guideline", "plus", "outline") {
+        if a.action("New guideline", Some(Icon::Plus), ButtonStyle::Secondary) {
             self.v.rule_scope = Some(false);
             self.v.rule = TextEditState::default();
             self.v.go(Guideline(0));
@@ -369,9 +381,15 @@ impl Desktop<'_> {
                 };
                 self.v.go(Guideline(g.id));
             }
-            icon(&p, "Guideline", pos2(a.x + 12., a.y + 39.), 20., t.muted);
+            icon(
+                &p,
+                Icon::Guideline,
+                pos2(a.x + 12., a.y + 39.),
+                20.,
+                t.muted,
+            );
             p.galley(pos2(a.x + 41., a.y + 27.), text, t.ink);
-            icon(&p, "edit", pos2(a.end() - 13., a.y + 39.), 17., t.muted);
+            icon(&p, Icon::Edit, pos2(a.end() - 13., a.y + 39.), 17., t.muted);
             a.y += height;
         }
     }
@@ -406,36 +424,44 @@ impl Desktop<'_> {
         a.y += 54.;
         let edit = &mut self.v.rule;
         a.field("Instruction", &mut edit.body, "When…", 170.);
-        let save = a.action(
-            "Save guideline",
-            "",
-            primary(!edit.body.trim().is_empty() && self.v.pending.is_none()),
-        );
-        let remove = id != 0
-            && a.t.button(
-                a.ui,
-                rect(a.x, a.y, 152., 37.),
-                if self.v.confirm {
-                    "Confirm removal"
-                } else {
-                    "Remove"
-                },
-                "",
-                "",
-            );
-        if save || (remove && self.v.confirm) {
-            self.v.pending = Some(Pending::Rule(
-                id,
-                if id == 0 { self.s.next } else { edit.revision },
-            ));
-            (self.send)(Command::Guideline {
-                sorting: self.v.rule_scope,
-                id,
-                revision: edit.revision,
-                text: save.then(|| edit.body.trim().to_owned()),
-            });
-        } else if remove {
-            self.v.confirm = true;
+        if id != 0 && self.v.confirm {
+            let confirm_style = if self.v.pending.is_none() {
+                ButtonStyle::Danger
+            } else {
+                ButtonStyle::Disabled
+            };
+            if a.action("Confirm removal", None, confirm_style) {
+                self.v.pending = Some(Pending::Rule(id, edit.revision));
+                (self.send)(Command::Guideline {
+                    sorting: self.v.rule_scope,
+                    id,
+                    revision: edit.revision,
+                    text: None,
+                });
+            }
+            if a.t.ghost_button(a.ui, a.x, a.y, BTN_MD, "Cancel", None) {
+                self.v.confirm = false;
+            }
+        } else {
+            if a.action(
+                "Save guideline",
+                None,
+                primary(!edit.body.trim().is_empty() && self.v.pending.is_none()),
+            ) {
+                self.v.pending = Some(Pending::Rule(
+                    id,
+                    if id == 0 { self.s.next } else { edit.revision },
+                ));
+                (self.send)(Command::Guideline {
+                    sorting: self.v.rule_scope,
+                    id,
+                    revision: edit.revision,
+                    text: Some(edit.body.trim().to_owned()),
+                });
+            }
+            if id != 0 && a.t.ghost_button(a.ui, a.x, a.y, BTN_MD, "Remove", None) {
+                self.v.confirm = true;
+            }
         }
         a.y += 50.;
     }

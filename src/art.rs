@@ -8,7 +8,95 @@ pub fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect {
 pub fn stroke(p: &Painter, points: Vec<Pos2>, width: f32, c: Color32) {
     p.add(Shape::line(points, Stroke::new(width, c)));
 }
-pub fn icon(p: &Painter, k: &str, at: Pos2, size: f32, c: Color32) {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Icon {
+    Clock,
+    To,
+    Plus,
+    Attach,
+    Scan,
+    Arrow,
+    Unlink,
+    Up,
+    Down,
+    Back,
+    Check,
+    Send,
+    Queue,
+    Events,
+    Sidebar,
+    Agents,
+    Settings,
+    Sun,
+    Moon,
+    Edit,
+    Plug,
+    Code,
+    #[allow(dead_code)]
+    Search,
+    Question,
+    Archive,
+    Guideline,
+    Slack,
+    Sentry,
+    Splunk,
+    Jira,
+    GitLab,
+    Custom,
+}
+
+impl Icon {
+    pub fn from_source(source: crate::domain::Source) -> Self {
+        use crate::domain::Source;
+        match source {
+            Source::GitLab => Self::GitLab,
+            Source::Slack => Self::Slack,
+            Source::Jira => Self::Jira,
+            Source::Sentry => Self::Sentry,
+            Source::Splunk => Self::Splunk,
+            Source::Archived | Source::Protocol => Self::Custom,
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Clock => "clock",
+            Self::To => "to",
+            Self::Plus => "plus",
+            Self::Attach => "attach",
+            Self::Scan => "scan",
+            Self::Arrow => "arrow",
+            Self::Unlink => "unlink",
+            Self::Up => "up",
+            Self::Down => "down",
+            Self::Back => "back",
+            Self::Check => "check",
+            Self::Send => "send",
+            Self::Queue => "queue",
+            Self::Events => "events",
+            Self::Sidebar => "sidebar",
+            Self::Agents => "agents",
+            Self::Settings => "settings",
+            Self::Sun => "sun",
+            Self::Moon => "moon",
+            Self::Edit => "edit",
+            Self::Plug => "plug",
+            Self::Code => "code",
+            Self::Search => "search",
+            Self::Question => "question",
+            Self::Archive => "Archive",
+            Self::Guideline => "Guideline",
+            Self::Slack => "Slack",
+            Self::Sentry => "Sentry",
+            Self::Splunk => "Splunk",
+            Self::Jira => "Jira",
+            Self::GitLab => "GitLab",
+            Self::Custom => "custom",
+        }
+    }
+}
+
+pub fn icon(p: &Painter, glyph: Icon, at: Pos2, size: f32, c: Color32) {
     let a = |x: f32, y: f32| at + vec2(x - 12., y - 12.) * size / 24.;
     let d = size / 24.;
     let path = |v: &[(f32, f32)]| stroke(p, v.iter().map(|(x, y)| a(*x, *y)).collect(), 1.8 * d, c);
@@ -30,20 +118,20 @@ pub fn icon(p: &Painter, k: &str, at: Pos2, size: f32, c: Color32) {
             Stroke::NONE,
         ));
     };
-    match k {
-        "clock" => {
+    match glyph {
+        Icon::Clock => {
             circle(12., 12., 9.);
             path(&[(12., 6.), (12., 12.), (16., 14.)]);
         }
-        "to" => {
+        Icon::To => {
             path(&[(3., 12.), (20., 12.)]);
             path(&[(14., 6.), (20., 12.), (14., 18.)]);
         }
-        "plus" | "attach" => {
+        Icon::Plus | Icon::Attach => {
             path(&[(4., 12.), (20., 12.)]);
             path(&[(12., 4.), (12., 20.)])
         }
-        "scan" => {
+        Icon::Scan => {
             path(&[(21., 4.), (21., 10.), (15., 10.)]);
             path(&[(3., 20.), (3., 14.), (9., 14.)]);
             for sign in [-1., 1.] {
@@ -59,38 +147,36 @@ pub fn icon(p: &Painter, k: &str, at: Pos2, size: f32, c: Color32) {
                 stroke(p, points, 1.8 * d, c);
             }
         }
-        "arrow" => path(&[(9., 6.), (15., 12.), (9., 18.)]),
-        "unlink" => {
-            // Two open chain ends and short break marks.
+        Icon::Arrow => path(&[(9., 6.), (15., 12.), (9., 18.)]),
+        Icon::Unlink => {
+            // Two diagonal chain-link halves separated by a crisp strike-through slash.
             for sign in [-1., 1.] {
                 let pts = [
-                    (13., 6.),
-                    (15.5, 3.5),
-                    (17.5, 2.6),
-                    (19.5, 2.9),
-                    (21.1, 4.5),
-                    (21.4, 6.5),
-                    (20.5, 8.5),
-                    (18., 11.),
+                    (11.5, 7.5),
+                    (14.5, 4.5),
+                    (17., 3.8),
+                    (19.3, 4.7),
+                    (20.2, 7.),
+                    (19.5, 9.5),
+                    (16.5, 12.5),
                 ];
                 let mirror = |(x, y): (f32, f32)| (12. + sign * (x - 12.), 12. + sign * (y - 12.));
                 path(&pts.map(mirror));
-                path(&[(8., 2.), (8., 6.)].map(mirror));
-                path(&[(2., 8.), (6., 8.)].map(mirror));
             }
+            path(&[(4., 4.), (20., 20.)]);
         }
-        "up" => path(&[(6., 15.), (12., 9.), (18., 15.)]),
-        "down" => path(&[(6., 9.), (12., 15.), (18., 9.)]),
-        "back" => {
+        Icon::Up => path(&[(6., 15.), (12., 9.), (18., 15.)]),
+        Icon::Down => path(&[(6., 9.), (12., 15.), (18., 9.)]),
+        Icon::Back => {
             path(&[(10., 5.), (3., 12.), (10., 19.)]);
             path(&[(3., 12.), (21., 12.)]);
         }
-        "check" => path(&[(3., 12.), (9., 18.), (21., 5.)]),
-        "send" => {
+        Icon::Check => path(&[(3., 12.), (9., 18.), (21., 5.)]),
+        Icon::Send => {
             path(&[(4., 12.), (12., 4.), (20., 12.)]);
             path(&[(12., 4.), (12., 21.)])
         }
-        "queue" => {
+        Icon::Queue => {
             path(&[
                 (2., 13.),
                 (6., 4.),
@@ -108,7 +194,7 @@ pub fn icon(p: &Painter, k: &str, at: Pos2, size: f32, c: Color32) {
                 (22., 13.),
             ]);
         }
-        "events" => path(&[
+        Icon::Events => path(&[
             (1., 12.),
             (6., 12.),
             (10., 3.),
@@ -116,18 +202,18 @@ pub fn icon(p: &Painter, k: &str, at: Pos2, size: f32, c: Color32) {
             (18., 12.),
             (23., 12.),
         ]),
-        "sidebar" => {
+        Icon::Sidebar => {
             frame(2., 4., 22., 20., 3.);
             path(&[(9., 4.), (9., 20.)]);
         }
-        "agents" => {
+        Icon::Agents => {
             circle(12., 5., 3.);
             circle(5., 19., 3.);
             circle(19., 19., 3.);
             path(&[(12., 8.), (12., 12.)]);
             path(&[(5., 16.), (5., 12.), (19., 12.), (19., 16.)]);
         }
-        "settings" => {
+        Icon::Settings => {
             let mut v = Vec::new();
             for j in 0..=48 {
                 let f = j as f32 * std::f32::consts::TAU / 48.;
@@ -137,7 +223,7 @@ pub fn icon(p: &Painter, k: &str, at: Pos2, size: f32, c: Color32) {
             stroke(p, v, 1.8 * d, c);
             circle(12., 12., 3.4);
         }
-        "sun" => {
+        Icon::Sun => {
             circle(12., 12., 4.5);
             for j in 0..8 {
                 let f = j as f32 * std::f32::consts::TAU / 8.;
@@ -145,7 +231,7 @@ pub fn icon(p: &Painter, k: &str, at: Pos2, size: f32, c: Color32) {
                 stroke(p, vec![at + 7. * d * v, at + 11. * d * v], 1.8 * d, c);
             }
         }
-        "moon" => {
+        Icon::Moon => {
             let mut v = Vec::new();
             for i in 0..=24 {
                 let t = 4.5 - i as f32 * 4.3 / 24.;
@@ -158,7 +244,7 @@ pub fn icon(p: &Painter, k: &str, at: Pos2, size: f32, c: Color32) {
             v.push(v[0]);
             stroke(p, v, 1.8 * d, c);
         }
-        "edit" => {
+        Icon::Edit => {
             path(&[
                 (4., 20.),
                 (5., 15.),
@@ -169,7 +255,7 @@ pub fn icon(p: &Painter, k: &str, at: Pos2, size: f32, c: Color32) {
             ]);
             path(&[(14., 6.), (18., 10.)]);
         }
-        "plug" => {
+        Icon::Plug => {
             path(&[(8., 2.), (8., 8.)]);
             path(&[(16., 2.), (16., 8.)]);
             path(&[(3., 8.), (21., 8.)]);
@@ -185,15 +271,15 @@ pub fn icon(p: &Painter, k: &str, at: Pos2, size: f32, c: Color32) {
             ]);
             path(&[(12., 18.), (12., 22.)]);
         }
-        "code" => {
+        Icon::Code => {
             path(&[(8., 6.), (2., 12.), (8., 18.)]);
             path(&[(16., 6.), (22., 12.), (16., 18.)]);
         }
-        "search" => {
+        Icon::Search => {
             circle(10., 10., 7.);
             path(&[(15., 15.), (21., 21.)]);
         }
-        "question" => {
+        Icon::Question => {
             circle(12., 12., 9.);
             path(&[
                 (9.2, 9.2),
@@ -208,18 +294,18 @@ pub fn icon(p: &Painter, k: &str, at: Pos2, size: f32, c: Color32) {
             ]);
             p.circle_filled(a(12., 16.9), 1.1 * d, c);
         }
-        "Archive" => {
+        Icon::Archive => {
             frame(2., 4., 22., 8., 1.5);
             path(&[(4., 8.), (4., 20.), (20., 20.), (20., 8.)]);
             path(&[(9., 12.), (15., 12.)]);
         }
-        "Guideline" => {
+        Icon::Guideline => {
             frame(4., 3., 20., 21., 2.5);
             path(&[(8., 8.), (16., 8.)]);
             path(&[(8., 12.), (16., 12.)]);
             path(&[(8., 16.), (13., 16.)]);
         }
-        "Slack" => {
+        Icon::Slack => {
             let mut v = vec2(1., 0.);
             for col in [0x36c5f0, 0x2eb67d, 0xecb22e, 0xe01e5a] {
                 let w = vec2(-v.y, v.x);
@@ -236,7 +322,7 @@ pub fn icon(p: &Painter, k: &str, at: Pos2, size: f32, c: Color32) {
                 v = w;
             }
         }
-        "Sentry" => {
+        Icon::Sentry => {
             let col = if c.r() > 150 {
                 rgb(0xc5a4ff)
             } else {
@@ -262,7 +348,7 @@ pub fn icon(p: &Painter, k: &str, at: Pos2, size: f32, c: Color32) {
             ][..];
             stroke(p, v.iter().map(|(x, y)| a(*x, *y)).collect(), 2. * d, col);
         }
-        "Splunk" => {
+        Icon::Splunk => {
             p.circle_filled(at, 11.6 * d, rgb(0x191c1e));
             stroke(
                 p,
@@ -271,7 +357,7 @@ pub fn icon(p: &Painter, k: &str, at: Pos2, size: f32, c: Color32) {
                 rgb(0x8bd246),
             );
         }
-        "Jira" => {
+        Icon::Jira => {
             for j in 0..3 {
                 let l = j as f32 * 5.;
                 fill(
@@ -287,8 +373,8 @@ pub fn icon(p: &Painter, k: &str, at: Pos2, size: f32, c: Color32) {
                 );
             }
         }
-        "GitLab" => gitlab(p, at, size),
-        _ => {
+        Icon::GitLab => gitlab(p, at, size),
+        Icon::Custom => {
             frame(2., 4., 22., 20., 3.);
             path(&[(5., 8.), (9., 12.), (5., 16.)]);
             path(&[(11., 16.), (17., 16.)]);
@@ -662,7 +748,7 @@ fn question_icon_and_scaled_frames_stay_consistent() {
     let mut out = ctx.run_ui(RawInput::default(), |ui| {
         icon(
             ui.painter(),
-            "question",
+            Icon::Question,
             pos2(50., 50.),
             26.,
             Color32::WHITE,
@@ -689,7 +775,7 @@ fn question_icon_and_scaled_frames_stay_consistent() {
         let mut out = ctx.run_ui(RawInput::default(), |ui| {
             icon(
                 ui.painter(),
-                "sidebar",
+                Icon::Sidebar,
                 pos2(50., 50.),
                 size,
                 Color32::WHITE,
@@ -733,7 +819,7 @@ fn gitlab_mark_has_separate_ears_and_a_gold_chin() {
     for size in [16., 20., 23., 24., 26.] {
         let center = pos2(50., 50.);
         let mut out = ctx.run_ui(RawInput::default(), |ui| {
-            icon(ui.painter(), "GitLab", center, size, Color32::WHITE);
+            icon(ui.painter(), Icon::GitLab, center, size, Color32::WHITE);
         });
         out.textures_delta.clear();
         let mut paths = vec![];
@@ -773,4 +859,30 @@ fn gitlab_mark_has_separate_ears_and_a_gold_chin() {
         assert_eq!(color_at(0., 0.), Some(rgb(0xe24329)));
         assert_eq!(color_at(0., 0.39), Some(rgb(0xfca326)));
     }
+}
+
+#[test]
+fn unlink_icon_renders_two_chain_halves_and_slash() {
+    let ctx = Context::default();
+    let mut out = ctx.run_ui(RawInput::default(), |ui| {
+        icon(
+            ui.painter(),
+            Icon::Unlink,
+            pos2(50., 50.),
+            17.,
+            Color32::WHITE,
+        );
+    });
+    out.textures_delta.clear();
+    let paths: Vec<_> = out
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            Shape::Path(p) => Some(p),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(paths.len(), 3);
+    assert!(paths.iter().any(|p| p.points.len() == 2));
+    assert_eq!(paths.iter().filter(|p| p.points.len() > 2).count(), 2);
 }

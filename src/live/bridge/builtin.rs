@@ -260,10 +260,10 @@ impl BridgeEdit {
             a.y += 12.;
             if a.t.button(
                 a.ui,
-                rect(a.end() - 150., a.y + 35., 150., 37.),
+                rect(a.end() - 150., a.y + 35., 150., BTN_MD),
                 &format!("Remove search {}", i + 1),
-                "",
-                "",
+                None,
+                ButtonStyle::Ghost,
             ) {
                 remove = Some(i);
             }
@@ -307,10 +307,10 @@ impl BridgeEdit {
         if self.queries.len() < splunk_bridge::settings::MAX_QUERIES {
             if a.t.button(
                 a.ui,
-                rect(a.x, a.y, 150., 37.),
+                rect(a.x, a.y, 150., BTN_MD),
                 "Add search",
-                "plus",
-                "outline",
+                Some(Icon::Plus),
+                ButtonStyle::Secondary,
             ) {
                 self.queries.push(Query::default());
             }
@@ -485,12 +485,13 @@ impl BridgeEdit {
             } else {
                 "Advanced settings"
             };
-            if a.t.button(
+            if a.t.ghost_button(
                 a.ui,
-                rect(a.x - 8., a.y, 213., 37.),
+                a.x,
+                a.y,
+                BTN_MD,
                 title,
-                if self.advanced { "up" } else { "down" },
-                "",
+                Some(if self.advanced { Icon::Up } else { Icon::Down }),
             ) {
                 self.advanced = !self.advanced;
             }
@@ -568,7 +569,7 @@ impl BridgeEdit {
                 .trim()
                 .parse::<u32>()
                 .is_ok_and(|n| (1..=60).contains(&n));
-        let save = a.action(button, "", primary(ready));
+        let save = a.action(button, None, primary(ready));
         a.y += 57.;
         if !save {
             return None;

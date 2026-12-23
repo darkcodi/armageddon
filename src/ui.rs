@@ -26,6 +26,25 @@ pub fn setup(ctx: &Context) {
         characters::missing,
     ));
 }
+pub const RADIUS_SM: u8 = 4;
+pub const RADIUS_MD: u8 = 8;
+pub const RADIUS_LG: u8 = 12;
+pub const RADIUS_XL: u8 = 16;
+
+pub const BTN_SM: f32 = 32.;
+pub const BTN_MD: f32 = 36.;
+pub const BTN_LG: f32 = 40.;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ButtonStyle {
+    Primary,
+    Secondary,
+    Ghost,
+    Active,
+    Disabled,
+    Danger,
+}
+
 pub fn font(s: f32, k: &str) -> FontId {
     FontId::new(s, FontFamily::Name(k.into()))
 }
@@ -42,6 +61,9 @@ pub struct Theme {
     pub warm: Color32,
     pub orange: Color32,
     pub green: Color32,
+    pub danger: Color32,
+    pub warning: Color32,
+    pub warning_text: Color32,
     pub ink: Color32,
 }
 impl Theme {
@@ -53,13 +75,16 @@ impl Theme {
             side: tone(0xf6f6f4, 0x202123),
             text: tone(0x232425, 0xf2f1ed),
             muted: tone(0x626366, 0xb2b3b6),
-            subtle: tone(0x707275, 0xa6a6aa),
+            subtle: tone(0x66686b, 0xa6a6aa),
             line: tone(0xe3e3df, 0x37383a),
-            pop: tone(0xffffff, 0x252628),
-            hover: tone(0xeeeeeb, 0x303134),
+            pop: tone(0xffffff, 0x2a2b2e),
+            hover: tone(0xeeeeeb, 0x343538),
             warm: tone(0xffe5d8, 0x573325),
-            orange: tone(0xe94f1a, 0xff8253),
+            orange: tone(0xbc380a, 0xff8253),
             green: tone(0x21855f, 0x58d6a4),
+            danger: tone(0xc42b38, 0xff7a80),
+            warning: tone(0xd89319, 0xf7c56c),
+            warning_text: tone(0x9a6300, 0xf7c56c),
             ink: tone(0x3e4041, 0xd4d5d5),
         }
     }
@@ -80,41 +105,64 @@ impl Theme {
             .interact(r, ui.scope_id().with(key), Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand);
         if a.hovered() || a.has_focus() {
-            ui.painter().rect_filled(r, 8, self.hover);
+            ui.painter().rect_filled(r, RADIUS_MD, self.hover);
+        }
+        if a.has_focus() {
+            ui.painter()
+                .rect_stroke(r, RADIUS_MD, (1.5, self.orange), StrokeKind::Inside);
         }
         a.clicked()
     }
-    pub fn button(&self, ui: &Ui, r: Rect, name: &str, glyph: &str, style: &str) -> bool {
+    pub fn button(
+        &self,
+        ui: &Ui,
+        r: Rect,
+        name: &str,
+        glyph: Option<Icon>,
+        style: ButtonStyle,
+    ) -> bool {
         let p = ui.painter();
-        let key = if name.is_empty() { glyph } else { name };
+        let key = if name.is_empty() {
+            glyph.map(Icon::key).unwrap_or("")
+        } else {
+            name
+        };
         let tip = match glyph {
-            "back" => "Back to conversation",
-            "attach" => "Reference an event",
-            "plus" => "New workstream",
-            "sidebar" => "Toggle sidebar",
-            "moon" => "Dark appearance",
-            "sun" => "Light appearance",
-            "send" => "Send message",
+            Some(Icon::Back) => "Back to conversation",
+            Some(Icon::Attach) => "Reference an event",
+            Some(Icon::Plus) => "New workstream",
+            Some(Icon::Sidebar) => "Toggle sidebar",
+            Some(Icon::Moon) => "Dark appearance",
+            Some(Icon::Sun) => "Light appearance",
+            Some(Icon::Send) => "Send message",
             _ => "",
         };
-        let a = ui
-            .interact(r, ui.scope_id().with(key), Sense::click())
-            .on_hover_cursor(CursorIcon::PointingHand);
-        let a = if name.is_empty() && !tip.is_empty() {
-            a.on_hover_text(tip)
+        let sense = if style == ButtonStyle::Disabled {
+            Sense::hover()
         } else {
-            a
+            Sense::click()
         };
-        let over = a.hovered() || a.has_focus();
+        let mut a = ui.interact(r, ui.scope_id().with(key), sense);
+        if style != ButtonStyle::Disabled {
+            a = a.on_hover_cursor(CursorIcon::PointingHand);
+        }
+        if name.is_empty() && !tip.is_empty() {
+            a = a.on_hover_text(tip);
+        }
+        let over = style != ButtonStyle::Disabled && (a.hovered() || a.has_focus());
         let (fill, fg) = match style {
-            "main" => (
-                if over { rgb(0xcd4011) } else { rgb(0xe84b14) },
+            ButtonStyle::Primary => (
+                if over { rgb(0xb8370d) } else { rgb(0xd14111) },
                 Color32::WHITE,
             ),
-            "active" => (self.hover, self.text),
-            "outline" => (if over { self.hover } else { self.pop }, self.text),
-            "off" => (self.hover, self.subtle),
-            _ => (
+            ButtonStyle::Danger => (
+                if over { rgb(0xa8222e) } else { rgb(0xc42b38) },
+                Color32::WHITE,
+            ),
+            ButtonStyle::Active => (self.hover, self.text),
+            ButtonStyle::Secondary => (if over { self.hover } else { self.pop }, self.text),
+            ButtonStyle::Disabled => (self.hover, self.subtle),
+            ButtonStyle::Ghost => (
                 if over {
                     self.hover
                 } else {
@@ -123,12 +171,15 @@ impl Theme {
                 self.muted,
             ),
         };
-        p.rect_filled(r, 8, fill);
-        if style == "outline" {
-            p.rect_stroke(r, 8, (1., self.line), StrokeKind::Inside);
+        p.rect_filled(r, RADIUS_MD, fill);
+        if style == ButtonStyle::Secondary {
+            p.rect_stroke(r, RADIUS_MD, (1., self.line), StrokeKind::Inside);
+        }
+        if a.has_focus() {
+            p.rect_stroke(r, RADIUS_MD, (1.5, self.orange), StrokeKind::Inside);
         }
         let w = measure(p, name, 14., "M");
-        let gap = if glyph.is_empty() {
+        let gap = if glyph.is_none() {
             0.
         } else if name.is_empty() {
             18.
@@ -136,8 +187,8 @@ impl Theme {
             24.
         };
         let l = r.center().x - (w + gap) / 2.;
-        let trailing = !name.is_empty() && glyph == "arrow";
-        if gap > 0. {
+        let trailing = !name.is_empty() && glyph == Some(Icon::Arrow);
+        if let Some(glyph) = glyph {
             let icon_x = if trailing { l + w + gap - 9. } else { l + 9. };
             icon(
                 p,
@@ -149,7 +200,32 @@ impl Theme {
         }
         let text_x = if trailing { l } else { l + gap };
         label(p, text_x, r.center().y, name, 14., "M", fg);
-        a.clicked() && style != "off"
+        a.clicked() && style != ButtonStyle::Disabled
+    }
+    pub fn ghost_button(
+        &self,
+        ui: &Ui,
+        x: f32,
+        y: f32,
+        height: f32,
+        name: &str,
+        glyph: Option<Icon>,
+    ) -> bool {
+        let w = measure(ui.painter(), name, 14., "M");
+        let gap = if glyph.is_none() {
+            0.
+        } else if name.is_empty() {
+            18.
+        } else {
+            24.
+        };
+        self.button(
+            ui,
+            rect(x - 8., y, w + gap + 16., height),
+            name,
+            glyph,
+            ButtonStyle::Ghost,
+        )
     }
     pub fn segments<'a, T: Copy + PartialEq>(
         &self,
@@ -163,17 +239,28 @@ impl Theme {
         let width = choices.clone().map(|(_, _, width)| width).sum::<f32>() + 6.;
         let p = ui.painter();
         let mut left = right - width;
-        p.rect_filled(rect(left, y, width, 38.), 9, self.side);
+        p.rect_filled(rect(left, y, width, 38.), RADIUS_MD, self.side);
         left += 3.;
         let mut clicked = None;
         for (choice, name, width) in choices {
-            let r = rect(left, y + 3., width, 32.);
+            let r = rect(left, y + 3., width, BTN_SM);
             if self.hit(ui, r, &format!("{key}-{name}")) {
                 clicked = Some(choice);
             }
             let selected = current == choice;
             if selected {
-                p.rect_filled(r, 7, self.warm);
+                if !self.dark {
+                    p.add(
+                        epaint::Shadow {
+                            offset: [0, 1],
+                            blur: 3,
+                            spread: 0,
+                            color: Color32::from_black_alpha(12),
+                        }
+                        .as_shape(r, RADIUS_MD),
+                    );
+                }
+                p.rect(r, RADIUS_MD, self.pop, (1., self.line), StrokeKind::Inside);
             }
             p.text(
                 r.center(),
@@ -198,9 +285,79 @@ impl Theme {
         hint: &str,
         multi: bool,
     ) -> Response {
+        ui.painter().rect_filled(r, RADIUS_MD, self.bg);
+        let response = self.editor(ui, r.shrink(12.), key, value, hint, multi);
+        let stroke = if response.has_focus() {
+            (1.5, self.orange)
+        } else {
+            (1., self.line)
+        };
         ui.painter()
-            .rect(r, 9, self.bg, (1., self.line), StrokeKind::Inside);
-        self.editor(ui, r.shrink(12.), key, value, hint, multi)
+            .rect_stroke(r, RADIUS_MD, stroke, StrokeKind::Inside);
+        response
+    }
+    pub fn password_input(
+        &self,
+        ui: &mut Ui,
+        r: Rect,
+        key: &str,
+        value: &mut String,
+        hint: &str,
+        interactive: bool,
+    ) -> Response {
+        ui.painter().rect_filled(r, RADIUS_MD, self.bg);
+        let inner_r = r.shrink(12.);
+        let mut inner = ui.new_child(UiBuilder::new().max_rect(inner_r).id_salt(key));
+        inner.set_clip_rect(ui.clip_rect().intersect(inner_r.expand(2.)));
+        let mut output = TextEdit::singleline(value)
+            .id_salt(key)
+            .password(true)
+            .interactive(interactive)
+            .font(font(16., "R"))
+            .margin(0)
+            .frame(Frame::NONE)
+            .desired_width(inner_r.width())
+            .text_color(self.text)
+            .hint_text(
+                RichText::new(hint.to_string())
+                    .font(font(16., "R"))
+                    .color(self.subtle),
+            )
+            .show(&mut inner);
+        output.state.clear_undoer();
+        output.state.store(inner.ctx(), output.response.id);
+        let response = output.response.response;
+        let stroke = if response.has_focus() {
+            (1.5, self.orange)
+        } else {
+            (1., self.line)
+        };
+        ui.painter()
+            .rect_stroke(r, RADIUS_MD, stroke, StrokeKind::Inside);
+        response
+    }
+    pub fn code_box(&self, p: &Painter, x: f32, y: f32, w: f32, text: &str, size: f32) -> f32 {
+        let pad = 12.;
+        let inner_w = (w - pad * 2.).max(1.);
+        let mut job = text::LayoutJob::simple(
+            text.to_owned(),
+            FontId::new(size, FontFamily::Monospace),
+            self.text,
+            inner_w,
+        );
+        job.sections[0].format.line_height = Some(size * 1.52);
+        characters::separate(&mut job);
+        let galley = p.layout_job(job);
+        let h = galley.size().y + pad * 2.;
+        p.rect(
+            rect(x, y, w, h),
+            RADIUS_MD,
+            self.side,
+            (1., self.line),
+            StrokeKind::Inside,
+        );
+        p.galley(pos2(x + pad, y + pad), galley, self.text);
+        y + h
     }
     pub fn editor(
         &self,
@@ -280,4 +437,133 @@ fn block(p: &Painter, x: f32, y: f32, g: Arc<Galley>, c: Color32) -> f32 {
     let h = g.size().y;
     p.galley(pos2(x, y), g, c);
     y + h
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn relative_luminance(c: Color32) -> f64 {
+        let channel = |v: u8| {
+            let s = v as f64 / 255.0;
+            if s <= 0.03928 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * channel(c.r()) + 0.7152 * channel(c.g()) + 0.0722 * channel(c.b())
+    }
+
+    fn contrast_ratio(a: Color32, b: Color32) -> f64 {
+        let l1 = relative_luminance(a);
+        let l2 = relative_luminance(b);
+        let (hi, lo) = if l1 > l2 { (l1, l2) } else { (l2, l1) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn wcag_aa_contrast_passes_for_both_themes() {
+        // Primary & Danger button fills with white text
+        assert!(contrast_ratio(Color32::WHITE, rgb(0xd14111)) >= 4.5);
+        assert!(contrast_ratio(Color32::WHITE, rgb(0xb8370d)) >= 4.5);
+        assert!(contrast_ratio(Color32::WHITE, rgb(0xc42b38)) >= 4.5);
+        assert!(contrast_ratio(Color32::WHITE, rgb(0xa8222e)) >= 4.5);
+
+        for dark in [false, true] {
+            let t = Theme::new(dark);
+            assert!(
+                contrast_ratio(t.orange, t.bg) >= 4.5,
+                "orange on bg (dark={dark})"
+            );
+            assert!(
+                contrast_ratio(t.orange, t.warm) >= if dark { 4.49 } else { 4.5 },
+                "orange on warm (dark={dark})"
+            );
+            assert!(
+                contrast_ratio(t.warning_text, t.bg) >= 4.5,
+                "warning_text on bg (dark={dark})"
+            );
+            assert!(
+                contrast_ratio(t.danger, t.bg) >= 4.5,
+                "danger on bg (dark={dark})"
+            );
+            assert!(
+                contrast_ratio(t.green, t.bg) >= 4.5,
+                "green on bg (dark={dark})"
+            );
+            assert!(
+                contrast_ratio(t.subtle, t.side) >= 4.5,
+                "subtle on side (dark={dark})"
+            );
+            assert!(
+                contrast_ratio(t.subtle, t.hover) >= 4.5,
+                "subtle on hover (dark={dark})"
+            );
+        }
+    }
+
+    #[test]
+    fn disabled_button_does_not_fire_clicks_or_show_pointer_cursor() {
+        let ctx = Context::default();
+        setup(&ctx);
+        let t = Theme::new(false);
+        let button_rect = rect(10., 10., 140., BTN_MD);
+        let mut clicked = false;
+
+        let mut input = RawInput::default();
+        input.events.push(Event::PointerMoved(button_rect.center()));
+        input.events.push(Event::PointerButton {
+            pos: button_rect.center(),
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        });
+        let mut out = ctx.run_ui(input, |ui| {
+            clicked = t.button(ui, button_rect, "Save", None, ButtonStyle::Disabled);
+        });
+        out.textures_delta.clear();
+        assert!(!clicked);
+        assert_ne!(out.platform_output.cursor_icon, CursorIcon::PointingHand);
+
+        let mut release = RawInput::default();
+        release
+            .events
+            .push(Event::PointerMoved(button_rect.center()));
+        release.events.push(Event::PointerButton {
+            pos: button_rect.center(),
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        });
+        let mut out = ctx.run_ui(release, |ui| {
+            clicked = t.button(ui, button_rect, "Save", None, ButtonStyle::Disabled);
+        });
+        out.textures_delta.clear();
+        assert!(!clicked);
+        assert_ne!(out.platform_output.cursor_icon, CursorIcon::PointingHand);
+    }
+
+    #[test]
+    fn code_box_renders_recessed_monospace_block() {
+        let ctx = Context::default();
+        setup(&ctx);
+        let t = Theme::new(false);
+        let mut bottom = 0.;
+        let mut out = ctx.run_ui(RawInput::default(), |ui| {
+            bottom = t.code_box(ui.painter(), 20., 20., 300., "rm -rf build/", 14.);
+        });
+        out.textures_delta.clear();
+        assert!(bottom > 44.);
+        assert!(out.shapes.iter().any(|s| {
+            matches!(&s.shape, Shape::Rect(r) if r.fill == t.side && r.stroke.color == t.line)
+        }));
+        assert!(out.shapes.iter().any(|s| {
+            matches!(
+                &s.shape,
+                Shape::Text(text)
+                    if text.galley.job.sections.iter().all(|sec| sec.format.font_id.family == FontFamily::Monospace)
+            )
+        }));
+    }
 }

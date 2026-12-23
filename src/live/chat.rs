@@ -14,7 +14,8 @@ impl Desktop<'_> {
     pub(super) fn composer(&mut self, a: &mut Page, id: Id) {
         let (x, y, w, t) = (a.x, a.y, a.w, a.t);
         let p = a.ui.painter().clone();
-        t.box_at(&p, rect(x, y, w, 99.), 16);
+        let box_rect = rect(x, y, w, 99.);
+        t.box_at(&p, box_rect, RADIUS_XL);
         let d = draft(self.v, self.s, id);
         if d.sent.is_some() {
             fit(&p, x + 20., y + 28., &d.text, w - 40., 16., "R", t.muted);
@@ -33,6 +34,9 @@ impl Desktop<'_> {
             },
             false,
         );
+        if field.has_focus() {
+            p.rect_stroke(box_rect, RADIUS_XL, (1.5, t.orange), StrokeKind::Inside);
+        }
         let enter = field.lost_focus() && a.ui.input(|i| i.key_pressed(Key::Enter));
         let ready = !d.text.trim().is_empty()
             && d.events.iter().all(|event| {
@@ -44,7 +48,7 @@ impl Desktop<'_> {
             a.ui,
             rect(x + w - 49., y + 51., 34., 34.),
             "",
-            "send",
+            Some(Icon::Send),
             primary(ready),
         );
         if field.changed() {
@@ -59,7 +63,13 @@ impl Desktop<'_> {
             });
             field.request_focus();
         }
-        let mut references = t.button(a.ui, rect(x + 9., y + 51., 34., 34.), "", "attach", "");
+        let mut references = t.button(
+            a.ui,
+            rect(x + 9., y + 51., 34., 34.),
+            "",
+            Some(Icon::Attach),
+            ButtonStyle::Ghost,
+        );
         if !d.events.is_empty() {
             let name = if d.events.len() == 1 {
                 format!("1 event  ·  #{}", d.events[0])
@@ -70,8 +80,8 @@ impl Desktop<'_> {
                 a.ui,
                 rect(x + 47., y + 51., 158., 34.),
                 &name,
-                "events",
-                "active",
+                Some(Icon::Events),
+                ButtonStyle::Active,
             );
             if !ready && !d.text.trim().is_empty() {
                 label(
@@ -91,7 +101,7 @@ impl Desktop<'_> {
     }
 
     pub(super) fn attach(&mut self, a: &mut Page, id: Id) {
-        if a.action("Done", "check", "outline") {
+        if a.action("Done", Some(Icon::Check), ButtonStyle::Secondary) {
             self.v.go(Chat(id));
         }
         a.heading(
@@ -118,7 +128,7 @@ impl Desktop<'_> {
             } else {
                 e.map_or(String::new(), |e| event::byline(e, &e.data.body))
             };
-            let glyph = e.map_or("events", |e| events::source_icon(e.source));
+            let glyph = e.map_or(Icon::Events, |e| events::source_icon(e.source));
             let click = a.row(
                 &format!("ref-{key}"),
                 glyph,
@@ -136,7 +146,9 @@ impl Desktop<'_> {
                 (self.send)(Command::Draft(id, d.text.clone(), d.events.clone()));
             }
         }
-        if choices.len() > self.v.limit && a.action("More events", "down", "outline") {
+        if choices.len() > self.v.limit
+            && a.action("More events", Some(Icon::Down), ButtonStyle::Secondary)
+        {
             self.v.limit += 100;
         }
         a.y += 42.;
@@ -162,13 +174,13 @@ impl Desktop<'_> {
         right(ui.painter(), w - 158., 34., &label, 14., t.muted);
         if t.button(
             ui,
-            rect(w - 140., 16., 116., 36.),
+            rect(w - 140., 16., 116., BTN_MD),
             "Sort now",
-            "scan",
+            Some(Icon::Scan),
             if count > 0 && !self.s.sorting {
-                "outline"
+                ButtonStyle::Secondary
             } else {
-                "off"
+                ButtonStyle::Disabled
             },
         ) {
             (self.send)(Command::Sort);
@@ -240,7 +252,11 @@ impl Desktop<'_> {
         log.sort_unstable_by_key(|(key, _)| *key);
         let skip = log.len().saturating_sub(self.v.limit);
         if skip > 0 {
-            if a.action("Show earlier activity", "up", "outline") {
+            if a.action(
+                "Show earlier activity",
+                Some(Icon::Up),
+                ButtonStyle::Secondary,
+            ) {
                 self.v.limit += 100;
             }
             a.y += 60.;
@@ -262,7 +278,7 @@ impl Desktop<'_> {
         let count = self.s.events.iter().filter(|e| e.pending).count();
         a.rule();
         a.y += 18.;
-        icon(&p, "clock", pos2(a.x + 15., a.y + 19.), 18., t.orange);
+        icon(&p, Icon::Clock, pos2(a.x + 15., a.y + 19.), 18., t.orange);
         label(
             &p,
             a.x + 45.,
@@ -272,7 +288,7 @@ impl Desktop<'_> {
             "M",
             t.text,
         );
-        if a.action("Open Events", "arrow", "") {
+        if a.action("Open Events", Some(Icon::Arrow), ButtonStyle::Ghost) {
             self.v.go(Events(None));
         }
         a.y += 48.;
@@ -310,25 +326,30 @@ impl Desktop<'_> {
         } else if m.author == "Wake" {
             let mut sources = BTreeMap::new();
             for event in m.events.iter().filter_map(|id| self.s.event(*id)) {
+                let name = if event.source == Source::Archived {
+                    "events"
+                } else {
+                    event.source.name()
+                };
                 *sources
-                    .entry(events::source_icon(event.source))
+                    .entry((name, events::source_icon(event.source)))
                     .or_insert(0) += 1;
             }
             let details = sources
                 .iter()
-                .map(|(source, n)| {
+                .map(|((source, _), n)| {
                     format!("{n} event{} from {source}", if *n == 1 { "" } else { "s" })
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
-            let r = rect(x - 7., y, w + 14., 36.);
+            let r = rect(x - 7., y, w + 14., BTN_MD);
             if t.hit(a.ui, r, &format!("wake-{}", m.id)) {
                 self.v.go(Wake(m.stream, m.id));
             }
-            for (i, source) in sources.keys().take(3).enumerate() {
+            for (i, &(_, glyph)) in sources.keys().take(3).enumerate() {
                 let at = pos2(x + 14. + 22. * i as f32, y + 18.);
                 p.circle(at, 14., t.pop, (1., t.line));
-                icon(&p, source, at, 16., t.text);
+                icon(&p, glyph, at, 16., t.text);
             }
             let left = x + 18. + 22. * sources.len().min(3) as f32;
             fit(
@@ -342,7 +363,7 @@ impl Desktop<'_> {
                 t.muted,
             );
             right(&p, a.end() - 24., y + 18., &timestamp(m.at), 13., t.subtle);
-            icon(&p, "arrow", pos2(a.end() - 8., y + 18.), 16., t.subtle);
+            icon(&p, Icon::Arrow, pos2(a.end() - 8., y + 18.), 16., t.subtle);
             a.y += 36.;
         } else if m.author == "You" {
             let g = paragraph(&p, &m.text, w * 0.84, 16., t.text);
@@ -352,7 +373,7 @@ impl Desktop<'_> {
                 g.size().x + 34.,
                 g.size().y + 20.,
             );
-            p.rect_filled(r, 16, t.side);
+            p.rect_filled(r, RADIUS_XL, t.side);
             p.galley(r.min + vec2(17., 10.), g, t.text);
             a.y = r.bottom() + 5.;
             self.evidence(a, &m.events);
@@ -362,7 +383,7 @@ impl Desktop<'_> {
                 let answer = self.v.answers.entry(m.id);
                 let (brief, open) = answer.or_insert_with(|| (event::digest(text), None));
                 if brief != text {
-                    let r = rect(x - 8., y - 4., w + 16., 36.);
+                    let r = rect(x - 8., y - 4., w + 16., BTN_MD);
                     if t.hit(a.ui, r, &format!("answer-{}", m.id)) {
                         if let Some(at_end) = open.take() {
                             self.v.closed = at_end.then_some(y);
@@ -375,7 +396,11 @@ impl Desktop<'_> {
                             }
                         }
                     }
-                    let glyph = if open.is_some() { "down" } else { "arrow" };
+                    let glyph = if open.is_some() {
+                        Icon::Down
+                    } else {
+                        Icon::Arrow
+                    };
                     icon(&p, glyph, pos2(end - 8., y + 14.), 16., t.subtle);
                     end -= 24.;
                     if open.is_none() {
@@ -452,7 +477,7 @@ impl Desktop<'_> {
         right(&p, a.end() - 30., y + 22., &timestamp(b.at), 13., t.subtle);
         icon(
             &p,
-            if open { "down" } else { "arrow" },
+            if open { Icon::Down } else { Icon::Arrow },
             pos2(a.end() - 12., y + 22.),
             16.,
             t.subtle,
@@ -498,7 +523,7 @@ impl Desktop<'_> {
                     if t.hit(a.ui, rect(a.x + 25., a.y, a.w - 25., 33.), &key) {
                         self.v.go(screen);
                     }
-                    icon(&p, "to", pos2(a.x + 40., a.y + 16.), 16., t.orange);
+                    icon(&p, Icon::To, pos2(a.x + 40., a.y + 16.), 16., t.orange);
                     fit(
                         &p,
                         a.x + 60.,
@@ -557,7 +582,7 @@ impl Desktop<'_> {
         }
         icon(
             &p,
-            if done { "check" } else { "agents" },
+            if done { Icon::Check } else { Icon::Agents },
             pos2(x + 15., y + 20.),
             16.,
             if done { t.green } else { t.muted },
@@ -576,17 +601,17 @@ impl Desktop<'_> {
             width - 214.,
             14.,
             "R",
-            if retry { t.orange } else { t.muted },
+            if retry { t.danger } else { t.muted },
         );
         icon(
             &p,
-            if open { "down" } else { "arrow" },
+            if open { Icon::Down } else { Icon::Arrow },
             pos2(x + width - 14., y + 20.),
             16.,
             t.subtle,
         );
         if control {
-            let r = rect(a.end() - 97., y + 3., 97., 33.);
+            let r = rect(a.end() - 97., y + 3., 97., BTN_SM);
             let scoped = a.ui.new_child(
                 UiBuilder::new()
                     .max_rect(r)
@@ -596,8 +621,8 @@ impl Desktop<'_> {
                 &scoped,
                 r,
                 if retry { "Retry" } else { "Stop" },
-                "",
-                "outline",
+                None,
+                ButtonStyle::Secondary,
             ) {
                 (self.send)(if retry {
                     Command::Retry(task.id)
@@ -659,7 +684,7 @@ impl Desktop<'_> {
                     "Your answer or next task",
                     68.,
                 );
-                if a.action("Send follow-up", "", primary(!body.trim().is_empty())) {
+                if a.action("Send follow-up", None, primary(!body.trim().is_empty())) {
                     (self.send)(Command::Continue(task.id, std::mem::take(body)));
                 }
                 a.y += 52.;

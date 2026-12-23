@@ -113,3 +113,55 @@ fn workstream_settings_gear_toggles_back_without_wiping_folder() {
     assert_eq!(h.live.screen, Chat(5));
     assert_eq!(h.live.folder, "/unsaved/edit");
 }
+
+#[test]
+fn sorting_hat_shows_waiting_dot_in_expanded_and_collapsed_sidebar() {
+    use super::*;
+    use domain::Proposal;
+
+    let mut h = Harness::new(State {
+        next: 10,
+        proposals: vec![Proposal {
+            id: 9,
+            stream: 0,
+            ..Default::default()
+        }]
+        .into(),
+        ..Default::default()
+    });
+    let t = Theme::new(false);
+    let dots = |h: &mut Harness| {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, h.size)),
+            ..Default::default()
+        };
+        let mut output = h.ctx.run_ui(input, |ui| {
+            h.live
+                .show(ui, &h.state, &mut |command| h.commands.push(command))
+        });
+        output.textures_delta.clear();
+        output
+            .shapes
+            .into_iter()
+            .filter_map(|s| match s.shape {
+                Shape::Circle(c) if c.fill == t.orange => Some((c.center, c.radius)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+
+    // Expanded sidebar (w = 264., The Sorting Hat cy = 174.)
+    let expanded = dots(&mut h);
+    assert!(
+        expanded.contains(&(pos2(239., 174.), 3.5)),
+        "missing expanded Sorting Hat dot in {expanded:?}"
+    );
+
+    // Collapsed sidebar (w = 68., The Sorting Hat cy = 174.)
+    h.live.small = true;
+    let collapsed = dots(&mut h);
+    assert!(
+        collapsed.contains(&(pos2(47., 165.), 3.)),
+        "missing collapsed Sorting Hat dot in {collapsed:?}"
+    );
+}

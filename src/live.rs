@@ -720,6 +720,14 @@ impl Desktop<'_> {
                     p.circle_filled(pos2(47., cy - 9.), 3., t.orange);
                 }
             }
+            if next == Chat(0) && waiting.iter().any(|item| item.stream() == 0) {
+                let (at, radius) = if full {
+                    (pos2(w - 25., cy), 3.5)
+                } else {
+                    (pos2(47., cy - 9.), 3.)
+                };
+                p.circle_filled(at, radius, t.orange);
+            }
         }
         let section = screen.section();
         let heading = if section.is_some() {

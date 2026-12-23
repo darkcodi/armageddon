@@ -216,3 +216,65 @@ fn task_row_places_status_tightly_after_role_label() {
         "expected tight ~12px gap between role and status, got {gap}"
     );
 }
+
+#[test]
+fn header_count_badges_have_breathing_room_after_labels() {
+    use super::*;
+    use domain::Workspace;
+
+    let mut h = Harness::new(State {
+        next: 10,
+        streams: vec![Workspace {
+            id: 5,
+            name: "Checkout".into(),
+            ..Default::default()
+        }]
+        .into(),
+        ..Default::default()
+    });
+    let input = RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, h.size)),
+        ..Default::default()
+    };
+    let mut output = h.ctx.run_ui(input, |ui| {
+        h.live
+            .show(ui, &h.state, &mut |command| h.commands.push(command))
+    });
+    output.textures_delta.clear();
+
+    let t = Theme::new(false);
+    let badge_rects: Vec<Rect> = output
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            Shape::Rect(r) if r.fill == t.hover && (r.rect.height() - 20.).abs() < 0.5 => {
+                Some(r.rect)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(badge_rects.len(), 2, "expected Events and Agents badges");
+
+    for label_text in ["Events", "Agents"] {
+        let label_right = output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(text) if text.galley.text() == label_text && text.pos.y < 60. => {
+                    Some(text.pos.x + text.galley.size().x)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing header label {label_text}"));
+        let badge = badge_rects
+            .iter()
+            .filter(|r| r.left() > label_right)
+            .min_by(|a, b| a.left().total_cmp(&b.left()))
+            .unwrap_or_else(|| panic!("missing badge after {label_text}"));
+        let gap = badge.left() - label_right;
+        assert!(
+            (7.0..=10.0).contains(&gap),
+            "expected ~8px gap between {label_text} and its badge, got {gap}"
+        );
+    }
+}

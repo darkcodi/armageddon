@@ -607,8 +607,12 @@ impl Desktop<'_> {
                     ),
                 ] {
                     let text = count.to_string();
+                    let name_w = measure(p, name, 14., "M");
                     let size = (measure(p, &text, 12., "M") + 10.).max(20.);
-                    let r = rect(end - size - 88., 16., size + 88., BTN_MD);
+                    let badge_gap = 8.;
+                    let right_pad = 8.;
+                    let button_w = 32. + name_w + badge_gap + size + right_pad;
+                    let r = rect(end - button_w, 16., button_w, BTN_MD);
                     if t.hit(ui, r, glyph.key()) {
                         self.v.go(if screen == next { Chat(id) } else { next });
                     }
@@ -617,15 +621,16 @@ impl Desktop<'_> {
                     }
                     icon(p, glyph, pos2(r.left() + 17., 34.), 17., t.muted);
                     label(p, r.left() + 32., 34., name, 14., "M", t.ink);
-                    p.rect_filled(rect(end - size - 7., 24., size, 20.), RADIUS_SM, t.hover);
+                    let badge_left = r.right() - right_pad - size;
+                    p.rect_filled(rect(badge_left, 24., size, 20.), RADIUS_SM, t.hover);
                     p.text(
-                        pos2(end - size / 2. - 7., 34.),
+                        pos2(badge_left + size / 2., 34.),
                         Align2::CENTER_CENTER,
                         text,
                         font(12., "M"),
                         t.muted,
                     );
-                    end = r.left() - 4.;
+                    end = r.left() - 6.;
                 }
             }
         }

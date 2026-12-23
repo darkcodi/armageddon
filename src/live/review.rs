@@ -370,16 +370,24 @@ impl Desktop<'_> {
     }
 
     pub(super) fn collapsed_card(&mut self, a: &mut Page, q: &Proposal) {
+        self.collapsed_card_with_mode(a, q, true);
+    }
+
+    fn collapsed_card_with_mode(&mut self, a: &mut Page, q: &Proposal, pinned: bool) {
         let (x, y, w, t, p) = (a.x, a.y, a.w, a.t, a.ui.painter().clone());
         let r = rect(x, y, w, 44.);
-        p.rect(r, 12, t.pop, (1., t.line), StrokeKind::Inside);
+        p.rect(r, RADIUS_LG, t.pop, (1., t.line), StrokeKind::Inside);
         let ui = a.ui.new_child(UiBuilder::new().max_rect(r).id_salt((
             "proposal-collapsed",
             q.id,
             q.revision,
         )));
         if t.hit(&ui, r.shrink(2.), "expand") {
-            self.v.pinned_cards.insert(q.id, true);
+            if pinned {
+                self.v.pinned_cards.insert(q.id, true);
+            } else {
+                self.v.expanded_cards.insert(q.id);
+            }
             ui.ctx().request_repaint();
         }
         let cy = r.center().y;
@@ -392,30 +400,52 @@ impl Desktop<'_> {
             ui.ctx().request_repaint_after(Duration::from_millis(500));
         }
         let status_w = measure(&p, state, 13., "R");
-        fit(
-            &p,
-            x + 42.,
-            cy,
-            title(q),
-            (w - 92. - status_w).max(40.),
-            15.,
-            "M",
-            t.text,
-        );
+        let heading = title(q);
+        let avail = (w - 92. - status_w).max(40.);
+        let heading_w = measure(&p, heading, 15., "M").min(avail);
+        fit(&p, x + 42., cy, heading, avail, 15., "M", t.text);
+        let detail = q.target.lines().next().unwrap_or_default().trim();
+        let detail_x = x + 42. + heading_w + 10.;
+        let detail_w = r.right() - 44. - status_w - detail_x;
+        if !detail.is_empty() && detail_w > 60. {
+            fit(
+                &p,
+                detail_x,
+                cy,
+                &format!("·  {detail}"),
+                detail_w,
+                13.,
+                "R",
+                t.muted,
+            );
+        }
         right(&p, r.right() - 34., cy, state, 13., color);
         icon(&p, Icon::Arrow, pos2(r.right() - 18., cy), 15., t.subtle);
         a.y = r.bottom() + 8.;
     }
 
+    /// Renders an inline proposal card inside a chat thread. Approved and
+    /// completed cards start collapsed so auto-approved ("Always allow")
+    /// requests stay compact. Returns `true` when rendered collapsed.
+    pub(super) fn inline_card(&mut self, a: &mut Page, q: &Proposal) -> bool {
+        let collapsible = matches!(q.status, Status::Approved | Status::Sent);
+        if collapsible && !self.v.expanded_cards.contains(&q.id) {
+            self.collapsed_card_with_mode(a, q, false);
+            return true;
+        }
+        self.card_with_mode(a, q, false, collapsible);
+        false
+    }
+
     pub(super) fn pinned_card(&mut self, a: &mut Page, q: &Proposal) {
-        self.card_with_mode(a, q, true);
+        self.card_with_mode(a, q, true, true);
     }
 
     pub(super) fn card(&mut self, a: &mut Page, q: &Proposal) {
-        self.card_with_mode(a, q, false);
+        self.card_with_mode(a, q, false, false);
     }
 
-    fn card_with_mode(&mut self, a: &mut Page, q: &Proposal, pinned: bool) {
+    fn card_with_mode(&mut self, a: &mut Page, q: &Proposal, pinned: bool, can_collapse: bool) {
         // Each card has an independent scope. A new version invalidates the
         // previous version's button IDs even when the pointer is held down.
         let (x, y, w, t, p) = (a.x, a.y, a.w, a.t, a.ui.painter().clone());
@@ -432,11 +462,15 @@ impl Desktop<'_> {
             y: y + 18.,
             t,
         };
-        let collapsible = pinned && !self.v.edits.contains_key(&q.id);
+        let collapsible = can_collapse && !self.v.edits.contains_key(&q.id);
         if collapsible {
             let header = rect(b.x - 8., b.y - 2., b.w + 16., 34.);
             if t.hit(b.ui, header, "collapse") {
-                self.v.pinned_cards.insert(q.id, false);
+                if pinned {
+                    self.v.pinned_cards.insert(q.id, false);
+                } else {
+                    self.v.expanded_cards.remove(&q.id);
+                }
                 b.ui.ctx().request_repaint();
             }
         }

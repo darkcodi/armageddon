@@ -114,6 +114,8 @@ pub struct Live {
     tray_collapsed: BTreeSet<Id>,
     /// Explicit expand/collapse state for individual pinned approval cards.
     pinned_cards: BTreeMap<Id, bool>,
+    /// Inline approved/completed proposal cards explicitly expanded in a chat thread.
+    expanded_cards: BTreeSet<Id>,
     /// Last measured height of the pinned approval tray per chat.
     tray_heights: BTreeMap<Id, f32>,
     /// How each answer to a lookup begins. While all of it is open, whether its chat was at its
@@ -170,6 +172,7 @@ impl Live {
             tasks: BTreeSet::new(),
             tray_collapsed: BTreeSet::new(),
             pinned_cards: BTreeMap::new(),
+            expanded_cards: BTreeSet::new(),
             tray_heights: BTreeMap::new(),
             answers: BTreeMap::new(),
             closed: None,

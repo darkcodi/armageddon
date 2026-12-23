@@ -449,9 +449,12 @@ impl Desktop<'_> {
                 }
                 a.x += 45.;
                 a.w -= 45.;
-                self.card(a, q);
+                let collapsed = self.inline_card(a, q);
                 a.x = x;
                 a.w = w;
+                if collapsed {
+                    return;
+                }
             } else {
                 a.note("Proposal unavailable.");
             }

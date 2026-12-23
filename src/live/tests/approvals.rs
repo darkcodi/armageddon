@@ -104,13 +104,28 @@ fn single_waiting_approval_is_pinned_above_composer_and_collapsible() {
     let labels = h.frame(vec![]);
     assert!(labels.iter().any(|(t, _)| t == "Approve"));
 
-    // Once resolved, the tray disappears and the card remains in chronological history.
+    // Once resolved, the tray disappears and the approved/sent card collapses
+    // in chronological history until explicitly expanded.
     h.state.proposals[0].status = Status::Sent;
     let labels = h.frame(vec![]);
     assert!(!labels.iter().any(|(t, _)| t == "1 approval waiting"));
     assert!(labels.iter().any(|(t, _)| t == "Sent"));
     assert!(
+        !labels
+            .iter()
+            .any(|(t, _)| t == "Let's back off on retries.")
+    );
+    h.label("Comment on a merge request");
+    let labels = h.frame(vec![]);
+    assert!(
         labels
+            .iter()
+            .any(|(t, _)| t == "Let's back off on retries.")
+    );
+    h.label("Comment on a merge request");
+    let labels = h.frame(vec![]);
+    assert!(
+        !labels
             .iter()
             .any(|(t, _)| t == "Let's back off on retries.")
     );
@@ -178,4 +193,72 @@ fn multiple_waiting_approvals_in_sorting_hat_start_collapsed_and_expand_individu
     assert!(labels.iter().any(|(t, _)| t == "1 approval waiting"));
     assert!(labels.iter().any(|(t, _)| t == "Checkout outage"));
     assert!(labels.iter().any(|(t, _)| t == "Approve"));
+}
+
+#[test]
+fn completed_and_always_allow_request_cards_collapse_by_default_in_chat() {
+    let mut s = state();
+    let mut read = proposal(
+        20,
+        5,
+        Change::Read("object".into()),
+        r#"{"id":"gitlab:mr:acme/web!12"}"#,
+    );
+    read.status = Status::Sent;
+    let mut tool = proposal(21, 5, Change::Tool("Read".into()), "src/retry.rs");
+    tool.status = Status::Sent;
+    s.proposals.push(read);
+    s.proposals.push(tool);
+    s.messages.push(Message {
+        id: 22,
+        stream: 5,
+        proposal: Some(20),
+        ..Default::default()
+    });
+    s.messages.push(Message {
+        id: 23,
+        stream: 5,
+        proposal: Some(21),
+        ..Default::default()
+    });
+
+    let mut h = Harness::new(s);
+    let labels = h.frame(vec![]);
+    assert!(labels.iter().any(|(t, _)| t == "Read details"));
+    assert!(labels.iter().any(|(t, _)| t == "Read complete"));
+    assert!(
+        labels
+            .iter()
+            .any(|(t, _)| t == "Share files for inspection")
+    );
+    assert!(labels.iter().any(|(t, _)| t == "Completed"));
+    assert!(
+        !labels
+            .iter()
+            .any(|(t, _)| t.contains("gitlab:mr:acme/web!12")),
+        "completed read request body should be collapsed by default"
+    );
+    assert!(
+        !labels.iter().any(|(t, _)| t == "src/retry.rs"),
+        "completed tool request body should be collapsed by default"
+    );
+
+    // Expanding one leaves the other collapsed.
+    h.label("Read details");
+    let labels = h.frame(vec![]);
+    assert!(
+        labels
+            .iter()
+            .any(|(t, _)| t.contains("gitlab:mr:acme/web!12"))
+    );
+    assert!(!labels.iter().any(|(t, _)| t == "src/retry.rs"));
+
+    // Clicking the header collapses it back.
+    h.label("Read details");
+    let labels = h.frame(vec![]);
+    assert!(
+        !labels
+            .iter()
+            .any(|(t, _)| t.contains("gitlab:mr:acme/web!12"))
+    );
 }

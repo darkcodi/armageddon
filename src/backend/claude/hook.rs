@@ -60,6 +60,7 @@ fn read_input() -> Result<Vec<u8>, Unreadable> {
 
 fn verdict(args: &Args) -> Verdict {
     let kind = match args.kind.as_str() {
+        "hat" => AgentKind::Hat,
         "lead" => AgentKind::Lead,
         "subagent" => AgentKind::Subagent,
         _ => {

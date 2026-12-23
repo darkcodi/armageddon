@@ -37,7 +37,9 @@ fn input_schema(tool: McpTool) -> Value {
         McpTool::ProposeGuideline => "name",
         McpTool::ProposePromise => "text",
         McpTool::ProposeGitPush => "branch",
-        McpTool::ProposeArchiveWorkstream | McpTool::ProposeUnlinkEvents => "reason",
+        McpTool::ProposeArchiveWorkstream
+        | McpTool::ProposeUnlinkEvents
+        | McpTool::ProposeRouting => "reason",
     };
     json!({"type": "object", "properties": {field: {"type": "string"}}, "required": [field],
         "additionalProperties": false})

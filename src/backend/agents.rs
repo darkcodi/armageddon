@@ -198,6 +198,9 @@ impl State {
         let mut input = AgentInput {
             sources: self.connections.clone(),
             observed: self.next,
+            hat_session: (t.role == "Hat")
+                .then(|| self.hat_session.clone())
+                .flatten(),
             older,
             answers: self.answers(t),
             role: t.role.clone(),
@@ -369,6 +372,13 @@ impl State {
             self.message(t.stream, &t.role, output.text.clone(), vec![], None);
         }
         if t.role == "Hat" {
+            if let Some(session) = output.lead_session.clone() {
+                self.hat_session = Some(session.clone());
+                let mut tasks = self.tasks.iter_mut();
+                if let Some(row) = tasks.find(|row| row.id == t.id && row.session.is_none()) {
+                    row.session = Some(session);
+                }
+            }
             self.apply_routing(t, output.routing)?;
         }
         if t.role == "Lead" {

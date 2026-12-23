@@ -347,9 +347,9 @@ pub(crate) fn context(
         .iter()
         .rev()
         .filter(|m| m.stream == input.stream && !input.answers.iter().any(|a| a.text == m.text))
-        // The transcript already contains the Lead's own responses. Include
-        // new delegate answers, approved reads and other intervening messages.
-        .filter(|m| resume_after.is_none_or(|id| m.id > id && m.author != "Lead"))
+        // The transcript already contains the agent's own responses. Include
+        // new delegate answers, approved reads, sorting summaries and other intervening messages.
+        .filter(|m| resume_after.is_none_or(|id| m.id > id && m.author != input.role))
         .take(24)
         .map(|m| {
             let events = &m.events[m.events.len().saturating_sub(crate::schedule::LIMIT)..];

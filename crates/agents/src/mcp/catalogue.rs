@@ -349,6 +349,29 @@ pub struct ProposeUnlinkEvents {
     pub reason: String,
 }
 
+/// Suggests routing an event to one or more existing workstreams or a new/pending workstream proposal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProposeRouting {
+    /// The event to route, by its bridge and id.
+    pub event: EventRef,
+    /// Existing workstream IDs to link the event to. Leave empty when proposing a new or pending workstream.
+    #[serde(default)]
+    #[schemars(length(max = 20))]
+    pub links: Vec<u32>,
+    /// Concise title for a new workstream proposal. Leave empty when linking or joining an existing pending_streams key.
+    #[serde(default)]
+    #[schemars(length(max = 200))]
+    pub propose: String,
+    /// Existing pending_streams key to join, or a new temporary key (such as `new_1`) when proposing a new workstream.
+    #[serde(default)]
+    #[schemars(length(max = 128))]
+    pub proposal_key: String,
+    /// Plain-English reason for this routing suggestion (1 to 500 chars).
+    #[schemars(length(min = 1, max = 500))]
+    pub reason: String,
+}
+
 /// Proposes a `git.push` action for the person to review and approve (never pushes directly).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -696,6 +719,27 @@ impl Check for ProposeUnlinkEvents {
     }
 }
 
+impl Check for ProposeRouting {
+    fn check(&self) -> Result<(), String> {
+        count("links", self.links.len(), 0, 20)?;
+        if self.links.contains(&0) {
+            return Err("links: workstream id must be positive".into());
+        }
+        chars("propose", &self.propose, 0, 200)?;
+        chars("proposal_key", &self.proposal_key, 0, 128)?;
+        let has_links = !self.links.is_empty();
+        let has_proposal = !self.propose.trim().is_empty() || !self.proposal_key.trim().is_empty();
+        if has_links == has_proposal {
+            return Err(
+                "provide either links or a workstream proposal (propose / proposal_key), not both"
+                    .into(),
+            );
+        }
+        chars("reason", self.reason.trim(), 1, 500)?;
+        chars("reason", &self.reason, 1, 500)
+    }
+}
+
 impl Check for ProposeGitPush {
     fn check(&self) -> Result<(), String> {
         if let Some(why) = check_folder_path(&self.folder) {
@@ -806,6 +850,11 @@ pub fn description(tool: McpTool) -> &'static str {
              categorizer linked them by mistake), for the person to review and accept. Nothing is \
              unlinked until the person accepts it."
         }
+        McpTool::ProposeRouting => {
+            "Proposes linking an event to existing workstreams or creating a new workstream \
+             proposal, for the person to review and accept. Nothing is routed until the person \
+             accepts it."
+        }
     }
 }
 
@@ -844,6 +893,7 @@ pub fn input_schema(tool: McpTool) -> Value {
         McpTool::ProposeGitPush => schema::<ProposeGitPush>(),
         McpTool::ProposeArchiveWorkstream => schema::<ProposeArchiveWorkstream>(),
         McpTool::ProposeUnlinkEvents => schema::<ProposeUnlinkEvents>(),
+        McpTool::ProposeRouting => schema::<ProposeRouting>(),
     }
 }
 

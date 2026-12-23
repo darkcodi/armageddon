@@ -27,10 +27,14 @@ fn resolve(s: &State, t: &Task, r: &EventRef) -> Result<Id, String> {
     let needle = json!(r);
     s.events
         .iter()
-        .find(|e| e.links.contains(&t.stream) && reference(e) == needle)
+        .find(|e| (t.stream == 0 || e.links.contains(&t.stream)) && reference(e) == needle)
         .map(|e| e.id)
         .ok_or_else(|| {
-            format!("{} isn't a linked event of this workstream. Use an event's reference as events_search shows it, and the bridge_read tools for other items.", r.id)
+            if t.stream == 0 {
+                format!("{} isn't a stored event. Use an event's reference as events_search shows it.", r.id)
+            } else {
+                format!("{} isn't a linked event of this workstream. Use an event's reference as events_search shows it, and the bridge_read tools for other items.", r.id)
+            }
         })
 }
 /// The event behind a source: as Armageddon names it, or the newest one about an item.
@@ -78,8 +82,9 @@ fn label(e: &Event) -> String {
 }
 fn search(s: &State, t: &Task, a: &EventsSearch) -> Value {
     let q = a.query.to_lowercase();
+    let by_id = q.trim().trim_start_matches('#').parse::<Id>().ok();
     let found = s.events.iter().rev().filter(|e| {
-        e.links.contains(&t.stream)
+        (t.stream == 0 || e.links.contains(&t.stream))
             && a.bridge
                 .as_ref()
                 .is_none_or(|b| b.as_str() == bridge(e.connection))
@@ -92,7 +97,7 @@ fn search(s: &State, t: &Task, a: &EventsSearch) -> Value {
             && a.kind
                 .as_ref()
                 .is_none_or(|k| k.as_str() == "event" || e.data.target["v1"]["kind"] == k.as_str())
-            && event::mentions(e, &q)
+            && (by_id == Some(e.id) || event::mentions(e, &q))
     });
     let limit = a.limit.unwrap_or(20) as usize;
     let mut found: Vec<_> = found.take(limit + 1).collect();
@@ -148,7 +153,11 @@ impl Host {
             record,
             sources: input.sources.clone(),
             observed: input.observed,
-            tools: tools::specs(&input.sources),
+            tools: if spec.role_spec().allows_dynamic_tools() {
+                tools::specs(&input.sources)
+            } else {
+                vec![]
+            },
             done: Default::default(),
         })
     }
@@ -599,6 +608,39 @@ impl ToolHost for Host {
                     ..Default::default()
                 },
             )
+        }
+    );
+    write_tool!(
+        propose_routing,
+        ProposeRouting,
+        RoutingProposed,
+        |s, t, a| {
+            current(t.stream == 0)?;
+            let id = resolve(s, t, &a.event)?;
+            let e = s.event(id).ok_or("Missing event")?.clone();
+            let links: Vec<Id> = a.links.into_iter().map(Id::from).collect();
+            let mut single = t.clone();
+            single.events = vec![id];
+            let proposal_key = if links.is_empty() && a.proposal_key.trim().is_empty() {
+                format!("hat_{id}")
+            } else {
+                a.proposal_key
+            };
+            let before = s.proposals.len();
+            s.apply_routing(
+                &single,
+                vec![Routing {
+                    event: id,
+                    event_revision: e.revision,
+                    links,
+                    propose: a.propose,
+                    proposal_key,
+                    reason: a.reason,
+                    ..Default::default()
+                }],
+            )?;
+            let created = s.proposals.get(before).map(|p| proposal_id(p.id));
+            Ok(json!({"proposal_id": created}))
         }
     );
 }

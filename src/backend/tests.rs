@@ -737,6 +737,102 @@ print(json.dumps(dict(type="result",subtype="success",is_error=False,session_id=
 }
 
 #[test]
+fn hat_session_survives_reopen_supports_compact_and_recovers_missing_transcript() {
+    if !isolated_cli(
+        "backend::tests::hat_session_survives_reopen_supports_compact_and_recovers_missing_transcript",
+        r#"#!/usr/bin/env python3
+import json, os, pathlib, sys, uuid
+args=sys.argv
+message=json.loads(sys.stdin.readline())["message"]["content"]
+if message=="/compact":
+    sid=args[args.index("--resume")+1]
+    assert pathlib.Path("transcript").read_text()==sid
+    print(json.dumps(dict(type="system",subtype="init",session_id=sid)))
+    print(json.dumps(dict(type="system",subtype="compact_boundary",session_id=sid)))
+    print(json.dumps(dict(type="result",subtype="success",session_id=sid,is_error=False)))
+    sys.exit(0)
+data=json.loads(message.splitlines()[-2])
+task=data["task"]
+assert data["role"]=="Hat" and data["stream"]==0
+assert "--no-session-persistence" not in args
+assert args[args.index("--autocompact")+1]=="auto"
+assert args[args.index("--tools")+1]==""
+assert "--strict-mcp-config" in args and "--permission-prompt-tool" in args and "--input-format" in args
+cwd=pathlib.Path.cwd()
+assert cwd.name=="0" and str(cwd)!=os.environ["TMPDIR"]
+record=cwd/"transcript"
+resume="--resume" in args
+assert resume!=("--session-id" in args)
+sid=args[args.index("--resume" if resume else "--session-id")+1]
+assert str(uuid.UUID(sid))==sid and sid not in str(data)
+history=[m["text"] for m in data["history"]]
+if resume:
+    assert record.read_text()==sid and "first" not in history and "answered first" not in history
+    if task=="missing":
+        record.unlink()
+        print(json.dumps(dict(type="result",session_id=sid,is_error=True,num_turns=0,
+            subtype="error_during_execution",startup_failure_reason="resume_target_not_found")))
+        sys.exit(1)
+else:
+    assert not record.exists()
+    if task=="missing":
+        assert "first" in history and "answered second" in history
+    else:
+        assert history==["first"]
+    record.write_text(sid)
+print(json.dumps(dict(type="system",subtype="init",session_id=record.read_text())))
+print(json.dumps(dict(type="result",subtype="success",is_error=False,session_id=sid,result="answered "+task)))
+"#,
+        "",
+    ) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let open = || Backend::open(Context::default(), dir.path()).unwrap();
+    let (backend, _) = open();
+    // /compact before any Hat session exists is refused.
+    assert!(
+        State::default()
+            .command(Command::Send {
+                stream: 0,
+                text: "/compact".into(),
+                events: vec![],
+            })
+            .is_err()
+    );
+    let ask = |backend: &Backend, text: &str| {
+        assert!(
+            backend
+                .submit(Command::Send {
+                    stream: 0,
+                    text: text.into(),
+                    events: vec![],
+                })
+                .is_ok()
+        );
+        let state = wait_for(backend, |s| {
+            s.tasks
+                .iter()
+                .any(|t| t.prompt == text && terminal(&t.status))
+        });
+        assert_eq!(state.tasks.last().unwrap().status, "Completed");
+        state.hat_session.clone().unwrap()
+    };
+    let first = ask(&backend, "first");
+    drop(backend);
+
+    let (backend, restored) = open();
+    assert_eq!(restored.hat_session.as_ref(), Some(&first));
+    let second = ask(&backend, "second");
+    assert_eq!(second.id, first.id);
+    assert!(second.through > first.through);
+    assert_eq!(ask(&backend, "/compact"), second);
+    let replacement = ask(&backend, "missing");
+    assert_ne!(replacement.id, first.id);
+    assert_eq!(ask(&backend, "next").id, replacement.id);
+}
+
+#[test]
 fn end_to_end_with_isolated_executables() {
     if !in_slack_fixture(
         "backend::tests::end_to_end_with_isolated_executables",

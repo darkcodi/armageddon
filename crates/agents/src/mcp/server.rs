@@ -683,6 +683,7 @@ async fn dispatch<H: ToolHost + ?Sized>(
         McpTool::ProposeUnlinkEvents => {
             writing!(catalogue::ProposeUnlinkEvents, propose_unlink_events)
         }
+        McpTool::ProposeRouting => writing!(catalogue::ProposeRouting, propose_routing),
     }
 }
 
@@ -722,6 +723,7 @@ pub fn sentences() -> Vec<&'static str> {
             W::GitPushProposed,
             W::WorkstreamArchiveProposed,
             W::WorkstreamUnlinkEventsProposed,
+            W::RoutingProposed,
         ]
         .map(W::text),
     );

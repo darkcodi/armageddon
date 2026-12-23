@@ -691,6 +691,9 @@ pub struct State {
     pub next: Id,
     /// Last event change admitted to (or skipped by) the durable sorting queue.
     pub intake_cursor: Option<Id>,
+    /// Persistent Claude Code session for The Sorting Hat's chat (stream 0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hat_session: Option<LeadSession>,
     #[serde(skip)]
     pub streams: Records<Workspace>,
     #[serde(skip)]
@@ -966,6 +969,8 @@ pub struct AgentInput {
     pub sources: Records<Connection>,
     #[serde(skip)]
     pub observed: Id,
+    #[serde(skip)]
+    pub hat_session: Option<LeadSession>,
     /// Linked events that `events` leaves out.
     #[serde(skip)]
     pub older: usize,

@@ -20,8 +20,9 @@ use sha2::{Digest, Sha256};
 
 use super::catalogue::{
     AskUser, BridgeRequest, EventsGet, EventsSearch, PinSet, ProposeAction, ProposeAddFolder,
-    ProposeArchiveWorkstream, ProposeGitPush, ProposeGuideline, ProposePromise, ProposeSubagent,
-    ProposeUnlinkEvents, SpawnSubagent, WithdrawProposal, WorkstreamGet, WorkstreamNote,
+    ProposeArchiveWorkstream, ProposeGitPush, ProposeGuideline, ProposePromise, ProposeRouting,
+    ProposeSubagent, ProposeUnlinkEvents, SpawnSubagent, WithdrawProposal, WorkstreamGet,
+    WorkstreamNote,
 };
 use crate::model::{AgentKind, McpTool, SubagentCapability};
 use crate::runtime::BoxFuture;
@@ -143,6 +144,7 @@ pub enum DoneWords {
     GitPushProposed,
     WorkstreamArchiveProposed,
     WorkstreamUnlinkEventsProposed,
+    RoutingProposed,
 }
 
 impl DoneWords {
@@ -213,6 +215,9 @@ impl DoneWords {
             }
             Self::WorkstreamUnlinkEventsProposed => {
                 "Event unlink suggestion saved for the person to review. Nothing was unlinked yet."
+            }
+            Self::RoutingProposed => {
+                "Routing suggestion saved for the person to review. Nothing was routed yet."
             }
         }
     }
@@ -389,6 +394,18 @@ pub trait ToolHost: Send + Sync {
         Box::pin(async move {
             Err(ToolError::Refused(Data::from(serde_json::json!(
                 "propose_unlink_events is not supported by this host."
+            ))))
+        })
+    }
+    fn propose_routing(
+        &self,
+        _run: &RunRef,
+        _key: CallKey,
+        _a: ProposeRouting,
+    ) -> BoxFuture<'_, ToolResult<Done>> {
+        Box::pin(async move {
+            Err(ToolError::Refused(Data::from(serde_json::json!(
+                "propose_routing is not supported by this host."
             ))))
         })
     }

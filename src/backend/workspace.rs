@@ -165,12 +165,16 @@ impl State {
                 }),
         )?;
         let body = text(&body, 32_768)?;
-        let compact = stream != 0 && body == armageddon_agents::host::COMPACT_CMD;
+        let compact = body == armageddon_agents::host::COMPACT_CMD;
         if compact
             && (!events.is_empty()
-                || !self.stream(stream).is_some_and(|w| {
-                    w.lead_session.is_some() && (w.files.is_empty() || !w.folders.is_empty())
-                }))
+                || if stream == 0 {
+                    self.hat_session.is_none()
+                } else {
+                    !self.stream(stream).is_some_and(|w| {
+                        w.lead_session.is_some() && (w.files.is_empty() || !w.folders.is_empty())
+                    })
+                })
         {
             return Err("Send /compact by itself in a saved live session.".into());
         }

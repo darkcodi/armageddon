@@ -300,6 +300,12 @@ async fn read_line_bounds_memory_and_keeps_line_boundaries() {
 fn expected_tools(kind: AgentKind, cap: SubagentCapability) -> Vec<&'static str> {
     match kind {
         AgentKind::Categorizer => vec![],
+        AgentKind::Hat => vec![
+            "events_search",
+            "events_get",
+            "propose_routing",
+            "propose_guideline",
+        ],
         AgentKind::Lead => vec![
             "events_search",
             "events_get",
@@ -338,6 +344,7 @@ fn expected_tools(kind: AgentKind, cap: SubagentCapability) -> Vec<&'static str>
 async fn tools_list_gives_each_role_exactly_its_tools() {
     for (kind, cap) in [
         (AgentKind::Categorizer, SubagentCapability::ReadOnly),
+        (AgentKind::Hat, SubagentCapability::ReadOnly),
         (AgentKind::Lead, SubagentCapability::ReadOnly),
         (AgentKind::Subagent, SubagentCapability::ReadOnly),
         (AgentKind::Subagent, SubagentCapability::WriteFolders),

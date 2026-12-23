@@ -948,6 +948,31 @@ impl crate::mcp::ToolHost for FakeHost {
         })
     }
 
+    fn propose_routing(
+        &self,
+        _run: &crate::mcp::RunRef,
+        key: crate::mcp::CallKey,
+        a: crate::mcp::catalogue::ProposeRouting,
+    ) -> BoxFuture<'_, crate::mcp::host::ToolResult<crate::mcp::Done>> {
+        Box::pin(async move {
+            self.arrive(
+                McpTool::ProposeRouting,
+                serde_json::to_value(&a).unwrap_or(Value::Null),
+            )
+            .await;
+            let (id, repeated) = self.keyed(McpTool::ProposeRouting, key);
+            Self::done(
+                crate::mcp::DoneWords::RoutingProposed,
+                serde_json::json!({
+                    "proposal": id,
+                    "event": a.event,
+                    "reason": a.reason,
+                    "repeated": repeated
+                }),
+            )
+        })
+    }
+
     fn ask_user(
         &self,
         _run: &crate::mcp::RunRef,

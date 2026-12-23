@@ -312,9 +312,9 @@ fn a_failed_sort_says_why_and_its_events_wait() {
 }
 
 #[test]
-fn a_reply_without_an_answer_is_not_called_a_sorting_decision_in_the_hats_chat() {
+fn the_hats_chat_accepts_a_plain_text_session_reply() {
     if !isolated_cli(
-        "backend::tests::failures::a_reply_without_an_answer_is_not_called_a_sorting_decision_in_the_hats_chat",
+        "backend::tests::failures::the_hats_chat_accepts_a_plain_text_session_reply",
         CLAUDE,
         "",
     ) {
@@ -324,10 +324,12 @@ fn a_reply_without_an_answer_is_not_called_a_sorting_decision_in_the_hats_chat()
     let (backend, _) = Backend::open(Context::default(), dir.path()).unwrap();
     claude_will(&json!({"exit":0,"result":{"is_error":false,"result":"Hello"}}));
     let s = ask(&backend, 0, "Where did it go?");
-    assert_told(
-        &s,
-        s.tasks.last().unwrap(),
-        "Claude Code did not return a valid reply.",
+    let task = s.tasks.last().unwrap();
+    assert_eq!(task.status, "Completed");
+    assert!(
+        s.messages
+            .iter()
+            .any(|m| m.stream == 0 && m.author == "Hat" && m.text == "Hello")
     );
 }
 

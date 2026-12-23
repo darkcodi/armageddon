@@ -88,12 +88,31 @@ const SUBAGENT_MCP_TOOLS: &[McpTool] = &[
     McpTool::ProposeGitPush,
 ];
 
+const HAT_MCP_TOOLS: &[McpTool] = &[
+    McpTool::EventsSearch,
+    McpTool::EventsGet,
+    McpTool::ProposeRouting,
+    McpTool::ProposeGuideline,
+];
+
 pub const CATEGORIZER: RoleSpec = RoleSpec {
     agent: AgentKind::Categorizer,
     capability: SubagentCapability::ReadOnly,
     kind: RoleKind::Inference,
     tools: &[],
     mcp_allowed: &[],
+    mcp_asks: &[],
+    dir: DirKind::Empty,
+    sandbox: false,
+    default_model: "haiku",
+};
+
+pub const HAT: RoleSpec = RoleSpec {
+    agent: AgentKind::Hat,
+    capability: SubagentCapability::ReadOnly,
+    kind: RoleKind::Session,
+    tools: &[],
+    mcp_allowed: HAT_MCP_TOOLS,
     mcp_asks: &[],
     dir: DirKind::Empty,
     sandbox: false,
@@ -140,6 +159,7 @@ impl RoleSpec {
     pub const fn of(agent: AgentKind, capability: SubagentCapability) -> RoleSpec {
         match agent {
             AgentKind::Categorizer => CATEGORIZER,
+            AgentKind::Hat => HAT,
             AgentKind::Lead => LEAD,
             AgentKind::Subagent => match capability {
                 SubagentCapability::ReadOnly => SUBAGENT_READ_ONLY,
@@ -195,7 +215,7 @@ impl EffectiveTools {
         active_mcps: &[String],
     ) -> Self {
         let base = RoleSpec::of(kind, capability);
-        if base.kind == RoleKind::Inference {
+        if base.kind == RoleKind::Inference || kind == AgentKind::Hat {
             return Self {
                 kind,
                 capability,
@@ -518,6 +538,19 @@ mod tests {
         assert!(cat.external_mcps.is_empty());
         assert!(!cat.needs_sandbox());
         assert!(!cat.needs_write_dirs());
+
+        // Hat runs as a persistent session with Armageddon MCP tools only (no builtins or external MCPs).
+        let hat = EffectiveTools::resolve(
+            AgentKind::Hat,
+            SubagentCapability::ReadOnly,
+            &policy,
+            &active,
+        );
+        assert!(hat.builtins.is_empty());
+        assert!(hat.external_mcps.is_empty());
+        assert!(!hat.needs_sandbox());
+        assert!(!hat.needs_write_dirs());
+        assert!(!HAT.allows_dynamic_tools());
 
         // Lead gets enabled builtins + verified active MCPs + sandbox + write_dirs.
         let lead = EffectiveTools::resolve(

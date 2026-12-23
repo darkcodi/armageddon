@@ -386,22 +386,29 @@ pub enum Author {
     Dev,
 }
 
-/// The three primitive agent kinds in Armageddon v0.3.0.
+/// The primitive agent kinds in Armageddon.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentKind {
     Categorizer,
+    Hat,
     Lead,
     Subagent,
 }
 
 impl AgentKind {
-    pub const ALL: [AgentKind; 3] = [AgentKind::Categorizer, AgentKind::Lead, AgentKind::Subagent];
+    pub const ALL: [AgentKind; 4] = [
+        AgentKind::Categorizer,
+        AgentKind::Hat,
+        AgentKind::Lead,
+        AgentKind::Subagent,
+    ];
 
     /// Its name on the wire.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Categorizer => "categorizer",
+            Self::Hat => "hat",
             Self::Lead => "lead",
             Self::Subagent => "subagent",
         }

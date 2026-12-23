@@ -136,3 +136,22 @@ fn a_proposal_to_unlink_names_the_item() {
         "#3 Merged  ·  !121 Remove the old flag"
     );
 }
+
+#[test]
+fn sorting_hat_can_search_and_read_any_stored_event_including_by_id() {
+    let (s, _) = workspace();
+    let hat = Task {
+        stream: 0,
+        role: "Hat".into(),
+        ..Default::default()
+    };
+    assert_eq!(found(&s, &hat, json!({"query": "private"})), [4]);
+    assert_eq!(found(&s, &hat, json!({"query": "#2"})), [2]);
+    assert_eq!(found(&s, &hat, json!({"query": "#4"})), [4]);
+
+    let unlinked = json!({"events": [reference(&s.events[3])]});
+    let rows = get(&s, &hat, &serde_json::from_value(unlinked).unwrap()).unwrap();
+    let whole = &rows["events"][0];
+    assert_eq!(whole["id"], 4);
+    assert_eq!(whole["body"], "Private");
+}

@@ -273,6 +273,30 @@ impl Theme {
         }
         clicked
     }
+    /// The box of a checkbox, centred here. `None` when only some of what it stands for is checked.
+    pub fn tick(&self, p: &Painter, center: Pos2, checked: Option<bool>, over: bool) {
+        let r = Rect::from_center_size(center, vec2(18., 18.));
+        match checked {
+            Some(true) => {
+                p.rect_filled(r, RADIUS_SM, rgb(0xd14111));
+                icon(p, Icon::Check, center, 13., Color32::WHITE);
+            }
+            None => {
+                p.rect_filled(r, RADIUS_SM, rgb(0xd14111));
+                let half = vec2(4.5, 0.);
+                p.line_segment([center - half, center + half], (2., Color32::WHITE));
+            }
+            Some(false) => {
+                p.rect(
+                    r,
+                    RADIUS_SM,
+                    self.bg,
+                    (1.5, if over { self.muted } else { self.line }),
+                    StrokeKind::Inside,
+                );
+            }
+        }
+    }
     pub fn checkbox(
         &self,
         ui: &Ui,
@@ -315,19 +339,7 @@ impl Theme {
         if a.has_focus() {
             p.rect_stroke(r, RADIUS_MD, (1.5, self.orange), StrokeKind::Inside);
         }
-        let box_r = rect(x + 12., r.center().y - 9., 18., 18.);
-        if *checked {
-            p.rect_filled(box_r, RADIUS_SM, rgb(0xd14111));
-            icon(p, Icon::Check, box_r.center(), 13., Color32::WHITE);
-        } else {
-            p.rect(
-                box_r,
-                RADIUS_SM,
-                self.bg,
-                (1.5, if over { self.muted } else { self.line }),
-                StrokeKind::Inside,
-            );
-        }
+        self.tick(p, pos2(x + 21., r.center().y), Some(*checked), over);
         label(
             p,
             x + 38.,

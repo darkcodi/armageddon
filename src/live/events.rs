@@ -13,6 +13,28 @@ pub(super) fn newest(s: &State, matches: impl Fn(&&Event) -> bool) -> Vec<&Event
     events
 }
 
+impl Live {
+    /// Once the coordinator has applied a bulk command, the selection has served. If it refused,
+    /// the notice says why and the same events stay chosen.
+    pub(super) fn sync_bulk(&mut self, s: &State) {
+        let Some((sent, before)) = &self.bulk else {
+            return;
+        };
+        let sent: BTreeMap<Id, u64> = sent.iter().copied().collect();
+        let applied = s.events.iter().any(|e| {
+            sent.get(&e.id)
+                .is_some_and(|&revision| revision != e.revision)
+        });
+        if applied {
+            self.selected.clear();
+            self.anchor = None;
+            self.bulk = None;
+        } else if !s.notice.is_empty() && s.notice != *before {
+            self.bulk = None;
+        }
+    }
+}
+
 impl Desktop<'_> {
     pub(super) fn events(&mut self, a: &mut Page, stream: Option<Id>, wake: Option<Id>) {
         let (t, p, x, w) = (a.t, a.ui.painter().clone(), a.x, a.w);
@@ -64,13 +86,22 @@ impl Desktop<'_> {
             return;
         }
         let target = a.end() - if stream.is_some() { 42. } else { 218. };
+        // Events lists pick some events to act on together; what woke a Lead is only evidence.
+        let select = wake.is_none();
+        let shown: Vec<&Event> = events.by_ref().take(self.v.limit).collect();
+        let x = if select {
+            self.select_all(a, &shown, x);
+            x + 44.
+        } else {
+            x
+        };
         for (left, name) in [(x, "Time"), (x + 64., "Event"), (target + 9., "Workstream")] {
             if left < target || stream.is_none() {
                 label(&p, left, a.y + 24., name, 13., "M", t.subtle);
             }
         }
         a.y += 46.;
-        for e in events.by_ref().take(self.v.limit) {
+        for (i, e) in shown.iter().copied().enumerate() {
             let data = &e.data;
             let open = self.v.expanded == Some(e.id);
             let add = open && !e.links.is_empty();
@@ -109,7 +140,14 @@ impl Desktop<'_> {
             if a.y < a.ui.clip_rect().top() || top > a.ui.clip_rect().bottom() {
                 continue;
             }
-            t.rule(&p, x, top, w);
+            if select && self.v.selected.contains(&e.id) {
+                // Flush with the rules, so a run of chosen rows reads as one block.
+                p.rect_filled(rect(a.x, top, w, height), 0, t.warm.gamma_multiply(0.45));
+            }
+            t.rule(&p, a.x, top, w);
+            if select {
+                self.pick(a, &shown, i, rect(a.x + 2., top + 2., 36., height - 4.));
+            }
             let body = rect(
                 x - 6.,
                 top + 2.,
@@ -220,6 +258,291 @@ impl Desktop<'_> {
             remove,
             add,
         });
+    }
+
+    /// The box above the list that picks every event shown, or none of them.
+    fn select_all(&mut self, a: &Page, shown: &[&Event], x: f32) {
+        let picked = shown
+            .iter()
+            .filter(|e| self.v.selected.contains(&e.id))
+            .count();
+        let r = rect(x + 6., a.y + 9., 30., 30.);
+        let response =
+            a.ui.interact(r, a.ui.scope_id().with("select-all"), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text(if picked == shown.len() {
+                    "Clear the selection"
+                } else {
+                    "Select all shown events"
+                });
+        let over = response.hovered() || response.has_focus();
+        let checked = match picked {
+            0 => Some(false),
+            n if n == shown.len() => Some(true),
+            _ => None,
+        };
+        a.t.tick(a.ui.painter(), r.center(), checked, over);
+        if response.clicked() {
+            if checked == Some(false) {
+                self.v.selected.extend(shown.iter().map(|e| e.id));
+            } else {
+                self.v.selected.clear();
+            }
+            self.v.anchor = None;
+        }
+        if !self.v.selected.is_empty()
+            && a.ui.input(|i| i.key_pressed(Key::Escape))
+            && !Popup::is_any_open(a.ui.ctx())
+        {
+            self.v.selected.clear();
+            self.v.anchor = None;
+        }
+    }
+
+    /// The box at the start of a row. Shift-click picks every row from the one ticked before.
+    fn pick(&mut self, a: &Page, shown: &[&Event], i: usize, r: Rect) {
+        let (t, p) = (a.t, a.ui.painter());
+        let id = shown[i].id;
+        let picked = self.v.selected.contains(&id);
+        let response =
+            a.ui.interact(r, a.ui.scope_id().with(("pick", id)), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand);
+        let over = response.hovered() || response.has_focus();
+        let center = pos2(r.left() + 19., r.top() + 29.);
+        t.tick(p, center, Some(picked), over);
+        if !response.clicked() {
+            return;
+        }
+        let from = self
+            .v
+            .anchor
+            .and_then(|anchor| shown.iter().position(|e| e.id == anchor));
+        match from {
+            Some(from) if a.ui.input(|i| i.modifiers.shift) => {
+                let range = from.min(i)..=from.max(i);
+                self.v.selected.extend(shown[range].iter().map(|e| e.id));
+            }
+            _ if picked => _ = self.v.selected.remove(&id),
+            _ => _ = self.v.selected.insert(id),
+        }
+        self.v.anchor = Some(id);
+    }
+
+    /// What can be done with the chosen events, below the list while it scrolls.
+    pub(super) fn bulk_bar(&mut self, ui: &mut Ui, t: &Theme, r: Rect) {
+        let chosen: Vec<&Event> = self
+            .s
+            .events
+            .iter()
+            .filter(|e| self.v.selected.contains(&e.id))
+            .collect();
+        if chosen.is_empty() {
+            return;
+        }
+        let p = ui.painter().clone();
+        // The list fades out where it scrolls under the bar, instead of ending mid-row.
+        let fade = Rect::from_min_max(
+            pos2(r.left() - 8., r.top() - 42.),
+            pos2(r.right() + 8., r.top() - 14.),
+        );
+        let mut mesh = epaint::Mesh::default();
+        for (at, color) in [
+            (fade.left_top(), Color32::TRANSPARENT),
+            (fade.right_top(), Color32::TRANSPARENT),
+            (fade.left_bottom(), t.bg),
+            (fade.right_bottom(), t.bg),
+        ] {
+            mesh.colored_vertex(at, color);
+        }
+        mesh.add_triangle(0, 1, 2);
+        mesh.add_triangle(2, 1, 3);
+        p.add(mesh);
+        t.box_at(&p, r, RADIUS_LG);
+        let cy = r.center().y;
+        let n = chosen.len();
+        let fits = n <= domain::BULK_EVENTS;
+        let count = format!("{n} {} selected", if n == 1 { "event" } else { "events" });
+        label(&p, r.left() + 18., cy, &count, 14., "M", t.text);
+        // Undoing the selection sits with what it undoes, away from the actions.
+        let left = r.left() + 30. + measure(&p, &count, 14., "M");
+        if t.ghost_button(ui, left, cy - BTN_MD / 2., BTN_MD, "Clear", None) {
+            self.v.selected.clear();
+            self.v.anchor = None;
+        }
+        if !fits {
+            let limit = format!("Up to {} at a time", domain::BULK_EVENTS);
+            let left = left + 24. + measure(&p, "Clear", 14., "M");
+            label(&p, left, cy, &limit, 14., "R", t.orange);
+        }
+        let mut right = r.right() - 8.;
+        if let Events(Some(stream)) = self.v.screen {
+            // A workstream's own list only takes events out of it.
+            let events = bulk_events(&chosen, |e| e.links.contains(&stream));
+            let name = "Unlink from this workstream";
+            let width = measure(&p, name, 14., "M") + 56.;
+            let style = if fits && !events.is_empty() {
+                ButtonStyle::Primary
+            } else {
+                ButtonStyle::Disabled
+            };
+            let unlink = rect(right - width, cy - BTN_MD / 2., width, BTN_MD);
+            if t.button(ui, unlink, name, Some(Icon::Unlink), style) {
+                let command = Command::UnlinkAll {
+                    events: events.clone(),
+                    stream,
+                };
+                self.bulk_send(events, command);
+            }
+            return;
+        }
+        let targets: Vec<_> = self
+            .s
+            .streams
+            .iter()
+            .filter(|s| !s.archived && chosen.iter().any(|e| !e.links.contains(&s.id)))
+            .collect();
+        let link = rect(right - 196., cy - BTN_MD / 2., 196., BTN_MD);
+        let menu = Menu {
+            key: "bulk-link",
+            name: "Link to workstream",
+            primary: true,
+            enabled: fits,
+            empty: "No other workstreams",
+        };
+        if let Some(stream) = self.menu(ui, t, link, menu, &targets) {
+            let events = bulk_events(&chosen, |e| !e.links.contains(&stream));
+            let command = Command::LinkAll {
+                events: events.clone(),
+                stream,
+            };
+            self.bulk_send(events, command);
+        }
+        right = link.left() - 8.;
+        // Only what nobody has sorted or is sorting goes back to the Sorting Hat.
+        let suggested: BTreeSet<Id> = self
+            .s
+            .proposals
+            .iter()
+            .filter(|q| q.change == Change::Create && q.status == Status::Pending)
+            .flat_map(|q| q.events.iter().copied())
+            .collect();
+        let sortable = bulk_events(&chosen, |e| {
+            e.links.is_empty() && !e.pending && !suggested.contains(&e.id)
+        });
+        let name = if sortable.is_empty() || sortable.len() == n {
+            "Send to Sorting Hat".to_owned()
+        } else {
+            format!("Send {} unlinked to Sorting Hat", sortable.len())
+        };
+        let width = measure(&p, &name, 14., "M") + 32.;
+        let style = if sortable.is_empty() || !fits {
+            ButtonStyle::Disabled
+        } else {
+            ButtonStyle::Secondary
+        };
+        let sort = rect(right - width, cy - BTN_MD / 2., width, BTN_MD);
+        if t.button(ui, sort, &name, None, style) {
+            let command = Command::ResortAll {
+                events: sortable.clone(),
+            };
+            self.bulk_send(sortable, command);
+        }
+        right = sort.left() - 8.;
+        let linked: Vec<_> = self
+            .s
+            .streams
+            .iter()
+            .filter(|s| chosen.iter().any(|e| e.links.contains(&s.id)))
+            .collect();
+        let width = measure(&p, "Unlink", 14., "M") + 54.;
+        let unlink = rect(right - width, cy - BTN_MD / 2., width, BTN_MD);
+        let menu = Menu {
+            key: "bulk-unlink",
+            name: "Unlink",
+            primary: false,
+            enabled: fits && !linked.is_empty(),
+            empty: "",
+        };
+        if let Some(stream) = self.menu(ui, t, unlink, menu, &linked) {
+            let events = bulk_events(&chosen, |e| e.links.contains(&stream));
+            let command = Command::UnlinkAll {
+                events: events.clone(),
+                stream,
+            };
+            self.bulk_send(events, command);
+        }
+    }
+
+    /// Send a bulk command, remembering what for, so the selection clears once it is done.
+    fn bulk_send(&mut self, events: Vec<(Id, u64)>, command: Command) {
+        self.v.bulk = Some((events, self.s.notice.clone()));
+        (self.send)(command);
+    }
+
+    /// A button that opens a list of workstreams above it. The one chosen, if any.
+    fn menu(
+        &self,
+        ui: &Ui,
+        t: &Theme,
+        r: Rect,
+        menu: Menu,
+        streams: &[&domain::Workspace],
+    ) -> Option<Id> {
+        let p = ui.painter();
+        let sense = if menu.enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        };
+        let response = ui.interact(r, ui.scope_id().with(menu.key), sense);
+        let popup = Popup::from_toggle_button_response(&response).align(RectAlign::TOP_END);
+        let over = menu.enabled && (response.hovered() || response.has_focus() || popup.is_open());
+        let (fill, fg) = match (menu.enabled, menu.primary) {
+            (false, _) => (t.hover, t.subtle),
+            (true, true) if over => (rgb(0xb8370d), Color32::WHITE),
+            (true, true) => (rgb(0xd14111), Color32::WHITE),
+            (true, false) => (if over { t.hover } else { t.pop }, t.text),
+        };
+        p.rect_filled(r, RADIUS_MD, fill);
+        if menu.enabled && !menu.primary {
+            p.rect_stroke(r, RADIUS_MD, (1., t.line), StrokeKind::Inside);
+        }
+        if response.has_focus() {
+            p.rect_stroke(r, RADIUS_MD, (1.5, t.orange), StrokeKind::Inside);
+        }
+        if menu.enabled {
+            response.on_hover_cursor(CursorIcon::PointingHand);
+        }
+        label(p, r.left() + 16., r.center().y, menu.name, 14., "M", fg);
+        icon(p, Icon::Up, pos2(r.right() - 17., r.center().y), 14., fg);
+        let frame = Frame::popup(ui.style())
+            .inner_margin(6)
+            .fill(t.pop)
+            .stroke((1., t.line))
+            .corner_radius(RADIUS_LG);
+        let mut chosen = None;
+        popup.width(248.).frame(frame).show(|ui| {
+            ui.set_width(236.);
+            ui.spacing_mut().item_spacing.y = 0.;
+            if streams.is_empty() {
+                let (_, r) = ui.allocate_space(vec2(236., 34.));
+                let (x, y) = (r.left() + 10., r.center().y);
+                label(ui.painter(), x, y, menu.empty, 14., "R", t.muted);
+                return;
+            }
+            ScrollArea::vertical().max_height(272.).show(ui, |ui| {
+                for s in streams {
+                    let (_, r) = ui.allocate_space(vec2(236., 34.));
+                    if t.hit(ui, r, &format!("{}-{}", menu.key, s.id)) {
+                        chosen = Some(s.id);
+                    }
+                    let (p, cy) = (ui.painter(), r.center().y);
+                    sprite(p, s.id as usize, pos2(r.left() + 18., cy), 1.5, t.dark);
+                    fit(p, r.left() + 35., cy, &s.name, 189., 14., "R", t.text);
+                }
+            });
+        });
+        chosen
     }
 
     fn picker(&mut self, a: &Page, e: &Event, r: Rect, current: Option<Id>) {
@@ -505,6 +828,25 @@ fn source_link(a: &Page, x: f32, y: f32, width: f32, url: &str) {
     if row.clicked() {
         a.ui.ctx().copy_text(url.to_owned());
     }
+}
+
+/// What a bulk button shows and does.
+struct Menu {
+    key: &'static str,
+    name: &'static str,
+    primary: bool,
+    enabled: bool,
+    /// What the list says when it has no workstreams.
+    empty: &'static str,
+}
+
+/// The chosen events that a bulk command applies to, at the revisions shown.
+fn bulk_events(chosen: &[&Event], applies: impl Fn(&Event) -> bool) -> Vec<(Id, u64)> {
+    chosen
+        .iter()
+        .filter(|e| applies(e))
+        .map(|e| (e.id, e.revision))
+        .collect()
 }
 
 pub(super) fn source_icon(source: Source) -> Icon {

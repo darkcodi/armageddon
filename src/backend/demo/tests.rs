@@ -81,6 +81,39 @@ fn scheduled_sort_respects_manual_links_and_runs_once() {
 }
 
 #[test]
+fn bulk_link_changes_all_events_or_none() {
+    let mut demo = Demo::new().unwrap();
+    let unlinked: Vec<_> = demo
+        .state
+        .events
+        .iter()
+        .filter(|e| !e.links.contains(&HOOKS))
+        .take(3)
+        .map(|e| (e.id, e.revision))
+        .collect();
+    let mut stale = unlinked.clone();
+    stale[2].1 += 1;
+    demo.submit(Command::LinkAll {
+        events: stale,
+        stream: HOOKS,
+    });
+    assert!(!demo.state.notice.is_empty());
+    for (id, revision) in &unlinked {
+        let e = demo.state.event(*id).unwrap();
+        assert_eq!(e.revision, *revision);
+        assert!(!e.links.contains(&HOOKS));
+    }
+    demo.submit(Command::LinkAll {
+        events: unlinked.clone(),
+        stream: HOOKS,
+    });
+    assert!(demo.state.notice.is_empty());
+    for (id, _) in &unlinked {
+        assert!(demo.state.event(*id).unwrap().links.contains(&HOOKS));
+    }
+}
+
+#[test]
 fn manual_sort_uses_the_shared_routing_and_correction_rules() {
     let mut demo = Demo::new().unwrap();
     demo.submit(Command::Sort);

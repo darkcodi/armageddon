@@ -132,6 +132,122 @@ fn action(s: &mut State) -> Id {
     s.proposals.last().unwrap().id
 }
 #[test]
+fn bulk_link_wakes_the_workstream_once_and_bulk_resort_needs_unlinked_events() {
+    let mut s = seeded();
+    let leads = |s: &State| {
+        s.tasks
+            .iter()
+            .filter(|t| t.stream == 1 && t.role == "Lead")
+            .count()
+    };
+    let before = leads(&s);
+    s.command(Command::LinkAll {
+        events: vec![(4, 1), (5, 1), (6, 1)],
+        stream: 1,
+    })
+    .unwrap();
+    for id in [4, 5, 6] {
+        let e = s.event(id).unwrap();
+        assert_eq!(
+            (e.links.as_slice(), e.revision, e.pending),
+            (&[1][..], 2, false)
+        );
+    }
+    let wakes: Vec<_> = s
+        .messages
+        .iter()
+        .filter(|m| m.stream == 1 && m.author == "Wake")
+        .collect();
+    assert_eq!(wakes.len(), 1);
+    assert_eq!(wakes[0].events, [4, 5, 6]);
+    assert_eq!(leads(&s), before + 1);
+
+    // A changed event, a repeated one or none at all is refused.
+    for events in [vec![(4, 2), (5, 1)], vec![(4, 2), (4, 2)], vec![]] {
+        let bulk = Command::LinkAll { events, stream: 2 };
+        assert!(s.clone().command(bulk).is_err());
+    }
+    let many = (0..=BULK_EVENTS as Id).map(|id| (id, 1)).collect();
+    assert!(
+        s.clone()
+            .command(Command::ResortAll { events: many })
+            .is_err()
+    );
+    // Linked events stay where the person put them.
+    let linked = Command::ResortAll {
+        events: vec![(4, 2)],
+    };
+    assert!(s.clone().command(linked).is_err());
+    for id in [4, 5] {
+        s.command(Command::Link {
+            event: id,
+            revision: 2,
+            remove: Some(1),
+            add: None,
+        })
+        .unwrap();
+    }
+    s.command(Command::ResortAll {
+        events: vec![(4, 3), (5, 3)],
+    })
+    .unwrap();
+    for id in [4, 5] {
+        assert!(s.event(id).unwrap().pending);
+    }
+    assert!(!s.event(6).unwrap().pending);
+}
+
+#[test]
+fn bulk_unlink_tells_the_lead_once_and_needs_every_event_linked() {
+    let mut s = seeded();
+    s.command(Command::LinkAll {
+        events: vec![(4, 1), (5, 1), (6, 1)],
+        stream: 1,
+    })
+    .unwrap();
+    s.command(Command::Link {
+        event: 6,
+        revision: 2,
+        remove: None,
+        add: Some(2),
+    })
+    .unwrap();
+    // Event 6 isn't in workstream 2 at this revision; 4 isn't in it at all.
+    for events in [vec![(4, 2)], vec![(5, 2), (6, 2)]] {
+        let bulk = Command::UnlinkAll { events, stream: 2 };
+        assert!(s.clone().command(bulk).is_err());
+    }
+    let queued = |s: &State| {
+        s.tasks
+            .iter()
+            .filter(|t| t.stream == 1 && t.role == "Lead" && t.status == "Queued")
+            .count()
+    };
+    let before = queued(&s);
+    s.command(Command::UnlinkAll {
+        events: vec![(4, 2), (5, 2), (6, 3)],
+        stream: 1,
+    })
+    .unwrap();
+    for (id, links) in [(4, vec![]), (5, vec![]), (6, vec![2])] {
+        let e = s.event(id).unwrap();
+        assert_eq!(e.links, links);
+        assert_eq!(e.removed_links, [1]);
+    }
+    // One note about all of them, in a turn that may already be waiting.
+    assert!(queued(&s) <= before + 1);
+    let told = s
+        .tasks
+        .iter()
+        .rfind(|t| t.stream == 1 && t.role == "Lead" && t.status == "Queued")
+        .unwrap();
+    for id in [4, 5, 6] {
+        let note = format!("Unlinked event #{id} (");
+        assert_eq!(told.prompt.matches(&note).count(), 1, "{}", told.prompt);
+    }
+}
+
+#[test]
 fn delivery_replays_manual_override_and_one_wake_per_batch() {
     let mut s = seeded();
     assert_eq!(s.events.len(), 3);

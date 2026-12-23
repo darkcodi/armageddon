@@ -68,6 +68,8 @@ pub fn generate() -> Result<(), Box<dyn std::error::Error>> {
             ("answer-events", Events(Some(sdk))),
             ("agents", Agents(checkout)),
             ("events", Events(None)),
+            ("bulk-events", Events(None)),
+            ("bulk-unlink", Events(Some(checkout))),
             ("relink", Events(None)),
             ("guidelines", Guidelines),
             ("guideline-edit", Guideline(guideline)),
@@ -425,6 +427,16 @@ pub fn generate() -> Result<(), Box<dyn std::error::Error>> {
                     body: "{\n  \"command\": \"rm -r build/\u{202e}gol 日本\"\n}".into(),
                     ..Default::default()
                 });
+            }
+            if name.starts_with("bulk") {
+                let stream = if name == "bulk-unlink" {
+                    Some(checkout)
+                } else {
+                    None
+                };
+                let newest =
+                    events::newest(&preview, |e| stream.is_none_or(|id| e.links.contains(&id)));
+                app.selected = newest.iter().skip(1).take(4).map(|e| e.id).collect();
             }
             if name == "edit" {
                 app.edits.insert(

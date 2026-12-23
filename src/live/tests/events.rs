@@ -464,3 +464,167 @@ fn what_an_agent_looked_up_is_listed_by_its_own_time() {
     s.events.iter_mut().find(|e| e.id == 22).unwrap().links = vec![5];
     assert_eq!(list(&s), [24, 22, 25, 21, 23]);
 }
+
+/// Events 11, 10 and 9 from the top, of which only 11 is linked, and a second workstream.
+fn bulk() -> Harness {
+    let mut s = state();
+    s.streams.push(Workspace {
+        id: 6,
+        name: "Payments".into(),
+        ..Default::default()
+    });
+    for (id, revision, links) in [(9, 5, vec![]), (10, 2, vec![]), (11, 3, vec![5])] {
+        s.events.push(domain::Event {
+            id,
+            revision,
+            links,
+            data: Delivery {
+                title: format!("Sample {id}"),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+    }
+    let mut h = Harness::new(s);
+    h.live.go(Events(None));
+    h
+}
+/// Where the box at the start of the row with this text is.
+fn tick_at(h: &mut Harness, text: &str) -> Pos2 {
+    let labels = h.frame(vec![]);
+    let (_, at) = labels.iter().find(|(t, _)| t == text).expect(text);
+    // The page starts halfway between the sidebar and the edge, at its widest.
+    pos2((1220. + 264. - 896.) / 2. + 21., at.y)
+}
+fn tick(h: &mut Harness, text: &str) {
+    let at = tick_at(h, text);
+    h.click(at);
+}
+/// What a popup shows over the page, rather than the same words in the sidebar.
+fn choose(h: &mut Harness, name: &str) {
+    let labels = h.frame(vec![]);
+    let (_, at) = labels.iter().rev().find(|(t, _)| t == name).expect(name);
+    h.click(*at);
+}
+
+#[test]
+fn picked_events_link_to_one_workstream_together() {
+    let mut h = bulk();
+    assert!(!texts(&mut h).iter().any(|t| t.ends_with("selected")));
+    tick(&mut h, "Sample 11");
+    tick(&mut h, "Sample 9");
+    assert_drawn(
+        &texts(&mut h),
+        &["2 events selected", "Send 1 unlinked to Sorting Hat"],
+    );
+    h.label("Link to workstream");
+    choose(&mut h, "Payments");
+    let Some(Command::LinkAll { events, stream: 6 }) = h.commands.last() else {
+        panic!("no bulk link");
+    };
+    assert_eq!(events, &[(9, 5), (11, 3)]);
+    // 11 is in Investigate already, so only 9 goes there.
+    h.label("Link to workstream");
+    choose(&mut h, "Investigate");
+    let Some(Command::LinkAll { events, stream: 5 }) = h.commands.last() else {
+        panic!("no bulk link");
+    };
+    assert_eq!(events, &[(9, 5)]);
+    assert!(texts(&mut h).contains(&"2 events selected".to_owned()));
+    // Once the coordinator has linked them, the selection has served.
+    let e = h.state.events.iter_mut().find(|e| e.id == 9).unwrap();
+    (e.revision, e.links) = (6, vec![5]);
+    assert!(!texts(&mut h).iter().any(|t| t.ends_with("selected")));
+}
+
+#[test]
+fn a_range_goes_back_to_the_sorting_hat_and_stays_picked_if_refused() {
+    let mut h = bulk();
+    tick(&mut h, "Sample 11");
+    let at = tick_at(&mut h, "Sample 9");
+    h.modifiers = Modifiers::SHIFT;
+    h.click(at);
+    h.modifiers = Modifiers::NONE;
+    assert_drawn(
+        &texts(&mut h),
+        &["3 events selected", "Send 2 unlinked to Sorting Hat"],
+    );
+    h.label("Send 2 unlinked to Sorting Hat");
+    let Some(Command::ResortAll { events }) = h.commands.last() else {
+        panic!("no bulk resort");
+    };
+    assert_eq!(events, &[(9, 5), (10, 2)]);
+    h.state.notice = "This item has changed. Review its latest version.".into();
+    assert!(texts(&mut h).contains(&"3 events selected".to_owned()));
+}
+
+#[test]
+fn the_header_box_picks_every_shown_event_and_escape_clears() {
+    let mut h = bulk();
+    let at = tick_at(&mut h, "Time");
+    h.click(at);
+    assert_drawn(&texts(&mut h), &["3 events selected"]);
+    h.click(at);
+    assert!(!texts(&mut h).iter().any(|t| t.ends_with("selected")));
+    h.click(at);
+    h.frame(vec![Event::Key {
+        key: Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    }]);
+    assert!(!texts(&mut h).iter().any(|t| t.ends_with("selected")));
+}
+
+#[test]
+fn picked_events_unlink_from_one_workstream_together() {
+    let mut h = bulk();
+    for id in [9, 10] {
+        let e = h.state.events.iter_mut().find(|e| e.id == id).unwrap();
+        e.links = vec![6];
+    }
+    h.state
+        .events
+        .iter_mut()
+        .find(|e| e.id == 11)
+        .unwrap()
+        .links = vec![5, 6];
+    for row in ["Sample 11", "Sample 10", "Sample 9"] {
+        tick(&mut h, row);
+    }
+    // Only the workstreams that some of them are in.
+    h.label("Unlink");
+    let labels = texts(&mut h);
+    choose(&mut h, "Investigate");
+    let Some(Command::UnlinkAll { events, stream: 5 }) = h.commands.last() else {
+        panic!("no bulk unlink in {labels:?}");
+    };
+    assert_eq!(events, &[(11, 3)]);
+    h.label("Unlink");
+    choose(&mut h, "Payments");
+    let Some(Command::UnlinkAll { events, stream: 6 }) = h.commands.last() else {
+        panic!("no bulk unlink");
+    };
+    assert_eq!(events, &[(9, 5), (10, 2), (11, 3)]);
+
+    // In a workstream's own list, unlinking is all there is to do.
+    h.live.go(Events(Some(6)));
+    tick(&mut h, "Sample 10");
+    tick(&mut h, "Sample 9");
+    let drawn = texts(&mut h);
+    assert_drawn(
+        &drawn,
+        &["2 events selected", "Unlink from this workstream"],
+    );
+    assert!(
+        !drawn
+            .iter()
+            .any(|t| t == "Link to workstream" || t.contains("Sorting Hat "))
+    );
+    h.label("Unlink from this workstream");
+    let Some(Command::UnlinkAll { events, stream: 6 }) = h.commands.last() else {
+        panic!("no bulk unlink");
+    };
+    assert_eq!(events, &[(9, 5), (10, 2)]);
+}

@@ -131,6 +131,12 @@ pub struct Live {
     /// The failed turn that the notice is about, and whether its row could be read.
     told: Option<(Id, bool)>,
     limit: usize,
+    /// Events chosen on the Events page, to link or sort together.
+    selected: BTreeSet<Id>,
+    /// The event last ticked, where a shift-click range starts.
+    anchor: Option<Id>,
+    /// What a bulk command was sent for, and the notice before it. Clears the selection once done.
+    bulk: Option<(Vec<(Id, u64)>, String)>,
 }
 
 struct Desktop<'a> {
@@ -183,6 +189,9 @@ impl Live {
             at_end: false,
             told: None,
             limit: 100,
+            selected: BTreeSet::new(),
+            anchor: None,
+            bulk: None,
         }
     }
 
@@ -204,6 +213,9 @@ impl Live {
         self.expanded = None;
         self.limit = 100;
         self.confirm = false;
+        self.selected.clear();
+        self.anchor = None;
+        self.bulk = None;
     }
 
     fn sync(&mut self, s: &State) {
@@ -238,6 +250,7 @@ impl Live {
                 .is_some_and(|q| q.revision != edit.revision && q.body == edit.body.trim())
         });
         self.sync_settings(&s.settings);
+        self.sync_bulk(s);
         let Some(pending) = self.pending.take() else {
             return;
         };
@@ -391,6 +404,7 @@ impl Desktop<'_> {
         } else {
             0
         };
+        let bulk = matches!(screen, Events(_)) && !self.v.selected.is_empty();
         let (end, tray_rect) = if chat
             && pinned_count > 0
             && let Chat(id) = screen
@@ -422,7 +436,16 @@ impl Desktop<'_> {
             if chat && let Chat(id) = screen {
                 self.v.tray_heights.remove(&id);
             }
-            (if chat { h - 140. } else { h }, None)
+            (
+                if chat {
+                    h - 140.
+                } else if bulk {
+                    h - 84.
+                } else {
+                    h
+                },
+                None,
+            )
         };
         let viewport = rect(side + 1., top, w - side - 1., (end - top).max(1.));
         let mut child = ui.new_child(UiBuilder::new().max_rect(viewport).id_salt(screen));
@@ -500,6 +523,9 @@ impl Desktop<'_> {
                 },
                 id,
             );
+        }
+        if bulk && self.v.screen == screen {
+            self.bulk_bar(ui, &t, rect(x, h - 70., width, 52.));
         }
         let save =
             match screen {

@@ -1026,6 +1026,9 @@ impl Waiting<'_> {
     }
 }
 
+/// How many events one bulk command can link or send back for sorting.
+pub const BULK_EVENTS: usize = 1000;
+
 pub enum Command {
     ConnectBuiltin {
         source: Source,
@@ -1057,6 +1060,20 @@ pub enum Command {
     Resort {
         event: Id,
         revision: u64,
+    },
+    /// Link each of these events, at these revisions, to one workstream, all or none of them.
+    LinkAll {
+        events: Vec<(Id, u64)>,
+        stream: Id,
+    },
+    /// Unlink each of these events, at these revisions, from one workstream, all or none of them.
+    UnlinkAll {
+        events: Vec<(Id, u64)>,
+        stream: Id,
+    },
+    /// Send each of these unlinked events, at these revisions, back to the Sorting Hat.
+    ResortAll {
+        events: Vec<(Id, u64)>,
     },
     Merge {
         id: Id,

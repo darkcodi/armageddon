@@ -18,6 +18,8 @@ struct Harness {
     state: State,
     commands: Vec<Command>,
     size: Vec2,
+    /// The keys held down in each frame.
+    modifiers: Modifiers,
 }
 
 impl Harness {
@@ -31,12 +33,14 @@ impl Harness {
             state,
             commands: Vec::new(),
             size: vec2(1220., 850.),
+            modifiers: Modifiers::NONE,
         };
         h.frame(vec![]);
         h
     }
 
-    fn frame(&mut self, events: Vec<Event>) -> Vec<(String, Pos2)> {
+    fn frame(&mut self, mut events: Vec<Event>) -> Vec<(String, Pos2)> {
+        events.insert(0, Event::ModifiersChanged(self.modifiers));
         let input = RawInput {
             events,
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
@@ -78,7 +82,7 @@ impl Harness {
                     pos,
                     button: PointerButton::Primary,
                     pressed,
-                    modifiers: Modifiers::NONE,
+                    modifiers: self.modifiers,
                 },
             ]);
         }

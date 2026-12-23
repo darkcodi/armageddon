@@ -76,6 +76,18 @@ pub(super) fn folder(path: &str) -> Result<String, String> {
         .into_string()
         .map_err(|_| "Choose a UTF-8 folder".into())
 }
+/// A bulk command names some events, each once, and not too many.
+fn bulk(events: &[(Id, u64)]) -> Result<(), String> {
+    if events.is_empty() || events.len() > crate::domain::BULK_EVENTS {
+        return Err(format!(
+            "Choose between 1 and {} events.",
+            crate::domain::BULK_EVENTS
+        ));
+    }
+    let ids: std::collections::BTreeSet<_> = events.iter().map(|(id, _)| id).collect();
+    current(ids.len() == events.len())
+}
+
 pub(super) fn current(valid: bool) -> Result<(), String> {
     valid
         .then_some(())
@@ -343,6 +355,57 @@ impl State {
         add: Option<Id>,
         wake_removed: bool,
     ) -> Result<(), String> {
+        self.move_event(event, revision, remove, add, wake_removed)?;
+        if let Some(new) = add {
+            self.wake(new, vec![event]);
+        }
+        Ok(())
+    }
+    /// Link many events to one workstream, whose Lead then looks at all of them in one turn.
+    fn link_all(&mut self, events: &[(Id, u64)], stream: Id) -> Result<(), String> {
+        bulk(events)?;
+        for &(event, revision) in events {
+            self.move_event(event, revision, None, Some(stream), false)?;
+        }
+        self.wake(stream, events.iter().map(|&(id, _)| id).collect());
+        Ok(())
+    }
+    /// Take many events out of one workstream, whose Lead hears of it once.
+    fn unlink_all(&mut self, events: &[(Id, u64)], stream: Id) -> Result<(), String> {
+        bulk(events)?;
+        let mut notes = Vec::new();
+        let mut more = Vec::new();
+        for &(event, revision) in events {
+            self.move_event(event, revision, Some(stream), None, false)?;
+            if notes.len() < 20 {
+                let e = self.event(event).ok_or("Missing event")?;
+                let headline = clip_text(&crate::event::headline(e), 160);
+                notes.push(format!(
+                    "- Unlinked event #{event} ({headline}) from this workstream."
+                ));
+            } else {
+                more.push(format!("#{event}"));
+            }
+        }
+        if !more.is_empty() {
+            notes.push(format!(
+                "- Also unlinked {} more events from this workstream: {}.",
+                more.len(),
+                more.join(", ")
+            ));
+        }
+        self.wake_user_action(stream, notes.join("\n"), vec![]);
+        Ok(())
+    }
+    /// What `relink` does, except for waking the workstream that the event joins.
+    fn move_event(
+        &mut self,
+        event: Id,
+        revision: u64,
+        remove: Option<Id>,
+        add: Option<Id>,
+        wake_removed: bool,
+    ) -> Result<(), String> {
         current(remove != add && add.is_none_or(|id| id != 0 && self.active(id)))?;
         let e = self
             .events
@@ -383,9 +446,6 @@ impl State {
                 format!("- Unlinked event #{event} ({headline}) from this workstream.")
             };
             self.wake_user_action(old, note, vec![]);
-        }
-        if let Some(new) = add {
-            self.wake(new, vec![event]);
         }
         Ok(())
     }
@@ -512,6 +572,14 @@ impl State {
                 remove,
                 add,
             } => self.relink(event, revision, remove, add, true)?,
+            LinkAll { events, stream } => self.link_all(&events, stream)?,
+            UnlinkAll { events, stream } => self.unlink_all(&events, stream)?,
+            ResortAll { events } => {
+                bulk(&events)?;
+                for (event, revision) in events {
+                    self.resort(event, revision)?;
+                }
+            }
             Merge {
                 id,
                 revision,

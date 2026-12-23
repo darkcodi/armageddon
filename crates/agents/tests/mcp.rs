@@ -304,6 +304,10 @@ fn expected_tools(kind: AgentKind, cap: SubagentCapability) -> Vec<&'static str>
             "events_search",
             "events_get",
             "propose_routing",
+            "propose_unlink_events",
+            "update_workstream_proposal",
+            "withdraw_workstream_proposal",
+            "merge_workstream_proposals",
             "propose_guideline",
         ],
         AgentKind::Lead => vec![

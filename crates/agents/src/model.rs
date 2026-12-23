@@ -156,10 +156,13 @@ pub enum McpTool {
     ProposeArchiveWorkstream,
     ProposeUnlinkEvents,
     ProposeRouting,
+    UpdateWorkstreamProposal,
+    WithdrawWorkstreamProposal,
+    MergeWorkstreamProposals,
 }
 
 impl McpTool {
-    pub const ALL: [McpTool; 18] = [
+    pub const ALL: [McpTool; 21] = [
         McpTool::EventsSearch,
         McpTool::EventsGet,
         McpTool::WorkstreamGet,
@@ -178,6 +181,9 @@ impl McpTool {
         McpTool::ProposeArchiveWorkstream,
         McpTool::ProposeUnlinkEvents,
         McpTool::ProposeRouting,
+        McpTool::UpdateWorkstreamProposal,
+        McpTool::WithdrawWorkstreamProposal,
+        McpTool::MergeWorkstreamProposals,
     ];
 
     /// The name `armctl mcp` gives the tool.
@@ -201,6 +207,9 @@ impl McpTool {
             McpTool::ProposeArchiveWorkstream => "propose_archive_workstream",
             McpTool::ProposeUnlinkEvents => "propose_unlink_events",
             McpTool::ProposeRouting => "propose_routing",
+            McpTool::UpdateWorkstreamProposal => "update_workstream_proposal",
+            McpTool::WithdrawWorkstreamProposal => "withdraw_workstream_proposal",
+            McpTool::MergeWorkstreamProposals => "merge_workstream_proposals",
         }
     }
 

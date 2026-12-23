@@ -966,6 +966,83 @@ impl crate::mcp::ToolHost for FakeHost {
                 serde_json::json!({
                     "proposal": id,
                     "event": a.event,
+                    "events": a.events,
+                    "reason": a.reason,
+                    "repeated": repeated
+                }),
+            )
+        })
+    }
+
+    fn update_workstream_proposal(
+        &self,
+        _run: &crate::mcp::RunRef,
+        key: crate::mcp::CallKey,
+        a: crate::mcp::catalogue::UpdateWorkstreamProposal,
+    ) -> BoxFuture<'_, crate::mcp::host::ToolResult<crate::mcp::Done>> {
+        Box::pin(async move {
+            self.arrive(
+                McpTool::UpdateWorkstreamProposal,
+                serde_json::to_value(&a).unwrap_or(Value::Null),
+            )
+            .await;
+            let (id, repeated) = self.keyed(McpTool::UpdateWorkstreamProposal, key);
+            Self::done(
+                crate::mcp::DoneWords::WorkstreamProposalUpdated,
+                serde_json::json!({
+                    "proposal": id,
+                    "proposal_key": a.proposal_key,
+                    "reason": a.reason,
+                    "repeated": repeated
+                }),
+            )
+        })
+    }
+
+    fn withdraw_workstream_proposal(
+        &self,
+        _run: &crate::mcp::RunRef,
+        key: crate::mcp::CallKey,
+        a: crate::mcp::catalogue::WithdrawWorkstreamProposal,
+    ) -> BoxFuture<'_, crate::mcp::host::ToolResult<crate::mcp::Done>> {
+        Box::pin(async move {
+            self.arrive(
+                McpTool::WithdrawWorkstreamProposal,
+                serde_json::to_value(&a).unwrap_or(Value::Null),
+            )
+            .await;
+            let (id, repeated) = self.keyed(McpTool::WithdrawWorkstreamProposal, key);
+            Self::done(
+                crate::mcp::DoneWords::ProposalWithdrawn,
+                serde_json::json!({
+                    "proposal": id,
+                    "proposal_key": a.proposal_key,
+                    "reason": a.reason,
+                    "repeated": repeated
+                }),
+            )
+        })
+    }
+
+    fn merge_workstream_proposals(
+        &self,
+        _run: &crate::mcp::RunRef,
+        key: crate::mcp::CallKey,
+        a: crate::mcp::catalogue::MergeWorkstreamProposals,
+    ) -> BoxFuture<'_, crate::mcp::host::ToolResult<crate::mcp::Done>> {
+        Box::pin(async move {
+            self.arrive(
+                McpTool::MergeWorkstreamProposals,
+                serde_json::to_value(&a).unwrap_or(Value::Null),
+            )
+            .await;
+            let (id, repeated) = self.keyed(McpTool::MergeWorkstreamProposals, key);
+            Self::done(
+                crate::mcp::DoneWords::WorkstreamProposalsMerged,
+                serde_json::json!({
+                    "proposal": id,
+                    "target_key": a.target_key,
+                    "source_keys": a.source_keys,
                     "reason": a.reason,
                     "repeated": repeated
                 }),

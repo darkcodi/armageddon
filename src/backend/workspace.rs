@@ -291,8 +291,11 @@ impl State {
         self.correct_log(event);
         self.detach_from_suggestion(event);
         for p in &mut self.proposals {
+            let targets_removed = Some(p.stream) == remove
+                || (p.change == Change::Unlink
+                    && p.payload.get("stream").and_then(|v| v.as_u64()) == remove);
             if p.events.contains(&event)
-                && (matches!(p.change, Change::Route(_)) || Some(p.stream) == remove)
+                && (matches!(p.change, Change::Route(_)) || targets_removed)
             {
                 stale(p, "Event reassigned")
             }
@@ -787,11 +790,26 @@ impl State {
                 .promises
                 .push(p.payload),
             Change::Unlink => {
-                let revisions: Vec<u64> =
-                    serde_json::from_value(p.payload).map_err(|_| "Missing revisions")?;
+                let (target_stream, revisions): (Id, Vec<u64>) =
+                    if let Some(obj) = p.payload.as_object() {
+                        let stream = obj
+                            .get("stream")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(p.stream);
+                        let revs = obj
+                            .get("revisions")
+                            .and_then(|v| serde_json::from_value(v.clone()).ok())
+                            .ok_or("Missing revisions")?;
+                        (stream, revs)
+                    } else {
+                        let revs =
+                            serde_json::from_value(p.payload).map_err(|_| "Missing revisions")?;
+                        (p.stream, revs)
+                    };
+                current(target_stream != 0 && self.active(target_stream))?;
                 current(revisions.len() == p.events.len())?;
                 for (event, revision) in p.events.into_iter().zip(revisions) {
-                    self.relink(event, revision, Some(p.stream), None)?;
+                    self.relink(event, revision, Some(target_stream), None)?;
                 }
             }
             Change::Archive => self.archive(p.stream)?,
@@ -805,12 +823,35 @@ impl State {
                 self.guideline(g, p.base, Some(p.body), scope)?;
             }
             Change::Route(links) => {
-                let &event = p.events.first().ok_or("Missing routing event")?;
-                current(self.event(event).is_some_and(|e| e.revision == p.base))?;
-                for add in links {
-                    let e = self.event(event).ok_or("Missing routing event")?;
-                    if !e.links.contains(&add) {
-                        self.relink(event, e.revision, None, Some(add))?;
+                if p.events.is_empty() {
+                    return Err("Missing routing event".into());
+                }
+                let revisions: Vec<u64> = p
+                    .payload
+                    .get("revisions")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_else(|| vec![p.base]);
+                let remove: Vec<Id> = p
+                    .payload
+                    .get("remove")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_default();
+                current(revisions.len() == p.events.len())?;
+                for (&event, &base) in p.events.iter().zip(&revisions) {
+                    current(self.event(event).is_some_and(|e| e.revision == base))?;
+                }
+                for event in p.events {
+                    for &old in &remove {
+                        let e = self.event(event).ok_or("Missing routing event")?;
+                        if e.links.contains(&old) {
+                            self.relink(event, e.revision, Some(old), None)?;
+                        }
+                    }
+                    for &add in &links {
+                        let e = self.event(event).ok_or("Missing routing event")?;
+                        if !e.links.contains(&add) {
+                            self.relink(event, e.revision, None, Some(add))?;
+                        }
                     }
                 }
             }

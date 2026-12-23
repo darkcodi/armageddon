@@ -7,6 +7,7 @@ use workspace::{current, stale, text};
 impl State {
     pub(super) fn routing_context(&self, input: &mut AgentInput) {
         let names: BTreeSet<_> = input.events.iter().flat_map(event::names).collect();
+        let include_events = input.role == "Hat";
         // Only show open workstream suggestions, never action drafts.
         input.pending_streams = self
             .proposals
@@ -19,10 +20,20 @@ impl State {
                 let mut events: Vec<_> = events.collect();
                 events.sort_by_key(|e| std::cmp::Reverse(event::nearness(e, &names)));
                 let snippets = events.into_iter().take(3).map(event::snippet).collect();
+                let (event_ids, total_events) = if include_events {
+                    const MAX_SHOWN: usize = 64;
+                    let total = p.events.len();
+                    let ids = p.events.iter().copied().take(MAX_SHOWN).collect();
+                    (ids, if total > MAX_SHOWN { total } else { 0 })
+                } else {
+                    (vec![], 0)
+                };
                 Some(PendingStream {
                     key,
                     title: p.body.chars().take(200).collect(),
                     snippets,
+                    events: event_ids,
+                    total_events,
                 })
             })
             .take(64)
@@ -150,21 +161,311 @@ impl State {
     }
 
     pub(super) fn detach_from_suggestion(&mut self, event: Id) {
+        self.detach_from_other_suggestions(event, None);
+    }
+
+    fn detach_from_other_suggestions(&mut self, event: Id, keep_id: Option<Id>) {
         for i in 0..self.proposals.len() {
             let p = &self.proposals[i];
             if p.change != Change::Create
                 || p.status != Status::Pending
+                || Some(p.id) == keep_id
                 || !p.events.contains(&event)
             {
                 continue;
             }
             if p.events.len() == 1 {
+                let id = p.id;
                 stale(&mut self.proposals[i], "Event reassigned");
+                self.resolve_log_rules(id, None);
             } else {
                 let ids = p.events.iter().copied().filter(|id| *id != event).collect();
                 self.update_evidence(i, ids);
             }
         }
+    }
+
+    fn find_pending_create(&self, key: &str) -> Result<usize, String> {
+        self.proposals
+            .iter()
+            .position(|p| p.pending_stream_key().as_deref() == Some(key))
+            .ok_or_else(|| {
+                "That workstream proposal changed or is no longer pending. Check the latest pending_streams."
+                    .into()
+            })
+    }
+
+    pub(super) fn withdraw_workstream_proposal(
+        &mut self,
+        key: &str,
+        reason: &str,
+    ) -> Result<Id, String> {
+        let reason = text(reason, 500)?;
+        let i = self.find_pending_create(key)?;
+        let id = self.proposals[i].id;
+        let p = &mut self.proposals[i];
+        p.note = format!("Withdrawn by The Sorting Hat · {reason}");
+        p.status = Status::Withdrawn;
+        p.revision += 1;
+        self.resolve_log_rules(id, None);
+        Ok(id)
+    }
+
+    pub(super) fn update_workstream_proposal(
+        &mut self,
+        key: &str,
+        title: Option<&str>,
+        add_events: &[Id],
+        remove_events: &[Id],
+        reason: &str,
+    ) -> Result<(Id, Option<String>, bool), String> {
+        let reason = text(reason, 500)?;
+        if title.is_none() && add_events.is_empty() && remove_events.is_empty() {
+            return Err("Specify a new title, events to add, or events to remove.".into());
+        }
+        let i = self.find_pending_create(key)?;
+        let new_title = title.map(|t| text(t.trim(), 200)).transpose()?;
+        let remove_set: BTreeSet<Id> = remove_events.iter().copied().collect();
+        for &id in add_events {
+            if remove_set.contains(&id) {
+                return Err(format!(
+                    "Event #{id} cannot be both added and removed in the same update."
+                ));
+            }
+            let e = self
+                .event(id)
+                .ok_or_else(|| format!("Event #{id} is unavailable."))?;
+            if !e.links.is_empty() {
+                return Err(format!(
+                    "Event #{id} is already linked to a workstream. Propose unlinking it first."
+                ));
+            }
+        }
+        for &id in &remove_set {
+            if !self.proposals[i].events.contains(&id) {
+                return Err(format!("Event #{id} is not in that workstream proposal."));
+            }
+        }
+        let target_id = self.proposals[i].id;
+        for &id in add_events {
+            if !self.proposals[i].events.contains(&id) {
+                self.detach_from_other_suggestions(id, Some(target_id));
+            }
+            if let Ok(pos) = self.events.binary_search_by_key(&id, |e| e.id) {
+                self.events[pos].pending = false;
+            }
+        }
+        let mut updated: Vec<Id> = self.proposals[i]
+            .events
+            .iter()
+            .copied()
+            .filter(|id| !remove_set.contains(id))
+            .collect();
+        for &id in add_events {
+            if !updated.contains(&id) {
+                updated.push(id);
+            }
+        }
+        if updated.is_empty() {
+            let p = &mut self.proposals[i];
+            p.note = format!("Withdrawn by The Sorting Hat · {reason}");
+            p.status = Status::Withdrawn;
+            p.revision += 1;
+            self.resolve_log_rules(target_id, None);
+            return Ok((target_id, None, true));
+        }
+        if let Some(name) = new_title {
+            self.proposals[i].body = name;
+        }
+        if updated != self.proposals[i].events {
+            self.update_evidence(i, updated);
+        } else {
+            self.proposals[i].revision += 1;
+        }
+        self.proposals[i].status = Status::Pending;
+        Ok((target_id, self.proposals[i].pending_stream_key(), false))
+    }
+
+    pub(super) fn merge_workstream_proposals(
+        &mut self,
+        target_key: &str,
+        source_keys: &[String],
+        title: Option<&str>,
+        reason: &str,
+    ) -> Result<(Id, String), String> {
+        let reason = text(reason, 500)?;
+        let new_title = title.map(|t| text(t.trim(), 200)).transpose()?;
+        let target_i = self.find_pending_create(target_key)?;
+        if source_keys.is_empty() {
+            return Err("Provide at least one source proposal key to merge.".into());
+        }
+        let mut source_indices = vec![];
+        let mut seen = BTreeSet::from([target_i]);
+        for key in source_keys {
+            let idx = self.find_pending_create(key)?;
+            if !seen.insert(idx) {
+                return Err(
+                    "Proposal keys to merge must be distinct from each other and from target_key."
+                        .into(),
+                );
+            }
+            source_indices.push(idx);
+        }
+        let mut merged = self.proposals[target_i].events.clone();
+        for &idx in &source_indices {
+            for &id in &self.proposals[idx].events {
+                if !merged.contains(&id) {
+                    merged.push(id);
+                }
+            }
+        }
+        let final_title = new_title
+            .clone()
+            .unwrap_or_else(|| self.proposals[target_i].body.clone());
+        let note = format!("Merged into “{final_title}” · {reason}");
+        for idx in source_indices {
+            let src_id = self.proposals[idx].id;
+            let p = &mut self.proposals[idx];
+            p.note.clone_from(&note);
+            p.status = Status::Withdrawn;
+            p.revision += 1;
+            self.resolve_log_rules(src_id, None);
+        }
+        if let Some(name) = new_title {
+            self.proposals[target_i].body = name;
+        }
+        self.update_evidence(target_i, merged);
+        let p = &self.proposals[target_i];
+        let new_key = p
+            .pending_stream_key()
+            .ok_or("Merged proposal is no longer pending.")?;
+        Ok((p.id, new_key))
+    }
+
+    pub(super) fn hat_propose_routing(
+        &mut self,
+        events: &[Id],
+        links: &[Id],
+        remove_links: &[Id],
+        propose: &str,
+        proposal_key: &str,
+        reason: &str,
+    ) -> Result<(Id, Option<String>), String> {
+        let reason = text(reason, 500)?;
+        if events.is_empty() {
+            return Err("Provide at least one event to route.".into());
+        }
+        let mut unique_events = vec![];
+        for &id in events {
+            if !unique_events.contains(&id) {
+                unique_events.push(id);
+            }
+        }
+        let mut add: Vec<Id> = links.to_vec();
+        add.sort_unstable();
+        add.dedup();
+        let mut remove: Vec<Id> = remove_links.to_vec();
+        remove.sort_unstable();
+        remove.dedup();
+
+        if !add.is_empty() || !remove.is_empty() {
+            if !propose.trim().is_empty() || !proposal_key.trim().is_empty() {
+                return Err(
+                    "Choose either existing workstreams (links/remove_links) or a workstream proposal (propose/proposal_key), not both."
+                        .into(),
+                );
+            }
+            current(
+                add.iter().all(|id| *id != 0 && self.active(*id))
+                    && remove.iter().all(|id| *id != 0 && self.active(*id))
+                    && add.iter().all(|id| !remove.contains(id)),
+            )?;
+            let mut revisions = vec![];
+            for &id in &unique_events {
+                let e = self
+                    .event(id)
+                    .ok_or_else(|| format!("Event #{id} is unavailable."))?;
+                for &old in &remove {
+                    if !e.links.contains(&old) {
+                        return Err(format!("Event #{id} is not linked to workstream #{old}."));
+                    }
+                }
+                revisions.push(e.revision);
+            }
+            let first = self
+                .event(unique_events[0])
+                .ok_or("Missing routing event")?;
+            let target = event::headline(first);
+            let base = first.revision;
+            let add_names: Vec<_> = add
+                .iter()
+                .filter_map(|id| self.stream(*id))
+                .map(|s| s.name.as_str())
+                .collect();
+            let remove_names: Vec<_> = remove
+                .iter()
+                .filter_map(|id| self.stream(*id))
+                .map(|s| s.name.as_str())
+                .collect();
+            let header = match (add_names.is_empty(), remove_names.is_empty()) {
+                (false, true) => format!("Link to {}", add_names.join(", ")),
+                (true, false) => format!("Unlink from {}", remove_names.join(", ")),
+                (false, false) => format!(
+                    "Move from {} to {}",
+                    remove_names.join(", "),
+                    add_names.join(", ")
+                ),
+                (true, true) => return Err("Missing workstream.".into()),
+            };
+            let id = self.propose(Proposal {
+                body: format!("{header}\n{reason}"),
+                change: Change::Route(add),
+                events: unique_events,
+                base,
+                target,
+                payload: serde_json::json!({"revisions": revisions, "remove": remove}),
+                ..Default::default()
+            });
+            return Ok((id, None));
+        }
+
+        let key = proposal_key.trim();
+        if !key.is_empty() && !key.starts_with("new_") {
+            let (id, new_key, _) =
+                self.update_workstream_proposal(key, None, &unique_events, &[], &reason)?;
+            return Ok((id, new_key));
+        }
+
+        let name = text(propose.trim(), 200)?;
+        for &id in &unique_events {
+            let e = self
+                .event(id)
+                .ok_or_else(|| format!("Event #{id} is unavailable."))?;
+            if !e.links.is_empty() {
+                return Err(format!(
+                    "Event #{id} is already linked to a workstream. Propose unlinking it first."
+                ));
+            }
+        }
+        for &id in &unique_events {
+            self.detach_from_suggestion(id);
+            if let Ok(pos) = self.events.binary_search_by_key(&id, |e| e.id) {
+                self.events[pos].pending = false;
+            }
+        }
+        let target = self
+            .event(unique_events[0])
+            .map(event::headline)
+            .ok_or("Missing routing event")?;
+        let id = self.propose(Proposal {
+            events: unique_events,
+            target,
+            body: name,
+            change: Change::Create,
+            ..Default::default()
+        });
+        let new_key = self.proposal(id).and_then(|p| p.pending_stream_key());
+        Ok((id, new_key))
     }
 
     pub(super) fn merge(&mut self, id: Id, revision: u64, stream: Id) -> Result<(), String> {

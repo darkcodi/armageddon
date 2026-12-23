@@ -336,12 +336,15 @@ pub struct ProposeArchiveWorkstream {
     pub reason: String,
 }
 
-/// Suggests unlinking unrelated events from this workstream (for example when the categorizer
+/// Suggests unlinking unrelated events from a workstream (for example when the categorizer
 /// linked them by mistake).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProposeUnlinkEvents {
-    /// The events to unlink from this workstream: 1 to 20.
+    /// Existing workstream ID to unlink from. Required when called by The Sorting Hat; omit when called by a workstream Lead.
+    #[serde(default)]
+    pub workstream: Option<u32>,
+    /// The events to unlink from the workstream: 1 to 20.
     #[schemars(length(min = 1, max = 20))]
     pub events: Vec<EventRef>,
     /// Plain-English explanation of why these events do not belong in this workstream (1 to 500 chars).
@@ -349,16 +352,25 @@ pub struct ProposeUnlinkEvents {
     pub reason: String,
 }
 
-/// Suggests routing an event to one or more existing workstreams or a new/pending workstream proposal.
+/// Suggests routing one or more events to existing workstreams or a new/pending workstream proposal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProposeRouting {
-    /// The event to route, by its bridge and id.
-    pub event: EventRef,
-    /// Existing workstream IDs to link the event to. Leave empty when proposing a new or pending workstream.
+    /// A single event to route, by its bridge and id. Provide `event` or `events`.
+    #[serde(default)]
+    pub event: Option<EventRef>,
+    /// Multiple events to route together (for example when creating a new workstream proposal or splitting one): up to 50.
+    #[serde(default)]
+    #[schemars(length(max = 50))]
+    pub events: Vec<EventRef>,
+    /// Existing workstream IDs to link the event(s) to. Leave empty when proposing a new or pending workstream.
     #[serde(default)]
     #[schemars(length(max = 20))]
     pub links: Vec<u32>,
+    /// Existing workstream IDs to unlink the event(s) from atomically when moving between existing workstreams.
+    #[serde(default)]
+    #[schemars(length(max = 20))]
+    pub remove_links: Vec<u32>,
     /// Concise title for a new workstream proposal. Leave empty when linking or joining an existing pending_streams key.
     #[serde(default)]
     #[schemars(length(max = 200))]
@@ -368,6 +380,61 @@ pub struct ProposeRouting {
     #[schemars(length(max = 128))]
     pub proposal_key: String,
     /// Plain-English reason for this routing suggestion (1 to 500 chars).
+    #[schemars(length(min = 1, max = 500))]
+    pub reason: String,
+}
+
+/// Updates an open workstream creation proposal: rename it, add/move events into it, or remove events from it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateWorkstreamProposal {
+    /// Exact `pending_streams` key of the open workstream proposal to update (for example `pending_12_1`).
+    #[schemars(length(min = 1, max = 128))]
+    pub proposal_key: String,
+    /// New concise workstream title (1 to 200 chars). Omit to keep the current title.
+    #[serde(default)]
+    #[schemars(length(min = 1, max = 200))]
+    pub title: Option<String>,
+    /// Events to add to this proposal (unassigned events, or events moved from another open workstream proposal): up to 50.
+    #[serde(default)]
+    #[schemars(length(max = 50))]
+    pub add_events: Vec<EventRef>,
+    /// Events to remove from this proposal: up to 50. If no events remain, the proposal is withdrawn.
+    #[serde(default)]
+    #[schemars(length(max = 50))]
+    pub remove_events: Vec<EventRef>,
+    /// Plain-English explanation of why this proposal was updated (1 to 500 chars).
+    #[schemars(length(min = 1, max = 500))]
+    pub reason: String,
+}
+
+/// Withdraws (dismisses) an open workstream creation proposal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WithdrawWorkstreamProposal {
+    /// Exact `pending_streams` key of the open workstream proposal to withdraw (for example `pending_12_1`).
+    #[schemars(length(min = 1, max = 128))]
+    pub proposal_key: String,
+    /// Plain-English explanation of why this proposal is being withdrawn (1 to 500 chars).
+    #[schemars(length(min = 1, max = 500))]
+    pub reason: String,
+}
+
+/// Merges one or more open workstream creation proposals into a single target proposal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MergeWorkstreamProposals {
+    /// Exact `pending_streams` key of the open workstream proposal to keep.
+    #[schemars(length(min = 1, max = 128))]
+    pub target_key: String,
+    /// Exact `pending_streams` keys of the open workstream proposals to merge into `target_key` (1 to 20).
+    #[schemars(length(min = 1, max = 20))]
+    pub source_keys: Vec<String>,
+    /// Optional new concise workstream title for the merged proposal (1 to 200 chars).
+    #[serde(default)]
+    #[schemars(length(min = 1, max = 200))]
+    pub title: Option<String>,
+    /// Plain-English explanation of why these proposals are being merged (1 to 500 chars).
     #[schemars(length(min = 1, max = 500))]
     pub reason: String,
 }
@@ -705,6 +772,9 @@ impl Check for ProposeArchiveWorkstream {
 
 impl Check for ProposeUnlinkEvents {
     fn check(&self) -> Result<(), String> {
+        if self.workstream == Some(0) {
+            return Err("workstream: workstream id must be positive".into());
+        }
         count("events", self.events.len(), 1, MAX_UNLINK_EVENTS)?;
         for (i, ev) in self.events.iter().enumerate() {
             if self.events[..i]
@@ -721,19 +791,70 @@ impl Check for ProposeUnlinkEvents {
 
 impl Check for ProposeRouting {
     fn check(&self) -> Result<(), String> {
+        let total_events = usize::from(self.event.is_some()) + self.events.len();
+        count("events", total_events, 1, 50)?;
         count("links", self.links.len(), 0, 20)?;
+        count("remove_links", self.remove_links.len(), 0, 20)?;
         if self.links.contains(&0) {
             return Err("links: workstream id must be positive".into());
         }
+        if self.remove_links.contains(&0) {
+            return Err("remove_links: workstream id must be positive".into());
+        }
         chars("propose", &self.propose, 0, 200)?;
         chars("proposal_key", &self.proposal_key, 0, 128)?;
-        let has_links = !self.links.is_empty();
+        let has_links = !self.links.is_empty() || !self.remove_links.is_empty();
         let has_proposal = !self.propose.trim().is_empty() || !self.proposal_key.trim().is_empty();
         if has_links == has_proposal {
             return Err(
-                "provide either links or a workstream proposal (propose / proposal_key), not both"
+                "provide either links/remove_links or a workstream proposal (propose / proposal_key), not both"
                     .into(),
             );
+        }
+        chars("reason", self.reason.trim(), 1, 500)?;
+        chars("reason", &self.reason, 1, 500)
+    }
+}
+
+impl Check for UpdateWorkstreamProposal {
+    fn check(&self) -> Result<(), String> {
+        chars("proposal_key", self.proposal_key.trim(), 1, 128)?;
+        chars("proposal_key", &self.proposal_key, 1, 128)?;
+        if let Some(title) = &self.title {
+            chars("title", title.trim(), 1, 200)?;
+            chars("title", title, 1, 200)?;
+        }
+        count("add_events", self.add_events.len(), 0, 50)?;
+        count("remove_events", self.remove_events.len(), 0, 50)?;
+        if self.title.is_none() && self.add_events.is_empty() && self.remove_events.is_empty() {
+            return Err("provide at least one of title, add_events, or remove_events".into());
+        }
+        chars("reason", self.reason.trim(), 1, 500)?;
+        chars("reason", &self.reason, 1, 500)
+    }
+}
+
+impl Check for WithdrawWorkstreamProposal {
+    fn check(&self) -> Result<(), String> {
+        chars("proposal_key", self.proposal_key.trim(), 1, 128)?;
+        chars("proposal_key", &self.proposal_key, 1, 128)?;
+        chars("reason", self.reason.trim(), 1, 500)?;
+        chars("reason", &self.reason, 1, 500)
+    }
+}
+
+impl Check for MergeWorkstreamProposals {
+    fn check(&self) -> Result<(), String> {
+        chars("target_key", self.target_key.trim(), 1, 128)?;
+        chars("target_key", &self.target_key, 1, 128)?;
+        count("source_keys", self.source_keys.len(), 1, 20)?;
+        for (i, key) in self.source_keys.iter().enumerate() {
+            chars(&format!("source_keys[{i}]"), key.trim(), 1, 128)?;
+            chars(&format!("source_keys[{i}]"), key, 1, 128)?;
+        }
+        if let Some(title) = &self.title {
+            chars("title", title.trim(), 1, 200)?;
+            chars("title", title, 1, 200)?;
         }
         chars("reason", self.reason.trim(), 1, 500)?;
         chars("reason", &self.reason, 1, 500)
@@ -846,14 +967,25 @@ pub fn description(tool: McpTool) -> &'static str {
              unfinished tasks remain. Nothing is archived until the person accepts it."
         }
         McpTool::ProposeUnlinkEvents => {
-            "Proposes unlinking unrelated events from this workstream (for example when the \
+            "Proposes unlinking unrelated events from a workstream (for example when the \
              categorizer linked them by mistake), for the person to review and accept. Nothing is \
              unlinked until the person accepts it."
         }
         McpTool::ProposeRouting => {
-            "Proposes linking an event to existing workstreams or creating a new workstream \
-             proposal, for the person to review and accept. Nothing is routed until the person \
-             accepts it."
+            "Proposes linking or moving events on existing workstreams, or creating a new \
+             workstream proposal (including splitting events out of an existing proposal), for the \
+             person to review and accept. Nothing is routed until the person accepts it."
+        }
+        McpTool::UpdateWorkstreamProposal => {
+            "Updates an open workstream creation proposal: rename it, add or move events into it, \
+             or remove events from it. The proposal remains pending for the person to review."
+        }
+        McpTool::WithdrawWorkstreamProposal => {
+            "Withdraws an open workstream creation proposal so it no longer awaits approval."
+        }
+        McpTool::MergeWorkstreamProposals => {
+            "Merges one or more open workstream creation proposals into a single target proposal, \
+             optionally renaming it. The merged proposal remains pending for the person to review."
         }
     }
 }
@@ -894,6 +1026,9 @@ pub fn input_schema(tool: McpTool) -> Value {
         McpTool::ProposeArchiveWorkstream => schema::<ProposeArchiveWorkstream>(),
         McpTool::ProposeUnlinkEvents => schema::<ProposeUnlinkEvents>(),
         McpTool::ProposeRouting => schema::<ProposeRouting>(),
+        McpTool::UpdateWorkstreamProposal => schema::<UpdateWorkstreamProposal>(),
+        McpTool::WithdrawWorkstreamProposal => schema::<WithdrawWorkstreamProposal>(),
+        McpTool::MergeWorkstreamProposals => schema::<MergeWorkstreamProposals>(),
     }
 }
 

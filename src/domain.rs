@@ -330,11 +330,19 @@ pub struct Routing {
     pub learned: Option<Box<crate::splunk::Pattern>>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct PendingStream {
     pub key: String,
     pub title: String,
     pub snippets: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub events: Vec<Id>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub total_events: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

@@ -8,9 +8,10 @@ use tokio::sync::{mpsc, oneshot};
 use super::asks::RunAsk;
 use super::store::HostSessionId;
 use crate::mcp::catalogue::{
-    AskUser, BridgeRequest, EventsGet, EventsSearch, PinSet, ProposeAction, ProposeAddFolder,
-    ProposeArchiveWorkstream, ProposeGitPush, ProposeGuideline, ProposePromise, ProposeRouting,
-    ProposeSubagent, ProposeUnlinkEvents, SpawnSubagent, WithdrawProposal, WorkstreamGet,
+    AskUser, BridgeRequest, EventsGet, EventsSearch, MergeWorkstreamProposals, PinSet,
+    ProposeAction, ProposeAddFolder, ProposeArchiveWorkstream, ProposeGitPush, ProposeGuideline,
+    ProposePromise, ProposeRouting, ProposeSubagent, ProposeUnlinkEvents, SpawnSubagent,
+    UpdateWorkstreamProposal, WithdrawProposal, WithdrawWorkstreamProposal, WorkstreamGet,
     WorkstreamNote,
 };
 use crate::mcp::host::ToolResult;
@@ -190,6 +191,42 @@ pub trait DaemonTools: Send + Sync {
         Box::pin(async move {
             Err(ToolError::Refused(Data::from(serde_json::json!(
                 "propose_routing is not supported by this host."
+            ))))
+        })
+    }
+    fn update_workstream_proposal(
+        &self,
+        _run: &HostRun,
+        _key: CallKey,
+        _a: UpdateWorkstreamProposal,
+    ) -> BoxFuture<'_, ToolResult<Done>> {
+        Box::pin(async move {
+            Err(ToolError::Refused(Data::from(serde_json::json!(
+                "update_workstream_proposal is not supported by this host."
+            ))))
+        })
+    }
+    fn withdraw_workstream_proposal(
+        &self,
+        _run: &HostRun,
+        _key: CallKey,
+        _a: WithdrawWorkstreamProposal,
+    ) -> BoxFuture<'_, ToolResult<Done>> {
+        Box::pin(async move {
+            Err(ToolError::Refused(Data::from(serde_json::json!(
+                "withdraw_workstream_proposal is not supported by this host."
+            ))))
+        })
+    }
+    fn merge_workstream_proposals(
+        &self,
+        _run: &HostRun,
+        _key: CallKey,
+        _a: MergeWorkstreamProposals,
+    ) -> BoxFuture<'_, ToolResult<Done>> {
+        Box::pin(async move {
+            Err(ToolError::Refused(Data::from(serde_json::json!(
+                "merge_workstream_proposals is not supported by this host."
             ))))
         })
     }
@@ -445,6 +482,40 @@ impl ToolHost for HostTools {
     ) -> BoxFuture<'_, ToolResult<Done>> {
         let run = self.get(run);
         Box::pin(async move { self.daemon.propose_routing(&run?, key, a).await })
+    }
+
+    fn update_workstream_proposal(
+        &self,
+        run: &RunRef,
+        key: CallKey,
+        a: UpdateWorkstreamProposal,
+    ) -> BoxFuture<'_, ToolResult<Done>> {
+        let run = self.get(run);
+        Box::pin(async move { self.daemon.update_workstream_proposal(&run?, key, a).await })
+    }
+
+    fn withdraw_workstream_proposal(
+        &self,
+        run: &RunRef,
+        key: CallKey,
+        a: WithdrawWorkstreamProposal,
+    ) -> BoxFuture<'_, ToolResult<Done>> {
+        let run = self.get(run);
+        Box::pin(async move {
+            self.daemon
+                .withdraw_workstream_proposal(&run?, key, a)
+                .await
+        })
+    }
+
+    fn merge_workstream_proposals(
+        &self,
+        run: &RunRef,
+        key: CallKey,
+        a: MergeWorkstreamProposals,
+    ) -> BoxFuture<'_, ToolResult<Done>> {
+        let run = self.get(run);
+        Box::pin(async move { self.daemon.merge_workstream_proposals(&run?, key, a).await })
     }
 
     fn dropped(&self, run: &RunRef, tool: McpTool, key: Option<CallKey>) {

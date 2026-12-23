@@ -359,6 +359,7 @@ fn sorting_validates_group_keys_titles_and_visible_pending_revisions() {
         key: "pending_42_2".into(),
         title: "Timeouts".into(),
         snippets: vec!["Sample".into()],
+        ..Default::default()
     });
     let decision = |id: u64, key: &str, name: &str| json!({"event":id,"links":[],"proposal_key":key,"propose":name,"reason":"Timed out"});
     let run = |a: Value, b: Value| parse(&input, json!({"text":"","routing":[a,b]}));

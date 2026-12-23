@@ -92,6 +92,10 @@ const HAT_MCP_TOOLS: &[McpTool] = &[
     McpTool::EventsSearch,
     McpTool::EventsGet,
     McpTool::ProposeRouting,
+    McpTool::ProposeUnlinkEvents,
+    McpTool::UpdateWorkstreamProposal,
+    McpTool::WithdrawWorkstreamProposal,
+    McpTool::MergeWorkstreamProposals,
     McpTool::ProposeGuideline,
 ];
 

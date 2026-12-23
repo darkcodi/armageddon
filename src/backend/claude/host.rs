@@ -586,17 +586,48 @@ impl ToolHost for Host {
         ProposeUnlinkEvents,
         WorkstreamUnlinkEventsProposed,
         |s, t, a| {
+            let target_stream = if t.stream == 0 {
+                let id = Id::from(
+                    a.workstream
+                        .ok_or("Specify the workstream ID to unlink these events from.")?,
+                );
+                current(id != 0 && s.active(id))?;
+                id
+            } else {
+                if let Some(ws_id) = a.workstream {
+                    current(Id::from(ws_id) == t.stream)?;
+                }
+                t.stream
+            };
             let mut events = vec![];
             let mut revisions = vec![];
-            let mut body = a.reason;
+            let mut body = if t.stream == 0 {
+                let name = s
+                    .stream(target_stream)
+                    .map(|w| w.name.as_str())
+                    .unwrap_or("workstream");
+                format!("Unlink from {name}\n{}", a.reason)
+            } else {
+                a.reason
+            };
             for r in a.events {
                 let id = resolve(s, t, &r)?;
                 let e = s.event(id).ok_or("Missing event")?;
+                if !e.links.contains(&target_stream) {
+                    return Err(format!(
+                        "Event #{id} is not linked to workstream #{target_stream}."
+                    ));
+                }
                 events.push(id);
                 revisions.push(e.revision);
                 body.push('\n');
                 body.push_str(&label(e));
             }
+            let payload = if t.stream == 0 {
+                json!({"stream": target_stream, "revisions": revisions})
+            } else {
+                json!(revisions)
+            };
             propose(
                 s,
                 t,
@@ -604,7 +635,7 @@ impl ToolHost for Host {
                     change: Change::Unlink,
                     body,
                     events,
-                    payload: json!(revisions),
+                    payload,
                     ..Default::default()
                 },
             )
@@ -616,31 +647,92 @@ impl ToolHost for Host {
         RoutingProposed,
         |s, t, a| {
             current(t.stream == 0)?;
-            let id = resolve(s, t, &a.event)?;
-            let e = s.event(id).ok_or("Missing event")?.clone();
+            let mut refs = vec![];
+            if let Some(ev) = a.event {
+                refs.push(ev);
+            }
+            refs.extend(a.events);
+            if refs.is_empty() {
+                return Err("Provide `event` or `events` to route.".into());
+            }
+            let mut event_ids = vec![];
+            for r in &refs {
+                event_ids.push(resolve(s, t, r)?);
+            }
             let links: Vec<Id> = a.links.into_iter().map(Id::from).collect();
-            let mut single = t.clone();
-            single.events = vec![id];
-            let proposal_key = if links.is_empty() && a.proposal_key.trim().is_empty() {
-                format!("hat_{id}")
-            } else {
-                a.proposal_key
-            };
-            let before = s.proposals.len();
-            s.apply_routing(
-                &single,
-                vec![Routing {
-                    event: id,
-                    event_revision: e.revision,
-                    links,
-                    propose: a.propose,
-                    proposal_key,
-                    reason: a.reason,
-                    ..Default::default()
-                }],
+            let remove_links: Vec<Id> = a.remove_links.into_iter().map(Id::from).collect();
+            let (id, proposal_key) = s.hat_propose_routing(
+                &event_ids,
+                &links,
+                &remove_links,
+                &a.propose,
+                &a.proposal_key,
+                &a.reason,
             )?;
-            let created = s.proposals.get(before).map(|p| proposal_id(p.id));
-            Ok(json!({"proposal_id": created}))
+            let mut reply = json!({"proposal_id": proposal_id(id)});
+            if let Some(key) = proposal_key {
+                reply["proposal_key"] = json!(key);
+            }
+            Ok(reply)
+        }
+    );
+    write_tool!(
+        update_workstream_proposal,
+        UpdateWorkstreamProposal,
+        WorkstreamProposalUpdated,
+        |s, t, a| {
+            current(t.stream == 0)?;
+            let mut add_ids = vec![];
+            for r in &a.add_events {
+                add_ids.push(resolve(s, t, r)?);
+            }
+            let mut remove_ids = vec![];
+            for r in &a.remove_events {
+                remove_ids.push(resolve(s, t, r)?);
+            }
+            let (id, proposal_key, withdrawn) = s.update_workstream_proposal(
+                &a.proposal_key,
+                a.title.as_deref(),
+                &add_ids,
+                &remove_ids,
+                &a.reason,
+            )?;
+            let mut reply = json!({
+                "proposal_id": proposal_id(id),
+                "withdrawn": withdrawn,
+            });
+            if let Some(key) = proposal_key {
+                reply["proposal_key"] = json!(key);
+            }
+            Ok(reply)
+        }
+    );
+    write_tool!(
+        withdraw_workstream_proposal,
+        WithdrawWorkstreamProposal,
+        ProposalWithdrawn,
+        |s, t, a| {
+            current(t.stream == 0)?;
+            let id = s.withdraw_workstream_proposal(&a.proposal_key, &a.reason)?;
+            Ok(json!({"proposal_id": proposal_id(id)}))
+        }
+    );
+    write_tool!(
+        merge_workstream_proposals,
+        MergeWorkstreamProposals,
+        WorkstreamProposalsMerged,
+        |s, t, a| {
+            current(t.stream == 0)?;
+            let (id, proposal_key) = s.merge_workstream_proposals(
+                &a.target_key,
+                &a.source_keys,
+                a.title.as_deref(),
+                &a.reason,
+            )?;
+            Ok(json!({
+                "proposal_id": proposal_id(id),
+                "proposal_key": proposal_key,
+            }))
         }
     );
 }

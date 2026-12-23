@@ -19,9 +19,10 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::catalogue::{
-    AskUser, BridgeRequest, EventsGet, EventsSearch, PinSet, ProposeAction, ProposeAddFolder,
-    ProposeArchiveWorkstream, ProposeGitPush, ProposeGuideline, ProposePromise, ProposeRouting,
-    ProposeSubagent, ProposeUnlinkEvents, SpawnSubagent, WithdrawProposal, WorkstreamGet,
+    AskUser, BridgeRequest, EventsGet, EventsSearch, MergeWorkstreamProposals, PinSet,
+    ProposeAction, ProposeAddFolder, ProposeArchiveWorkstream, ProposeGitPush, ProposeGuideline,
+    ProposePromise, ProposeRouting, ProposeSubagent, ProposeUnlinkEvents, SpawnSubagent,
+    UpdateWorkstreamProposal, WithdrawProposal, WithdrawWorkstreamProposal, WorkstreamGet,
     WorkstreamNote,
 };
 use crate::model::{AgentKind, McpTool, SubagentCapability};
@@ -145,6 +146,8 @@ pub enum DoneWords {
     WorkstreamArchiveProposed,
     WorkstreamUnlinkEventsProposed,
     RoutingProposed,
+    WorkstreamProposalUpdated,
+    WorkstreamProposalsMerged,
 }
 
 impl DoneWords {
@@ -218,6 +221,12 @@ impl DoneWords {
             }
             Self::RoutingProposed => {
                 "Routing suggestion saved for the person to review. Nothing was routed yet."
+            }
+            Self::WorkstreamProposalUpdated => {
+                "Workstream proposal updated for the person to review. Nothing was created yet."
+            }
+            Self::WorkstreamProposalsMerged => {
+                "Workstream proposals merged for the person to review. Nothing was created yet."
             }
         }
     }
@@ -406,6 +415,42 @@ pub trait ToolHost: Send + Sync {
         Box::pin(async move {
             Err(ToolError::Refused(Data::from(serde_json::json!(
                 "propose_routing is not supported by this host."
+            ))))
+        })
+    }
+    fn update_workstream_proposal(
+        &self,
+        _run: &RunRef,
+        _key: CallKey,
+        _a: UpdateWorkstreamProposal,
+    ) -> BoxFuture<'_, ToolResult<Done>> {
+        Box::pin(async move {
+            Err(ToolError::Refused(Data::from(serde_json::json!(
+                "update_workstream_proposal is not supported by this host."
+            ))))
+        })
+    }
+    fn withdraw_workstream_proposal(
+        &self,
+        _run: &RunRef,
+        _key: CallKey,
+        _a: WithdrawWorkstreamProposal,
+    ) -> BoxFuture<'_, ToolResult<Done>> {
+        Box::pin(async move {
+            Err(ToolError::Refused(Data::from(serde_json::json!(
+                "withdraw_workstream_proposal is not supported by this host."
+            ))))
+        })
+    }
+    fn merge_workstream_proposals(
+        &self,
+        _run: &RunRef,
+        _key: CallKey,
+        _a: MergeWorkstreamProposals,
+    ) -> BoxFuture<'_, ToolResult<Done>> {
+        Box::pin(async move {
+            Err(ToolError::Refused(Data::from(serde_json::json!(
+                "merge_workstream_proposals is not supported by this host."
             ))))
         })
     }

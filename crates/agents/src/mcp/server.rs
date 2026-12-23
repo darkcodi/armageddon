@@ -684,6 +684,18 @@ async fn dispatch<H: ToolHost + ?Sized>(
             writing!(catalogue::ProposeUnlinkEvents, propose_unlink_events)
         }
         McpTool::ProposeRouting => writing!(catalogue::ProposeRouting, propose_routing),
+        McpTool::UpdateWorkstreamProposal => writing!(
+            catalogue::UpdateWorkstreamProposal,
+            update_workstream_proposal
+        ),
+        McpTool::WithdrawWorkstreamProposal => writing!(
+            catalogue::WithdrawWorkstreamProposal,
+            withdraw_workstream_proposal
+        ),
+        McpTool::MergeWorkstreamProposals => writing!(
+            catalogue::MergeWorkstreamProposals,
+            merge_workstream_proposals
+        ),
     }
 }
 
@@ -724,6 +736,8 @@ pub fn sentences() -> Vec<&'static str> {
             W::WorkstreamArchiveProposed,
             W::WorkstreamUnlinkEventsProposed,
             W::RoutingProposed,
+            W::WorkstreamProposalUpdated,
+            W::WorkstreamProposalsMerged,
         ]
         .map(W::text),
     );

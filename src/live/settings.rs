@@ -108,7 +108,7 @@ impl Desktop<'_> {
             if self.s.demo {
                 "Demo mode saves paths for this session without accessing your files."
             } else {
-                "Grant access to working folders and set permissions for this workstream."
+                ""
             },
         );
         a.subhead("Local folders");
@@ -224,10 +224,7 @@ impl Desktop<'_> {
         let t = a.t;
         let current = tool_permissions(&self.s.settings);
         let mut draft = self.v.tools.take().unwrap_or_else(|| current.clone());
-        a.heading(
-            "MCP & Tools",
-            "Set Claude Code permissions for Leads and subagents.",
-        );
+        a.heading("MCP & Tools", "");
         a.subhead("Built-in tools");
         for (key, help) in BUILTINS {
             a.rule();
@@ -283,10 +280,7 @@ impl Desktop<'_> {
         let t = a.t;
         let current = ModelSettings::from(&self.s.settings);
         let mut draft = self.v.models.take().unwrap_or_else(|| current.clone());
-        a.heading(
-            "Models & Sessions",
-            "Choose a model for each role and set how many sessions can run at once.",
-        );
+        a.heading("Models & Sessions", "");
         a.subhead("Models");
         for (role, name, default) in [
             ("Sort", "Sorting Hat", "haiku"),
@@ -354,10 +348,7 @@ impl Desktop<'_> {
             self.v.rule = TextEditState::default();
             self.v.go(Guideline(0));
         }
-        a.heading(
-            "Guidelines",
-            "Guide event sorting and how Leads work. Guidelines are optional.",
-        );
+        a.heading("Guidelines", "");
         if self.s.guidelines.is_empty() {
             a.note("No guidelines yet.");
         }
@@ -395,7 +386,7 @@ impl Desktop<'_> {
             } else {
                 "Edit guideline"
             },
-            "Describe when the instruction applies and what the agent should do.",
+            "",
         );
         if let Some(scope) = a.t.segments(
             a.ui,

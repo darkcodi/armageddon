@@ -24,8 +24,6 @@ impl BridgeEdit {
     pub(super) fn register(&mut self, a: &mut Page, busy: bool) -> Option<Command> {
         let c = &mut self.connection;
         let Some(w) = &c.wire else {
-            a.note("How do you want to run your custom bridge?");
-            a.y += 20.;
             for (mode, title, detail) in [
                 (
                     BridgeMode::Command,

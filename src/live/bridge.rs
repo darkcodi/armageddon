@@ -147,7 +147,7 @@ impl BridgeEdit {
 impl Desktop<'_> {
     pub(super) fn bridges(&mut self, a: &mut Page) {
         a.ui.ctx().request_repaint_after(Duration::from_secs(1));
-        a.heading("Bridges", "Connect your tools and choose what to watch.");
+        a.heading("Bridges", "");
         for source in Source::BUILT_INS {
             let saved: Vec<_> = self
                 .s
@@ -489,17 +489,15 @@ impl Desktop<'_> {
         let (p, t) = (a.ui.painter().clone(), a.t);
         let requests = self.v.bridge.tab == Tab::Requests;
         let kinds = if requests { &c.reads } else { &c.actions };
-        a.note(if requests {
-            "Control which information agents can read. Ask requires review each time."
-        } else {
-            "Control actions on this account. New actions require review by default."
-        });
-        a.y += 22.;
         if kinds.is_empty() {
             a.note("This bridge has no operations in this category.");
+        } else {
+            a.y -= 20.;
         }
-        for kind in kinds {
-            a.rule();
+        for (i, kind) in kinds.iter().enumerate() {
+            if i > 0 {
+                a.rule();
+            }
             let current = c.policies.get(kind).copied().unwrap_or_default();
             let control = match current {
                 Policy::Never => 0,

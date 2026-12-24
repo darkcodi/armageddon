@@ -770,8 +770,7 @@ impl Desktop<'_> {
         let mut end = w - 25.;
         if let Some(id) = stream {
             if id == 0 {
-                self.sorting_status(ui, t, w);
-                end -= 390.;
+                end = self.sorting_status(ui, t, w) - 6.;
             } else {
                 let settings = rect(end - 34., 17., 34., 34.);
                 let hit = ui
@@ -859,6 +858,9 @@ impl Desktop<'_> {
             }
             end = r.left();
         }
+        if let Some(id) = stream {
+            end = self.spent(ui, t, x, end, id);
+        }
         self.save_left_name(stream);
         let named = stream.and_then(|id| self.s.stream(id));
         if let Some(w) = named.filter(|w| !w.archived) {
@@ -867,6 +869,30 @@ impl Desktop<'_> {
         }
         let p = ui.painter();
         fit(p, x, 34., title, end - x - 10., 19., "B", t.text);
+    }
+
+    /// What a workstream or the Sorting Hat has cost, left of what else is in the header. Returns
+    /// where it begins.
+    fn spent(&self, ui: &Ui, t: &Theme, x: f32, end: f32, stream: Id) -> f32 {
+        let spent = self.s.spent(stream);
+        let text = if spent < 0.01 {
+            "<$0.01".to_owned()
+        } else {
+            format!("${spent:.2}")
+        };
+        let p = ui.painter();
+        let width = measure(p, &text, 14., "M");
+        let r = rect(end - 10. - width, 16., width, BTN_MD);
+        // In a narrow window the name and its group need the room.
+        let group = self.s.stream(stream).map(|w| group_width(p, &w.group));
+        let title = group.map_or(160., |chip| 120. + chip);
+        if spent <= 0. || r.left() - x < title {
+            return end;
+        }
+        label(p, r.left(), 34., &text, 14., "M", t.muted);
+        ui.interact(r, ui.scope_id().with("spent"), Sense::hover())
+            .on_hover_text("Cost so far");
+        r.left() - 6.
     }
 
     /// The name of a workstream, which a click turns into a field.

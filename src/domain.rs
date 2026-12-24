@@ -1095,6 +1095,31 @@ impl State {
     pub fn discovery(&self, id: Id) -> Option<&crate::discovery::Discovery> {
         self.reviews.iter().find(|r| r.id == id)
     }
+    /// The turns that cost something, each with what it cost by itself, in dollars. Claude Code
+    /// reports the total of a session, which every turn that resumes it adds to.
+    pub fn costs(&self) -> impl Iterator<Item = (&Task, f64)> {
+        let mut sessions: BTreeMap<uuid::Uuid, Vec<f64>> = BTreeMap::new();
+        self.tasks.iter().filter_map(move |t| {
+            // After a crash it can report zero, which says nothing about the session.
+            let total = t.cost.filter(|c| *c > 0.)?;
+            let Some(session) = &t.session else {
+                return Some((t, total));
+            };
+            // It saves the total only when it exits normally. Otherwise the next turn goes on
+            // from an earlier one, or from nothing.
+            let reported = sessions.entry(session.id).or_default();
+            while reported.pop_if(|last| *last > total).is_some() {}
+            let before = reported.last().copied().unwrap_or(0.);
+            reported.push(total);
+            Some((t, total - before))
+        })
+    }
+    /// What a workstream has cost so far, in dollars. That of the Sorting Hat (0) includes all
+    /// sorting and searches.
+    pub fn spent(&self, stream: Id) -> f64 {
+        let its = self.costs().filter(|(t, _)| t.stream == stream);
+        its.fold(0., |sum, (_, cost)| sum + cost)
+    }
     /// Where a turn stands in its chat. A failed one takes the place of the
     /// message about it, below everything that it did before.
     pub fn stands_at(&self, t: &Task) -> Id {
@@ -1559,6 +1584,58 @@ pub fn format_permission_target(target: &str) -> Cow<'_, str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_resumed_session_costs_only_what_each_turn_adds() {
+        let turn = |id, stream, session: Option<u128>, cost| Task {
+            id,
+            stream,
+            session: session.map(|n| LeadSession {
+                id: uuid::Uuid::from_u128(n),
+                through: 0,
+            }),
+            cost,
+            ..Default::default()
+        };
+        let s = State {
+            tasks: vec![
+                turn(1, 5, Some(1), Some(1.)),
+                turn(2, 5, Some(1), Some(1.5)),
+                // Another session of the same workstream, between turns of the first.
+                turn(3, 5, Some(2), Some(0.25)),
+                // It crashed, and one was stopped.
+                turn(4, 5, Some(1), Some(0.)),
+                turn(5, 5, Some(1), None),
+                turn(6, 5, Some(1), Some(4.)),
+                // The total with the turn before was never saved: this goes on from 1.5.
+                turn(7, 5, Some(1), Some(2.)),
+                turn(8, 5, Some(1), Some(2.25)),
+                // It began again.
+                turn(9, 5, Some(1), Some(0.5)),
+                // Sorting has no session. Each call is told by itself.
+                turn(10, 0, None, Some(0.125)),
+                turn(11, 0, None, Some(0.125)),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let costs: Vec<_> = s.costs().map(|(t, cost)| (t.id, cost)).collect();
+        assert_eq!(
+            costs,
+            [
+                (1, 1.),
+                (2, 0.5),
+                (3, 0.25),
+                (6, 2.5),
+                (7, 0.5),
+                (8, 0.25),
+                (9, 0.5),
+                (10, 0.125),
+                (11, 0.125)
+            ]
+        );
+        assert_eq!([s.spent(5), s.spent(0), s.spent(6)], [5.5, 0.25, 0.]);
+    }
 
     #[test]
     fn tool_label_simplifies_mcp_wire_names() {

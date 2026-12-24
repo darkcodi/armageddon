@@ -422,6 +422,7 @@ fn conversations(s: &mut State, start: Time) -> Result<(), &'static str> {
                 label: prompt.into(),
                 prompt: prompt.into(),
                 result: result.into(),
+                cost: (stream != SDK).then_some(0.38),
                 at,
                 status: if stream == SDK {
                     "Running"

@@ -305,7 +305,8 @@ impl Desktop<'_> {
         a.y += 42.;
     }
 
-    pub(super) fn sorting_status(&mut self, ui: &Ui, t: &Theme, w: f32) {
+    /// Returns where it begins.
+    pub(super) fn sorting_status(&mut self, ui: &Ui, t: &Theme, w: f32) -> f32 {
         let count = self.s.events.iter().filter(|e| e.pending).count();
         let label = if self.s.sorting {
             "Sorting…".to_owned()
@@ -336,6 +337,9 @@ impl Desktop<'_> {
         ) {
             (self.send)(Command::Sort);
         }
+        // The digits of a countdown differ in width. What stands beside it shouldn't move for that.
+        let label = label.replace(|c: char| c.is_ascii_digit(), "0");
+        w - 158. - measure(ui.painter(), &label, 14., "R")
     }
 
     pub(super) fn thread(&mut self, a: &mut Page, id: Id) {
@@ -945,7 +949,7 @@ impl Desktop<'_> {
                 if !task.version.is_empty() {
                     details.push_str(&format!(" · {}", task.version));
                 }
-                if let Some(cost) = task.cost {
+                if let Some((_, cost)) = self.s.costs().find(|(t, _)| t.id == task.id) {
                     details.push_str(&format!(" · ${cost:.4}"));
                 }
                 if let Some(u) = &task.usage {

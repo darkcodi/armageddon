@@ -45,7 +45,7 @@ Send `/compact` by itself in a saved Lead or subagent session to compact the tra
 
 Use **Settings → Models & Sessions** to choose a model for each role and limit parallel sessions. Subagents count toward the total. Set **Subagents** to **0** to disable delegation. **Save changes** and **Discard** apply only to the current page.
 
-Armageddon reports usage and costs returned by Claude Code. Sorting uses a separate inference call. The desktop stores its own workspace state and session references. It does not import the old daemon database or keep workers running after exit.
+The title bar of a workstream shows in dollars what its Lead and subagents have cost so far. That of the Sorting Hat covers its chat, all sorting and all searches. These are Claude Code's own estimates and can differ from your bill. A turn that you stop reports no cost. Sorting uses a separate inference call. The desktop stores its own workspace state and session references. It does not import the old daemon database or keep workers running after exit.
 
 ## Troubleshooting
 

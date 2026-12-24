@@ -298,6 +298,15 @@ pub fn generate(only: &str) -> Result<(), Box<dyn std::error::Error>> {
                 preview.demo = false;
                 preview.connections.clear();
             }
+            if name == "sorting-hat" {
+                preview.tasks.push(domain::Task {
+                    id: preview.next + 1,
+                    role: "Sort".into(),
+                    status: "Completed".into(),
+                    cost: Some(3.27),
+                    ..Default::default()
+                });
+            }
             if name == "failed-turn" {
                 let task = domain::Task {
                     id: preview.next + 1,

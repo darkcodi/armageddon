@@ -714,33 +714,48 @@ async fn classify(
     };
     let call = driver.generate_json(req, schema.clone());
     tokio::pin!(call);
-    let result=loop{
-        tokio::select!{
+    let result = loop {
+        tokio::select! {
             r=&mut call=>break r,
             _=tokio::time::sleep(Duration::from_millis(100))=>if cancel.load(Ordering::Acquire){return Err("Cancelled".into())}
         }
-    }.map_err(|e|match e{
-        InferenceError::Failed{errors,subtype,..}=>failure::turn(&errors,&subtype),
-        InferenceError::Exit{code,stderr}=>failure::exited(code,None,&stderr),
-        InferenceError::Spawn(_)=>"Cannot start Claude Code. Check your installation.".to_string(),
-        InferenceError::Timeout(_)=>"Claude Code timed out.".into(),
-        _=>"Claude Code did not return a valid sorting decision.".into(),
-    })?;
-    let mut output = runtime::validate(result.value, &schema, &input)?;
-    client
+    };
+    // A call that failed, or whose answer is refused below, has its cost as well.
+    let cost = match &result {
+        Ok(r) => r.cost_usd,
+        Err(e) => e.cost_usd(),
+    };
+    let ran = result.as_ref().ok();
+    let ran = ran.map(|r| (r.model.clone(), r.version.clone(), r.usage));
+    let saved = client
         .call(move |s, t| {
             let row = s
                 .tasks
                 .iter_mut()
                 .find(|a| a.id == t.id)
                 .ok_or("Task missing")?;
-            row.model = result.model.unwrap_or_default();
-            row.version = result.version.unwrap_or_default();
-            row.cost = result.cost_usd;
-            row.usage = Some(result.usage);
+            row.cost = cost;
+            if let Some((model, version, usage)) = ran {
+                row.model = model.unwrap_or_default();
+                row.version = version.unwrap_or_default();
+                row.usage = Some(usage);
+            }
             Ok(Value::Null)
         })
-        .await?;
+        .await;
+    let result = result.map_err(|e| match e {
+        InferenceError::Failed {
+            errors, subtype, ..
+        } => failure::turn(&errors, &subtype),
+        InferenceError::Exit { code, stderr } => failure::exited(code, None, &stderr),
+        InferenceError::Spawn(_) => {
+            "Cannot start Claude Code. Check your installation.".to_string()
+        }
+        InferenceError::Timeout(_) => "Claude Code timed out.".into(),
+        _ => "Claude Code did not return a valid sorting decision.".into(),
+    })?;
+    saved?;
+    let mut output = runtime::validate(result.value, &schema, &input)?;
     if input.role == "Sort" {
         crate::splunk::expand(input.log_groups, &mut output.routing);
     }

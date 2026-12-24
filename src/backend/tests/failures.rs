@@ -4,7 +4,7 @@ use crate::live::tests::failures::{SIZES, chat};
 use serde_json::json;
 
 // Fails as `failure.json` in its home says, for all roles or for the one named there.
-const CLAUDE: &str = r##"#!/usr/bin/env python3
+pub(super) const CLAUDE: &str = r##"#!/usr/bin/env python3
 import json, os, pathlib, sys
 args, home = sys.argv, pathlib.Path.home()
 if "--version" in args:
@@ -34,16 +34,16 @@ fn home() -> std::path::PathBuf {
     std::env::var_os("HOME").unwrap().into()
 }
 
-fn claude_will(how: &serde_json::Value) {
+pub(super) fn claude_will(how: &serde_json::Value) {
     std::fs::write(home().join("failure.json"), how.to_string()).unwrap();
 }
 
-fn submit(backend: &Backend, command: Command) {
+pub(super) fn submit(backend: &Backend, command: Command) {
     assert!(backend.submit(command).is_ok());
 }
 
 /// Asks in a workstream (0 is the Sorting Hat's chat) and waits for the end of that turn.
-fn ask(backend: &Backend, stream: Id, text: &str) -> Arc<State> {
+pub(super) fn ask(backend: &Backend, stream: Id, text: &str) -> Arc<State> {
     submit(
         backend,
         Command::Send {

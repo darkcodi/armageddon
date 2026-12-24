@@ -518,7 +518,11 @@ impl Desktop<'_> {
         let x = (w + side - width) / 2.;
         let chat =
             matches!(screen, Chat(id) if id == 0 || self.s.stream(id).is_some_and(|s| !s.archived));
-        let composer_top = h - 128.;
+        let composer = match screen {
+            Chat(id) if chat => self.composer_height(p, id, width, h - top),
+            _ => 0.,
+        };
+        let composer_top = h - 29. - composer;
         // While the agent of the chat works, its dots stand just above the composer.
         let turn = match screen {
             Chat(id) if chat => self.s.tasks.iter().find(|t| answering(t, id)).map(|t| t.id),
@@ -577,7 +581,7 @@ impl Desktop<'_> {
             }
             (
                 if chat {
-                    h - 140. - band
+                    composer_top - 12. - band
                 } else if bulk {
                     h - 84.
                 } else {
@@ -667,6 +671,7 @@ impl Desktop<'_> {
                     y: composer_top,
                 },
                 id,
+                composer,
             );
         }
         if bulk && self.v.screen == screen {

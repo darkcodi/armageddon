@@ -5,8 +5,19 @@ impl Desktop<'_> {
     /// How much room the talk and the composer take.
     pub(super) fn foot_height(&self, a: &Page, d: &Discovery) -> f32 {
         let talk = self.talk((&unseen(a.ui.painter())).into(), a, d, 0.);
-        let most = self.talk_room(a);
-        COMPOSER + 14. + if talk > 0. { talk.min(most) + 12. } else { 0. }
+        let say = self.say_height(a, d);
+        // A long message takes some of its room from the talk, not all from the list.
+        let most = (self.talk_room(a) - (say - COMPOSER)).max(50.);
+        say + 14. + if talk > 0. { talk.min(most) + 12. } else { 0. }
+    }
+
+    /// The composer grows with the message.
+    fn say_height(&self, a: &Page, d: &Discovery) -> f32 {
+        let p = a.ui.painter();
+        let text = self.v.shape.messages.get(&d.id);
+        let text = text.map_or("", |note| note.text.as_str());
+        let most = a.ui.max_rect().height() * 0.2;
+        COMPOSER - message_line(p) + message_height(p, text, a.w - 72., most)
     }
 
     pub(super) fn talk_room(&self, a: &Page) -> f32 {
@@ -22,7 +33,8 @@ impl Desktop<'_> {
     pub(super) fn foot(&mut self, a: &mut Page, r: Rect, bottom: f32, d: &Discovery, hint: &str) {
         let t = a.t;
         let top = bottom - self.foot_height(a, d);
-        let composer = bottom - COMPOSER;
+        let say = self.say_height(a, d);
+        let composer = bottom - say;
         let area = Rect::from_min_max(
             pos2(r.left(), top + 14.),
             pos2(r.right(), (composer - 12.).max(top + 14.)),
@@ -78,7 +90,7 @@ impl Desktop<'_> {
             }
         }
         self.work(a, d, area);
-        self.say(a, d, rect(a.x, composer, a.w, COMPOSER), hint);
+        self.say(a, d, rect(a.x, composer, a.w, say), hint);
     }
 
     /// What the Sorting Hat does now, if anything: the step that it names, or that it goes on.
@@ -207,9 +219,10 @@ impl Desktop<'_> {
                 back = true;
             }
         }
-        let inside = rect(r.left() + 18., r.top() + 15., r.width() - 72., 22.);
+        let lines = r.height() - COMPOSER + message_line(&p);
+        let inside = rect(r.left() + 18., r.top() + 15., r.width() - 72., lines);
         let key = format!("say-{}", d.id);
-        let field = t.editor(a.ui, inside, &key, &mut note.text, hint, false);
+        let (field, enter) = t.message(a.ui, inside, &key, &mut note.text, hint);
         if back && let Some(mut state) = TextEdit::load_state(a.ui.ctx(), field.id) {
             let end = text::CCursor::new(note.text.chars().count());
             let end = Some(text::CCursorRange::one(end));
@@ -219,9 +232,8 @@ impl Desktop<'_> {
         if field.has_focus() {
             p.rect_stroke(r, RADIUS_XL, (1.5, t.orange), StrokeKind::Inside);
         }
-        let enter = field.lost_focus() && a.ui.input(|i| i.key_pressed(Key::Enter));
         let ready = !note.text.trim().is_empty() && note.sent.is_none();
-        let send = rect(r.right() - 42., r.center().y - 17., 34., 34.);
+        let send = rect(r.right() - 42., r.bottom() - 42., 34., 34.);
         let send = t.button(a.ui, send, "", Some(Icon::Send), primary(ready));
         if ready && (send || enter) {
             let text = note.text.trim().to_owned();

@@ -62,7 +62,7 @@ fn guideline(id: Id, name: &str) -> Rule {
 }
 
 /// Workstream 5 and another one, 6. Review 20 at revision 3, with two drafts of two events.
-fn reviewed() -> State {
+pub(super) fn reviewed() -> State {
     let mut s = State {
         next: 60,
         ..state()
@@ -97,7 +97,7 @@ fn reviewed() -> State {
 fn review(h: &mut Harness) -> &mut Discovery {
     &mut h.state.reviews[0]
 }
-fn open(s: State) -> Harness {
+pub(super) fn open(s: State) -> Harness {
     let mut h = Harness::new(s);
     let id = h.state.reviews[0].id;
     h.live.go(Drafts(id));

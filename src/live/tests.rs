@@ -4,6 +4,7 @@ use domain::{Delivery, Message, Workspace};
 mod approvals;
 mod away;
 mod characters;
+mod composer;
 mod costs;
 mod discover;
 mod events;

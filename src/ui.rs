@@ -470,6 +470,96 @@ impl Theme {
                 ),
         )
     }
+    /// Where a message is written. It wraps, and scrolls once `r` can't hold all of it, see
+    /// [`message_height`]. Shift+Enter starts a line. Returns whether Enter was pressed to send it.
+    pub fn message(
+        &self,
+        ui: &mut Ui,
+        r: Rect,
+        key: &str,
+        value: &mut String,
+        hint: &str,
+    ) -> (Response, bool) {
+        let fits = typed(ui.painter(), value, r.width(), self.text).size().y < r.height() + 1.;
+        let empty = value.is_empty();
+        // The scroll bar stands beside the text.
+        let area = r.with_max_x(r.right() + 10.);
+        let mut inner = ui.new_child(UiBuilder::new().max_rect(area).id_salt(key));
+        inner.set_clip_rect(ui.clip_rect().intersect(area.expand2(vec2(2., 1.))));
+        inner.style_mut().scroll_animation = style::ScrollAnimation::none();
+        let mut scroll = ScrollArea::vertical().auto_shrink(false);
+        if fits {
+            // It may have scrolled to the cursor before the field grew.
+            scroll = scroll
+                .vertical_scroll_offset(0.)
+                .scroll_bar_visibility(scroll_area::ScrollBarVisibility::AlwaysHidden);
+        }
+        let mut layouter = |ui: &Ui, text: &dyn TextBuffer, _: f32| {
+            typed(ui.painter(), text.as_str(), r.width(), self.text)
+        };
+        let field = TextEdit::multiline(value)
+            .id_salt(key)
+            .return_key(KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter))
+            .layouter(&mut layouter)
+            .font(font(MESSAGE, "R"))
+            .margin(0)
+            .frame(Frame::NONE)
+            .desired_rows(1)
+            .desired_width(r.width())
+            .text_color(self.text)
+            .hint_text(
+                RichText::new(hint.to_string())
+                    .font(font(MESSAGE, "R"))
+                    .color(self.subtle),
+            );
+        let show = |ui: &mut Ui| {
+            let response = ui.add(field);
+            // An empty field shows what is pasted a frame late, too late to follow the cursor.
+            let late = response.id.with("late");
+            if empty && response.changed() {
+                ui.data_mut(|d| d.insert_temp(late, true));
+            } else if ui.data_mut(|d| d.remove_temp::<bool>(late)).is_some() {
+                let end = response.rect.with_min_y(response.rect.bottom() - 1.);
+                ui.scroll_to_rect(end, None);
+            }
+            response
+        };
+        let response = scroll.show(&mut inner, show).inner;
+        if response.changed() {
+            // The page makes room for it on the next frame.
+            ui.ctx().request_repaint();
+        }
+        let enter = response.has_focus()
+            && ui.input(|i| {
+                i.events.iter().any(|e| {
+                    matches!(e, Event::Key { key: Key::Enter, pressed: true, modifiers, .. }
+                        if !modifiers.shift)
+                })
+            });
+        (response, enter)
+    }
+}
+/// The size of the text in a message that is being written.
+const MESSAGE: f32 = 16.;
+/// The height of a line in a message that is being written.
+pub fn message_line(p: &Painter) -> f32 {
+    p.fonts_mut(|f| f.row_height(&font(MESSAGE, "R")))
+}
+/// How tall the field of a message is: all of its lines, or as many as fit in `most`.
+pub fn message_height(p: &Painter, value: &str, width: f32, most: f32) -> f32 {
+    let line = message_line(p);
+    let lines = (most / line).floor().max(1.);
+    let all = typed(p, value, width, Color32::WHITE).size().y;
+    all.clamp(line, lines * line)
+}
+/// A message as it is being written, with the spaces at the end of its lines.
+pub fn typed(p: &Painter, s: &str, width: f32, c: Color32) -> Arc<Galley> {
+    let mut job = text::LayoutJob::simple(s.to_owned(), font(MESSAGE, "R"), c, width);
+    job.keep_trailing_whitespace = true;
+    for section in &mut job.sections {
+        section.format.line_height = Some(message_line(p));
+    }
+    p.layout_job(job)
 }
 pub fn measure(p: &Painter, s: &str, size: f32, k: &str) -> f32 {
     p.layout_no_wrap(s.to_string(), font(size, k), Color32::WHITE)

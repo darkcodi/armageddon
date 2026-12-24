@@ -133,6 +133,8 @@ pub fn generate(only: &str) -> Result<(), Box<dyn std::error::Error>> {
             ("sorting-hat", Chat(0)),
             ("failed-turn", Chat(checkout)),
             ("lead-working", Chat(checkout)),
+            ("message-long", Chat(checkout)),
+            ("message-long-small", Chat(checkout)),
             ("question", Chat(sdk)),
             ("questions-approval", Chat(checkout)),
             ("sdk-release", Chat(sdk)),
@@ -204,6 +206,7 @@ pub fn generate(only: &str) -> Result<(), Box<dyn std::error::Error>> {
             ("discover-signed-out", Discover),
             ("discovering", Drafts(0)),
             ("review", Drafts(0)),
+            ("review-message-long", Drafts(0)),
             ("review-open", Drafts(0)),
             ("review-matches", Drafts(0)),
             ("review-refined", Drafts(0)),
@@ -244,7 +247,11 @@ pub fn generate(only: &str) -> Result<(), Box<dyn std::error::Error>> {
                 _ => state.clone(),
             };
             preview.settings.dark = dark;
-            if let Some((_, state)) = found.iter().find(|(of, _)| *of == name) {
+            let drafts = match name {
+                "review-message-long" => "review",
+                _ => name,
+            };
+            if let Some((_, state)) = found.iter().find(|(of, _)| *of == drafts) {
                 preview = state.clone();
                 preview.settings.dark = dark;
             }
@@ -265,6 +272,10 @@ pub fn generate(only: &str) -> Result<(), Box<dyn std::error::Error>> {
                 "setup-tools" => ["GitLab", "Slack", "Jira"].map(Act::Click).into(),
                 "setup-connect" => vec![Act::Click("From now on"), Act::Click("Last 30 days")],
                 "group-picker" => vec![Act::ClickLast("Payments")],
+                "review-message-long" => vec![
+                    Act::Click("Tell me what you’d like to change…"),
+                    Act::Write("Put the payment retries and the OAuth migration together, because Priya works on both of them this week. Leave out what is only about the weekly report, and call the rest Payments follow-ups.".into()),
+                ],
                 _ => vec![],
             };
             app.small = name == "waiting-narrow" || name == "groups-narrow";
@@ -319,6 +330,14 @@ pub fn generate(only: &str) -> Result<(), Box<dyn std::error::Error>> {
                 };
                 preview.notice = task.failure();
                 preview.tasks.push(task);
+            }
+            // The text of a message stays with its workstream.
+            app.composers.clear();
+            if name.starts_with("message-long") {
+                let lines = if name.ends_with("-small") { 20 } else { 1 };
+                let text = "The checkout times out again, but only for carts with more than forty items. Compare the retry budget on main with the one in release/2.4, and look at whether the payment service still answers within two seconds. If it does, draft a reply for Priya that says what we know so far.";
+                let text = std::iter::repeat_n(text, lines).collect::<Vec<_>>();
+                preview.drafts.insert(checkout, text.join("\n"));
             }
             if name == "question" {
                 let choices = [

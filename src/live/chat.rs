@@ -145,22 +145,40 @@ impl Desktop<'_> {
         }
     }
 
-    pub(super) fn composer(&mut self, a: &mut Page, id: Id) {
+    /// How tall the composer is. It grows with the message, up to a part of `room`.
+    pub(super) fn composer_height(&mut self, p: &Painter, id: Id, w: f32, room: f32) -> f32 {
+        let text = &draft(self.v, self.s, id).text;
+        99. - message_line(p) + message_height(p, text, w - 45., room * 0.35)
+    }
+
+    pub(super) fn composer(&mut self, a: &mut Page, id: Id, h: f32) {
         let (x, y, w, t) = (a.x, a.y, a.w, a.t);
         let p = a.ui.painter().clone();
-        let box_rect = rect(x, y, w, 99.);
+        let box_rect = rect(x, y, w, h);
+        let inside = rect(x + 20., y + 16., w - 45., h - 99. + message_line(&p));
+        // The row of buttons below the message.
+        let buttons = y + h - 48.;
         t.box_at(&p, box_rect, RADIUS_XL);
         let open = self.s.questions(id);
         let picks = self.picks(&open);
         let d = draft(self.v, self.s, id);
         if d.sent.is_some() {
-            fit(&p, x + 20., y + 28., &d.text, w - 40., 16., "R", t.muted);
-            right(&p, x + w - 18., y + 69., "Saving message…", 14., t.subtle);
+            let text = typed(&p, &d.text, inside.width(), t.muted);
+            let at = pos2(inside.left(), inside.bottom() - text.size().y);
+            p.with_clip_rect(inside).galley(at, text, t.muted);
+            right(
+                &p,
+                x + w - 18.,
+                buttons + 18.,
+                "Saving message…",
+                14.,
+                t.subtle,
+            );
             return;
         }
-        let field = t.editor(
+        let (field, enter) = t.message(
             a.ui,
-            rect(x + 20., y + 16., w - 45., 26.),
+            inside,
             &format!("draft-{id}"),
             &mut d.text,
             if id == 0 {
@@ -170,12 +188,10 @@ impl Desktop<'_> {
             } else {
                 "Message Lead…"
             },
-            false,
         );
         if field.has_focus() {
             p.rect_stroke(box_rect, RADIUS_XL, (1.5, t.orange), StrokeKind::Inside);
         }
-        let enter = field.lost_focus() && a.ui.input(|i| i.key_pressed(Key::Enter));
         let ready = !d.text.trim().is_empty()
             && d.events.iter().all(|event| {
                 self.s
@@ -184,7 +200,7 @@ impl Desktop<'_> {
             });
         let send = t.button(
             a.ui,
-            rect(x + w - 49., y + 51., 34., 34.),
+            rect(x + w - 49., buttons, 34., 34.),
             "",
             Some(Icon::Send),
             primary(ready),
@@ -216,7 +232,7 @@ impl Desktop<'_> {
         }
         let mut references = t.button(
             a.ui,
-            rect(x + 9., y + 51., 34., 34.),
+            rect(x + 9., buttons, 34., 34.),
             "",
             Some(Icon::Attach),
             ButtonStyle::Ghost,
@@ -229,7 +245,7 @@ impl Desktop<'_> {
             };
             references |= t.button(
                 a.ui,
-                rect(x + 47., y + 51., 158., 34.),
+                rect(x + 47., buttons, 158., 34.),
                 &name,
                 Some(Icon::Events),
                 ButtonStyle::Active,
@@ -238,7 +254,7 @@ impl Desktop<'_> {
                 label(
                     &p,
                     x + 220.,
-                    y + 68.,
+                    buttons + 17.,
                     "Remove unlinked references",
                     14.,
                     "M",

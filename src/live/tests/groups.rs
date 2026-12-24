@@ -1,5 +1,5 @@
-//! Groups of workstreams: in the sidebar, where one can be dragged to another, beside the name in
-//! the header and on the New page.
+//! Groups of workstreams: in the sidebar, where workstreams are dragged between them and they into
+//! another order, beside the name in the header and on the New page.
 use super::*;
 
 /// Workstream 5, "Investigate", in no group; 6, "Checkout", and 7, "Refunds", in "Payments"; and
@@ -246,6 +246,163 @@ fn a_drag_to_the_edge_of_a_long_list_reaches_the_groups_below() {
     assert!(first.y > 252., "{first}");
     h.release(first);
     assert_eq!(moved(&h)[1..], [(8, "")]);
+}
+
+/// The groups of `grouped`, and below them 9, "Outage", in "Support".
+fn three_groups() -> Harness {
+    let mut h = grouped();
+    h.state.streams.push(Workspace {
+        id: 9,
+        name: "Outage".into(),
+        group: "Support".into(),
+        ..Default::default()
+    });
+    h.state.next = 10;
+    h
+}
+/// The groups that were moved, each with the one that it went before.
+fn ordered(h: &Harness) -> Vec<(&str, Option<&str>)> {
+    let moves = h.commands.iter().filter_map(|c| match c {
+        Command::MoveGroup(group, before) => Some((group.as_str(), before.as_deref())),
+        _ => None,
+    });
+    moves.collect()
+}
+
+#[test]
+fn a_group_dragged_in_the_sidebar_goes_where_it_is_dropped() {
+    let mut h = three_groups();
+    // The next group changes places with it, wherever on it the drop is.
+    drop_on(&mut h, "Platform", "Payments");
+    drop_on(&mut h, "Platform", "Refunds");
+    drop_on(&mut h, "Platform", "Support");
+    drop_on(&mut h, "Payments", "Platform");
+    let moves = [
+        ("Platform", Some("Payments")),
+        ("Platform", Some("Payments")),
+        ("Platform", None),
+        ("Payments", Some("Support")),
+    ];
+    assert_eq!(ordered(&h), moves);
+    // On one farther away, the nearer end counts.
+    h.commands.clear();
+    drop_on(&mut h, "Payments", "Support");
+    drop_on(&mut h, "Payments", "Outage");
+    drop_on(&mut h, "Support", "Refunds");
+    drop_on(&mut h, "Support", "Payments");
+    // Above the groups is before the first one, and below them is last.
+    drop_on(&mut h, "Support", "Investigate");
+    drop_on(&mut h, "Support", "Workstreams");
+    let from = at(&mut h, "Payments", true);
+    let last = at(&mut h, "Outage", true);
+    h.drag(from, last + vec2(0., 90.));
+    let moves = [
+        ("Payments", Some("Support")),
+        ("Payments", None),
+        ("Support", Some("Platform")),
+        ("Support", Some("Payments")),
+        ("Support", Some("Payments")),
+        ("Support", Some("Payments")),
+        ("Payments", None),
+    ];
+    assert_eq!(ordered(&h), moves);
+    // Nothing else happened: no group is hidden, and the page is still the same.
+    assert_eq!(h.commands.len(), moves.len());
+    assert!(h.live.folded.is_empty());
+    assert_eq!(h.live.screen, Chat(5));
+}
+
+#[test]
+fn a_group_dropped_anywhere_else_stays_in_its_place() {
+    let mut h = three_groups();
+    for target in ["Release", "Proposals", "Events"] {
+        drop_on(&mut h, "Platform", target);
+    }
+    drop_on(&mut h, "Payments", "Investigate");
+    let from = at(&mut h, "Platform", true);
+    let first = at(&mut h, "Payments", true);
+    let last = at(&mut h, "Outage", true);
+    h.drag(from, pos2(SIDE + 200., first.y));
+    h.drag(from, pos2(from.x, h.size.y - 20.));
+    let own = at(&mut h, "Support", true);
+    h.drag(own, last + vec2(0., 90.));
+    h.hold(from, first);
+    h.frame(vec![key(Key::Escape)]);
+    h.release(first);
+    assert!(h.commands.is_empty(), "{:?}", ordered(&h));
+    assert!(h.live.folded.is_empty());
+
+    // A click that slips onto the row above still hides the workstreams.
+    h.drag(from - vec2(0., 11.), from - vec2(0., 16.));
+    assert!(h.commands.is_empty(), "{:?}", ordered(&h));
+    assert!(h.live.folded.contains("Platform"));
+}
+
+#[test]
+fn the_groups_show_in_the_persons_order() {
+    let mut h = three_groups();
+    h.state.group_order = ["Support", "Payments", "Platform"].map(String::from).into();
+    let order = |h: &mut Harness, side: bool| {
+        let mut groups = ["Payments", "Platform", "Support"].map(|name| (at(h, name, side), name));
+        groups.sort_by(|a, b| (a.0.y, a.0.x).partial_cmp(&(b.0.y, b.0.x)).unwrap());
+        groups.map(|(_, name)| name)
+    };
+    let expected = ["Support", "Payments", "Platform"];
+    assert_eq!(order(&mut h, true), expected);
+    // The choice for a new workstream has the same order.
+    h.live.go(New);
+    assert_eq!(order(&mut h, false), expected);
+}
+
+#[test]
+fn a_dragged_group_is_shown_at_the_pointer() {
+    let mut h = grouped();
+    let from = at(&mut h, "Platform", true);
+    let to = at(&mut h, "Investigate", true);
+    let near = |labels: &[(String, Pos2)]| {
+        let mut names = labels.iter().filter(|(t, _)| t == "Platform");
+        names.any(|(_, pos)| pos.distance(to) < 90.)
+    };
+    assert!(!near(&h.frame(vec![])));
+    h.hold(from, to);
+    assert!(near(&h.frame(vec![])));
+    h.release(to);
+    assert!(!near(&h.frame(vec![])));
+}
+
+#[test]
+fn a_group_moves_among_the_icons() {
+    let mut h = grouped();
+    let from = at(&mut h, "Platform", true).y;
+    let to = at(&mut h, "Checkout", true).y;
+    h.live.small = true;
+    h.frame(vec![]);
+    h.drag(pos2(34., from), pos2(34., to));
+    assert_eq!(ordered(&h), [("Platform", Some("Payments"))]);
+}
+
+#[test]
+fn a_long_group_can_be_dragged_past_the_ones_out_of_view() {
+    let mut h = three_groups();
+    for id in 100..130 {
+        h.state.streams.push(Workspace {
+            id,
+            name: format!("Work {id}"),
+            group: "Payments".into(),
+            ..Default::default()
+        });
+    }
+    let bottom = h.size.y - 70.;
+    let from = at(&mut h, "Payments", true);
+    assert!(at(&mut h, "Platform", true).y > h.size.y);
+    h.hold(from, pos2(from.x, bottom));
+    for _ in 0..300 {
+        h.frame(vec![]);
+    }
+    let last = at(&mut h, "Outage", true);
+    assert!(last.y < h.size.y, "{last}");
+    h.release(last);
+    assert_eq!(ordered(&h), [("Payments", None)]);
 }
 
 #[test]

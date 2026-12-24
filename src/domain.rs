@@ -1050,6 +1050,9 @@ pub struct State {
     pub hat_session: Option<LeadSession>,
     #[serde(skip)]
     pub streams: Records<Workspace>,
+    /// Groups of workstreams in the person's order. One that is empty for now keeps its place.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub group_order: Vec<String>,
     #[serde(skip)]
     pub events: Records<Event>,
     #[serde(skip)]
@@ -1107,12 +1110,16 @@ impl State {
     pub fn stream(&self, id: Id) -> Option<&Workspace> {
         self.streams.iter().find(|s| s.id == id)
     }
-    /// The groups of the active workstreams, each once, in alphabetical order.
+    /// The groups of the active workstreams, each once, in the person's order. Those that have no
+    /// place in it come last, in alphabetical order.
     pub fn groups(&self) -> Vec<&str> {
         let active = self.streams.iter().filter(|w| !w.archived);
         let mut groups: Vec<&str> = active.map(|w| w.group.as_str()).collect();
         groups.retain(|g| !g.is_empty());
-        groups.sort_by_key(|g| (g.to_lowercase(), *g));
+        groups.sort_by_cached_key(|g| {
+            let place = self.group_order.iter().position(|placed| placed == g);
+            (place.unwrap_or(usize::MAX), g.to_lowercase(), *g)
+        });
         groups.dedup();
         groups
     }
@@ -1365,6 +1372,8 @@ pub enum Command {
     Rename(Id, String),
     /// Moves a workstream to a group, or out of any with an empty name.
     Group(Id, String),
+    /// Puts a group of workstreams right before another one, or last.
+    MoveGroup(String, Option<String>),
     Grant(Id, String, bool),
     Override(Id, String, Option<Policy>),
     Files(Id, Vec<String>),

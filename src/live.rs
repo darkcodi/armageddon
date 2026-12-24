@@ -1066,12 +1066,7 @@ impl Desktop<'_> {
         let over = |r: &Rect| (0. ..w).contains(&pos.x) && r.y_range().contains(pos.y);
         let mut others = zones.iter().filter(|(group, _)| *group != stream.group);
         let target = others.find(|(_, r)| over(r));
-        // A click that slipped onto the row beside it is still a click.
-        let (released, moved) = ui.input(|i| {
-            let pointer = &i.pointer;
-            (pointer.any_released(), pointer.is_decidedly_dragging())
-        });
-        if released {
+        if let Some(moved) = let_go(ui) {
             if let Some((group, _)) = target.filter(|_| moved) {
                 (self.send)(Command::Group(stream.id, (*group).to_owned()));
             }
@@ -1083,25 +1078,54 @@ impl Desktop<'_> {
             p.set(mark, Shape::rect_filled(*r, RADIUS_MD, t.hover));
             p.rect_stroke(*r, RADIUS_MD, (1.5, t.orange), StrokeKind::Inside);
         }
-        let layer = LayerId::new(Order::Tooltip, ui.scope_id().with("dragged"));
-        let p = ui.ctx().layer_painter(layer);
-        let width = measure(&p, &stream.name, 14., "M").min(200.);
-        let r = rect(pos.x + 10., pos.y + 8., width + 50., 34.);
-        p.rect(r, RADIUS_MD, t.pop, (1., t.line), StrokeKind::Inside);
-        let cy = r.center().y;
-        let at = pos2(r.left() + 19., cy);
-        sprite(&p, stream.id as usize, at, 1.4, t.dark);
-        fit(
-            &p,
-            r.left() + 37.,
-            cy,
-            &stream.name,
-            width + 1.,
-            14.,
-            "M",
-            t.text,
-        );
-        ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+        carried(ui, t, pos, &stream.name, Some(stream.id));
+    }
+
+    /// A group that is dragged in the sidebar moves to the line that shows between two others,
+    /// above them or below them.
+    fn drag_group(
+        &mut self,
+        ui: &Ui,
+        t: &Theme,
+        w: f32,
+        name: &str,
+        groups: &[(&str, Rect)],
+        list: Rangef,
+    ) {
+        let Some(pos) = ui.input(|i| i.pointer.interact_pos()) else {
+            return;
+        };
+        let Some(own) = groups.iter().position(|(group, _)| *group == name) else {
+            return;
+        };
+        let seen = groups.iter().enumerate().map(|(i, (_, r))| (i, *r));
+        let mut seen = seen.filter(|(_, r)| r.is_positive());
+        // Beyond the first or the last one is as good as on it.
+        let near = seen.clone().find(|(_, r)| pos.y < r.bottom());
+        let near = near.or_else(|| seen.next_back());
+        let inside = (0. ..w).contains(&pos.x) && list.contains(pos.y);
+        // The one that it goes before, and the line there.
+        let target = near.filter(|(i, _)| inside && *i != own).map(|(i, r)| {
+            // Next to its own place there is only the far side to go to.
+            let above = i + 1 == own || (i != own + 1 && pos.y < r.center().y);
+            if above {
+                (i, r.top() - 3.)
+            } else {
+                (i + 1, r.bottom() + 3.)
+            }
+        });
+        if let Some(moved) = let_go(ui) {
+            if let Some((next, _)) = target.filter(|_| moved) {
+                let before = groups.get(next).map(|(group, _)| (*group).to_owned());
+                (self.send)(Command::MoveGroup(name.to_owned(), before));
+            }
+            return;
+        }
+        if let Some((_, y)) = target {
+            let y = y.min(list.max - 1.);
+            ui.painter().hline(17.0..=w - 17., y, (2., t.orange));
+        }
+        carried(ui, t, pos, name, None);
     }
 
     /// Enter and a click elsewhere save the name, Escape doesn't.
@@ -1325,7 +1349,12 @@ impl Desktop<'_> {
         let floor = h - 64. - 34. * lines as f32;
         let area = rect(0., 252., w, height.min(floor - 252.).max(1.));
         let dragged = DragAndDrop::payload::<Dragged>(ui.ctx()).filter(|_| section.is_none());
-        let dragged = dragged.and_then(|dragged| state.stream(dragged.0));
+        let dragged = dragged.as_deref();
+        let faded = |w: &domain::Workspace| match dragged {
+            Some(Dragged::Stream(id)) => w.id == *id,
+            Some(Dragged::Group(name)) => w.group == *name,
+            None => false,
+        };
         // Each group and where it is in view. The first is for no group, with the list's heading.
         let mut zones = vec![("", rect(13., 213., w - 26., 36.))];
         let mut list = ui.new_child(UiBuilder::new().max_rect(area).id_salt(heading));
@@ -1375,6 +1404,10 @@ impl Desktop<'_> {
                         let at = cy - 4.;
                         zones.push((name, Rect::NOTHING));
                         cover(&mut zones, rect(13., at - 14., w - 26., 28.), area);
+                        let opacity = ui.opacity();
+                        if matches!(dragged, Some(Dragged::Group(group)) if group == name) {
+                            ui.multiply_opacity(0.4);
+                        }
                         if group_heading(ui, t, w, at, name, folded) {
                             if folded {
                                 self.v.folded.remove(name);
@@ -1386,6 +1419,7 @@ impl Desktop<'_> {
                             let (dot, r) = if full { (w - 25., 3.5) } else { (47., 3.) };
                             ui.painter().circle_filled(pos2(dot, at), r, t.orange);
                         }
+                        ui.set_opacity(opacity);
                         cy += GROUP_ROW;
                         continue;
                     }
@@ -1393,7 +1427,7 @@ impl Desktop<'_> {
                 let id = stream.id;
                 cover(&mut zones, rect(13., cy - 19., w - 26., 38.), area);
                 let opacity = ui.opacity();
-                if dragged.is_some_and(|w| w.id == id) {
+                if faded(stream) {
                     ui.multiply_opacity(0.4);
                 }
                 let stream_waiting = waiting.iter().any(|item| item.stream() == id);
@@ -1444,8 +1478,16 @@ impl Desktop<'_> {
                 self.v.go(Archive);
             }
         });
-        if let Some(stream) = dragged {
-            self.drag_to_group(ui, t, w, stream, &zones, mark);
+        match dragged {
+            Some(Dragged::Stream(id)) => {
+                if let Some(stream) = state.stream(*id) {
+                    self.drag_to_group(ui, t, w, stream, &zones, mark);
+                }
+            }
+            Some(Dragged::Group(name)) => {
+                self.drag_group(ui, t, w, name, &zones[1..], Rangef::new(213., floor));
+            }
+            None => {}
         }
         if full && floor - area.bottom() > 90. {
             let height = (floor - area.bottom() - 6.).min(176.);
@@ -1744,8 +1786,40 @@ fn listed<'a>(
     rows
 }
 
-/// The workstream that is dragged in the sidebar.
-struct Dragged(Id);
+/// What is dragged in the sidebar: a workstream, or a group by its name.
+enum Dragged {
+    Stream(Id),
+    Group(String),
+}
+
+/// Once the pointer lets go of what is dragged, whether it was a drag. A click that slipped onto
+/// the row beside it is still a click.
+fn let_go(ui: &Ui) -> Option<bool> {
+    ui.input(|i| {
+        let pointer = &i.pointer;
+        let moved = pointer.is_decidedly_dragging();
+        pointer.any_released().then_some(moved)
+    })
+}
+
+/// Shows what is dragged beside the pointer: a workstream with its character, or a group.
+fn carried(ui: &Ui, t: &Theme, pos: Pos2, name: &str, stream: Option<Id>) {
+    let layer = LayerId::new(Order::Tooltip, ui.scope_id().with("dragged"));
+    let p = ui.ctx().layer_painter(layer);
+    let width = measure(&p, name, 14., "M").min(200.);
+    let r = rect(pos.x + 10., pos.y + 8., width + 50., 34.);
+    p.rect(r, RADIUS_MD, t.pop, (1., t.line), StrokeKind::Inside);
+    let cy = r.center().y;
+    let at = pos2(r.left() + 19., cy);
+    if let Some(id) = stream {
+        sprite(&p, id as usize, at, 1.4, t.dark);
+    } else {
+        icon(&p, Icon::Folder, at, 17., t.ink);
+    }
+    let left = r.left() + 37.;
+    fit(&p, left, cy, name, width + 1., 14., "M", t.text);
+    ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+}
 
 /// Adds a row to the last of the groups, as far as it is in view.
 fn cover(zones: &mut [(&str, Rect)], row: Rect, area: Rect) {
@@ -1774,14 +1848,22 @@ fn scroll_at_edge(ui: &Ui, area: Rect) {
     ui.ctx().request_repaint();
 }
 
-/// The heading of a group in the sidebar. A click hides its workstreams or shows them again.
+/// The heading of a group in the sidebar. A click hides its workstreams or shows them again, and
+/// a drag moves the group.
 fn group_heading(ui: &Ui, t: &Theme, w: f32, cy: f32, name: &str, folded: bool) -> bool {
     let p = ui.painter();
     let full = w > 100.;
     let r = rect(13., cy - 14., w - 26., 28.);
     let row = ui
-        .interact(r, ui.scope_id().with(("group", name)), Sense::click())
+        .interact(
+            r,
+            ui.scope_id().with(("group", name)),
+            Sense::click_and_drag(),
+        )
         .on_hover_cursor(CursorIcon::PointingHand);
+    if row.drag_started_by(PointerButton::Primary) {
+        DragAndDrop::set_payload(ui.ctx(), Dragged::Group(name.to_owned()));
+    }
     if row.hovered() || row.has_focus() {
         p.rect_filled(r, RADIUS_MD, t.hover);
     }
@@ -1844,7 +1926,7 @@ fn nav(ui: &Ui, t: &Theme, w: f32, cy: f32, item: NavRow<'_>) -> bool {
     if let Some(id) = item.stream
         && row.drag_started_by(PointerButton::Primary)
     {
-        DragAndDrop::set_payload(ui.ctx(), Dragged(id));
+        DragAndDrop::set_payload(ui.ctx(), Dragged::Stream(id));
     }
     if item.selected {
         t.box_at(p, r, RADIUS_MD);

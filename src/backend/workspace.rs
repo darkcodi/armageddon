@@ -235,13 +235,39 @@ impl State {
     /// active workstreams is in is gone.
     pub(super) fn set_group(&mut self, id: Id, group: &str) -> Result<(), String> {
         let group = crate::domain::group_name(group)?;
-        let mut streams = self.streams.iter_mut();
-        let w = streams.find(|w| w.id == id && !w.archived);
-        let w = w.ok_or("No active workstream")?;
-        if w.group != group {
-            w.group = group;
+        let mut streams = self.streams.iter();
+        let at = streams.position(|w| w.id == id && !w.archived);
+        let at = at.ok_or("No active workstream")?;
+        if self.streams[at].group != group {
+            // A new group goes below those that there are.
+            self.place_groups();
+            self.streams[at].group = group;
+            self.place_groups();
             self.outdate_groups(id, "The workstream is in another group now.");
         }
+        Ok(())
+    }
+    /// Gives each group that has no place in the person's order the one where it is shown.
+    fn place_groups(&mut self) {
+        let mut groups = self.groups();
+        groups.retain(|g| !self.group_order.iter().any(|placed| placed == g));
+        let new: Vec<_> = groups.into_iter().map(String::from).collect();
+        self.group_order.extend(new);
+    }
+    /// Puts a group right before another one, or last.
+    fn move_group(&mut self, group: &str, before: Option<&str>) -> Result<(), String> {
+        let groups = self.groups();
+        if !groups.contains(&group) || before.is_some_and(|g| !groups.contains(&g)) {
+            return Err("This group is gone.".into());
+        }
+        if before == Some(group) {
+            return Ok(());
+        }
+        self.place_groups();
+        let order = &mut self.group_order;
+        order.retain(|g| g != group);
+        let at = order.iter().position(|g| Some(g.as_str()) == before);
+        order.insert(at.unwrap_or(order.len()), group.into());
         Ok(())
     }
     /// Suggests a group for the person to decide on, in the chat of the agent that found it. The
@@ -624,6 +650,7 @@ impl State {
             Archive(id) => self.archive(id)?,
             Rename(id, name) => self.rename(id, &name)?,
             Group(id, group) => self.set_group(id, &group)?,
+            MoveGroup(group, before) => self.move_group(&group, before.as_deref())?,
             Grant(id, path, add) => {
                 current(id != 0 && self.active(id))?;
                 let path = if add && !self.demo {

@@ -206,6 +206,8 @@ pub fn generate(only: &str) -> Result<(), Box<dyn std::error::Error>> {
             ("group-picker", Chat(checkout)),
             ("group-drag", Chat(checkout)),
             ("group-drag-out", Chat(checkout)),
+            ("group-reorder", Chat(checkout)),
+            ("group-reorder-last", Chat(checkout)),
             ("group-proposal", Review(state.next + 1)),
             ("group-new", New),
             ("guideline-update", review(Change::Guideline(guideline))?),
@@ -298,6 +300,8 @@ pub fn generate(only: &str) -> Result<(), Box<dyn std::error::Error>> {
                 "group-picker" => vec![Act::ClickLast("Payments")],
                 "group-drag" => vec![Act::Drag("Auth migration", "Webhook retries")],
                 "group-drag-out" => vec![Act::Drag("Webhook retries", "Workstreams")],
+                "group-reorder" => vec![Act::Drag("Platform", "Auth migration")],
+                "group-reorder-last" => vec![Act::Drag("Payments", "CI cache misses")],
                 "review-message-long" => vec![
                     Act::Click("Tell me what you’d like to change…"),
                     Act::Write("Put the payment retries and the OAuth migration together, because Priya works on both of them this week. Leave out what is only about the weekly report, and call the rest Payments follow-ups.".into()),

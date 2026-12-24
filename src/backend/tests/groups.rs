@@ -27,7 +27,7 @@ fn the_person_groups_and_moves_workstreams() {
     s.command(Command::Group(second, "Customers".into()))
         .unwrap();
     assert_eq!(group(&s, first), "💳 Payments");
-    assert_eq!(s.groups(), ["Customers", "💳 Payments"]);
+    assert_eq!(s.groups(), ["💳 Payments", "Customers"]);
     // The Lead reads it in its next turn. It isn't woken for that.
     assert!(s.tasks.is_empty(), "{:#?}", s.tasks);
 
@@ -49,6 +49,71 @@ fn the_person_groups_and_moves_workstreams() {
     assert_eq!(group(&s, first), "Customers");
     // An archived workstream keeps its group, but the list doesn't show it.
     assert!(s.groups().is_empty());
+}
+
+#[test]
+fn the_person_puts_the_groups_in_order() {
+    let mut s = quiet();
+    let [first, second] = [s.streams[0].id, s.streams[1].id];
+    s.streams[0].group = "Payments".into();
+    s.streams[1].group = "customers".into();
+    // By their names, until the person moves one. A new one goes last.
+    assert_eq!(s.groups(), ["customers", "Payments"]);
+    let create = |name: &str, group: &str| Command::Create {
+        name: name.into(),
+        first: String::new(),
+        group: group.into(),
+    };
+    s.command(create("Outage", "Alerts")).unwrap();
+    assert_eq!(s.groups(), ["customers", "Payments", "Alerts"]);
+
+    let to = |group: &str, before: Option<&str>| {
+        Command::MoveGroup(group.into(), before.map(String::from))
+    };
+    s.command(to("Alerts", Some("Payments"))).unwrap();
+    assert_eq!(s.groups(), ["customers", "Alerts", "Payments"]);
+    s.command(to("customers", None)).unwrap();
+    assert_eq!(s.groups(), ["Alerts", "Payments", "customers"]);
+    s.command(to("Alerts", Some("Alerts"))).unwrap();
+    assert_eq!(s.groups(), ["Alerts", "Payments", "customers"]);
+
+    // A group that is empty for a while comes back to its place, whatever moved meanwhile.
+    s.command(Command::Group(first, String::new())).unwrap();
+    assert_eq!(s.groups(), ["Alerts", "customers"]);
+    for refused in [
+        to("Payments", None),
+        to("Alerts", Some("Payments")),
+        to("", None),
+        to("Alerts", Some("")),
+    ] {
+        assert!(s.command(refused).is_err());
+    }
+    s.command(to("customers", Some("Alerts"))).unwrap();
+    s.command(Command::Group(first, "Payments".into())).unwrap();
+    assert_eq!(s.groups(), ["customers", "Alerts", "Payments"]);
+
+    // A workstream that moves leaves the groups where they are.
+    s.command(Command::Group(second, "Payments".into()))
+        .unwrap();
+    assert_eq!(s.groups(), ["Alerts", "Payments"]);
+}
+
+#[test]
+fn the_order_of_the_groups_survives_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut db, empty) = Store::open(dir.path()).unwrap();
+    let mut s = quiet();
+    let [first, second] = [s.streams[0].id, s.streams[1].id];
+    s.command(Command::Group(first, "Customers".into()))
+        .unwrap();
+    s.command(Command::Group(second, "Payments".into()))
+        .unwrap();
+    let last = Command::MoveGroup("Customers".into(), None);
+    s.command(last).unwrap();
+    db.commit(&empty, &s).unwrap();
+    drop(db);
+    let (_, s) = Store::open(dir.path()).unwrap();
+    assert_eq!(s.groups(), ["Payments", "Customers"]);
 }
 
 #[test]

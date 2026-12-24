@@ -214,11 +214,36 @@ fn the_turns_of_a_review_have_no_row_in_the_chat_of_the_sorting_hat() {
         }
     }
     let mut h = Harness::new(s);
-    for screen in [Chat(0), Agents(0)] {
+    // The chat shows the working Hat as dots above the composer, not as a row.
+    for (screen, rows) in [(Chat(0), 0), (Agents(0), 1)] {
         let texts = open(&mut h, screen);
         assert_eq!(texts.count("Discover"), 0, "{texts:?}");
         assert_eq!(texts.count(WHY), 0, "{texts:?}");
-        assert_eq!(texts.count("Running"), 1, "{texts:?}");
+        assert_eq!(texts.count("Running"), rows, "{texts:?}");
+    }
+}
+
+/// The working agent of a chat is the dots just above the composer, with Stop beside them.
+#[test]
+fn a_working_lead_is_dots_above_the_composer_not_a_row() {
+    for size in SIZES {
+        let mut s = state();
+        say(&mut s, 5, "You", "Is it ready?");
+        let turn = start(&mut s, 5, "Lead");
+        let mut h = Harness::new(s);
+        h.size = size;
+        let texts = open(&mut h, Chat(5));
+        assert_eq!(texts.count("Running"), 0, "{texts:?}");
+        let at = |name: &str| texts.0.iter().find(|(t, _)| t == name).map(|(_, p)| *p);
+        let stop = at("Stop").unwrap_or_else(|| panic!("no Stop: {texts:?}"));
+        let input = at("Message Lead…").unwrap_or_else(|| panic!("no input: {texts:?}"));
+        assert!((10.0..60.).contains(&(input.y - stop.y)), "{texts:?}");
+        h.label("Stop");
+        assert!(matches!(h.commands.last(), Some(Command::Stop(id)) if *id == turn));
+        // Once the turn ends, the strip goes away.
+        h.state.tasks.clear();
+        let texts = open(&mut h, Chat(5));
+        assert_eq!(texts.count("Stop"), 0, "{texts:?}");
     }
 }
 

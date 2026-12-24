@@ -145,6 +145,8 @@ pub struct Live {
     expanded_cards: BTreeSet<Id>,
     /// Last measured height of the pinned approval tray per chat.
     tray_heights: BTreeMap<Id, f32>,
+    /// The turn whose dots stood above the composer last frame.
+    working: Option<Id>,
     /// How each answer to a lookup begins. While all of it is open, whether its chat was at its
     /// end before.
     answers: BTreeMap<Id, (String, Option<bool>)>,
@@ -232,6 +234,7 @@ impl Live {
             pinned_cards: BTreeMap::new(),
             expanded_cards: BTreeSet::new(),
             tray_heights: BTreeMap::new(),
+            working: None,
             answers: BTreeMap::new(),
             closed: None,
             at_end: false,
@@ -502,7 +505,19 @@ impl Desktop<'_> {
         let chat =
             matches!(screen, Chat(id) if id == 0 || self.s.stream(id).is_some_and(|s| !s.archived));
         let composer_top = h - 128.;
-        let max_tray = ((composer_top - top - 120.).max(120.)).min((composer_top - top) * 0.66);
+        // While the agent of the chat works, its dots stand just above the composer.
+        let turn = match screen {
+            Chat(id) if chat => self.s.tasks.iter().find(|t| answering(t, id)).map(|t| t.id),
+            _ => None,
+        };
+        let band = if turn.is_some() { WORKING_H } else { 0. };
+        if self.v.working != turn {
+            // The page changes height; a chat at its end follows on the next frame.
+            self.v.working = turn;
+            ui.ctx().request_repaint();
+        }
+        let max_tray =
+            ((composer_top - band - top - 120.).max(120.)).min((composer_top - band - top) * 0.66);
         let pinned_count = if chat && let Chat(id) = screen {
             self.s
                 .proposals
@@ -533,7 +548,7 @@ impl Desktop<'_> {
                     .unwrap_or(estimate)
                     .min(max_tray)
             };
-            let tray_bottom = composer_top - 10.;
+            let tray_bottom = composer_top - 10. - band;
             let tray_top = (tray_bottom - tray_h).max(top + 80.);
             let end = (tray_top - 8.).max(top + 80.);
             (
@@ -546,7 +561,7 @@ impl Desktop<'_> {
             }
             (
                 if chat {
-                    h - 140.
+                    h - 140. - band
                 } else if bulk {
                     h - 84.
                 } else {
@@ -623,6 +638,9 @@ impl Desktop<'_> {
         {
             if let Some(r) = tray_rect {
                 self.approval_tray(ui, &t, id, r, max_tray);
+            }
+            if let Some(turn) = turn {
+                self.working(ui, &t, turn, rect(x, composer_top - band, width, band));
             }
             self.composer(
                 &mut Page {
@@ -965,14 +983,7 @@ impl Desktop<'_> {
         let running: BTreeSet<Id> = state
             .tasks
             .iter()
-            .filter(|t| {
-                t.status == "Running"
-                    && if t.stream == 0 {
-                        matches!(t.role.as_str(), "Hat" | "Sort")
-                    } else {
-                        t.role == "Lead"
-                    }
-            })
+            .filter(|t| t.status == "Running" && main_agent(t))
             .map(|t| t.stream)
             .collect();
         let troubles: Vec<_> = state
@@ -1371,6 +1382,23 @@ struct NavRow<'a> {
     stream: Option<Id>,
     running: bool,
     waiting: bool,
+}
+
+/// Height of the strip above the composer where the dots of a working agent go.
+const WORKING_H: f32 = 36.;
+
+/// A turn of the agent that answers in its chat: the Sorting Hat's or Lead's.
+fn main_agent(t: &domain::Task) -> bool {
+    if t.stream == 0 {
+        matches!(t.role.as_str(), "Hat" | "Sort")
+    } else {
+        t.role == "Lead"
+    }
+}
+
+/// The turn that answers in this chat right now. Its dots stand above the composer, not in a row.
+fn answering(t: &domain::Task, stream: Id) -> bool {
+    t.stream == stream && t.review.is_none() && t.status == "Running" && main_agent(t)
 }
 
 fn thinking_dots(

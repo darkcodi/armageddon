@@ -125,6 +125,7 @@ pub fn generate(only: &str) -> Result<(), Box<dyn std::error::Error>> {
             ("workstream-settings", Workspace(checkout)),
             ("sorting-hat", Chat(0)),
             ("failed-turn", Chat(checkout)),
+            ("lead-working", Chat(checkout)),
             ("sdk-release", Chat(sdk)),
             ("proposals", Queue),
             ("linked-events", Events(Some(checkout))),
@@ -293,6 +294,15 @@ pub fn generate(only: &str) -> Result<(), Box<dyn std::error::Error>> {
                 };
                 preview.notice = task.failure();
                 preview.tasks.push(task);
+            }
+            if name == "lead-working" {
+                preview.tasks.push(domain::Task {
+                    id: preview.next + 1,
+                    stream: checkout,
+                    role: "Lead".into(),
+                    status: "Running".into(),
+                    ..Default::default()
+                });
             }
             if let Guideline(id) = screen
                 && let Some(g) = state.guidelines.iter().find(|g| g.id == id)

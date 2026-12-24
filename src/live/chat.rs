@@ -346,6 +346,7 @@ impl Desktop<'_> {
         for task in self.s.tasks.iter().filter(|t| {
             t.stream == id
                 && t.review.is_none()
+                && !answering(t, id)
                 && (t.status != "Completed" || !matches!(t.role.as_str(), "Hat" | "Lead" | "Sort"))
         }) {
             if task.status == "Completed" {
@@ -416,6 +417,17 @@ impl Desktop<'_> {
         }
         if waiting {
             self.waiting(a);
+        }
+    }
+
+    /// The agent of the chat is working: the same dots as in the sidebar, just above the composer.
+    pub(super) fn working(&mut self, ui: &Ui, t: &Theme, turn: Id, r: Rect) {
+        let p = ui.painter();
+        let cy = r.center().y - 2.;
+        thinking_dots(ui, p, pos2(r.left() + 20., cy), 5., 1.6, 2.4, t.muted);
+        let stop = rect(r.right() - 66., cy - BTN_SM / 2., 66., BTN_SM);
+        if t.button(ui, stop, "Stop", None, ButtonStyle::Ghost) {
+            (self.send)(Command::Stop(turn));
         }
     }
 
@@ -840,13 +852,18 @@ impl Desktop<'_> {
                 self.v.tasks.insert(task.id);
             }
         }
-        icon(
-            &p,
-            if done { Icon::Check } else { Icon::Agents },
-            pos2(x + 15., y + 20.),
-            16.,
-            if done { t.green } else { t.muted },
-        );
+        let at = pos2(x + 15., y + 20.);
+        if task.status == "Running" {
+            thinking_dots(a.ui, &p, at, 5., 1.6, 2.4, t.muted);
+        } else {
+            icon(
+                &p,
+                if done { Icon::Check } else { Icon::Agents },
+                at,
+                16.,
+                if done { t.green } else { t.muted },
+            );
+        }
         let role_w = measure(&p, &task.role, 15., "M").min(130.);
         fit(&p, x + 41., y + 20., &task.role, 130., 15., "M", t.text);
         let status = domain::format_activity_line(&task.status);

@@ -84,7 +84,16 @@ pub(in crate::backend) fn system(c: &Connection) -> &str {
 pub(in crate::backend) fn own_format(kind: &str) -> bool {
     let known = "thread object search message.reply message.send message.react ticket.comment \
         ticket.transition ticket.assign change.diff change.comment change.approve";
-    !known.split(' ').any(|k| k == kind)
+    kind != RESOLVE && !known.split(' ').any(|k| k == kind)
+}
+
+/// Whether a draft for a thread resolves it. The other one reopens it.
+pub(super) fn resolves(body: &str) -> Result<bool, String> {
+    match body.trim() {
+        "resolve" => Ok(true),
+        "reopen" => Ok(false),
+        _ => Err("Put resolve or reopen in body.".into()),
+    }
 }
 
 /// How an agent names what `kind` goes to on this bridge.
@@ -93,6 +102,7 @@ pub(in crate::backend) fn example(c: &Connection, kind: &str) -> String {
         (Some(Source::GitLab), "object") => {
             "gitlab:mr:group/project!123 or gitlab:pipeline:group/project#456"
         }
+        (Some(Source::GitLab), RESOLVE) => "gitlab:note:group/project!123:456",
         (Some(Source::GitLab), _) => "gitlab:mr:group/project!123",
         (Some(Source::Jira), _) => "jira:issue:PAY-42",
         (Some(Source::Sentry), _) => "sentry:issue:4500123",
@@ -123,6 +133,9 @@ fn subject<'a>(kind: Option<&str>, v1: &'a Value) -> Result<&'a str, String> {
 }
 /// Whether `kind` has something to work with in this event.
 pub(in crate::backend) fn applies(kind: &str, e: &Event) -> bool {
+    if kind == RESOLVE {
+        return v1(e)["kind"] == COMMENTED && v1(e)["fields"]["resolved"].is_boolean();
+    }
     !v1(e).is_object() || subject(Some(kind), v1(e)).is_ok()
 }
 /// The event's v1 data with that item as its subject.
@@ -382,6 +395,14 @@ impl State {
                         .into(),
                 );
             }
+            RESOLVE => {
+                a.body = if resolves(&a.body)? {
+                    "resolve"
+                } else {
+                    "reopen"
+                }
+                .into();
+            }
             _ if a.body.trim().is_empty() => {
                 return Err(match kind {
                     "search" => "Put what to search for in body.",
@@ -453,12 +474,13 @@ impl State {
         Ok(a)
     }
 
-    /// The same for a comment that a Lead without tools proposes in its reply. It knows only
+    /// The same for what a Lead without tools proposes for a comment in its reply. It knows only
     /// events, and an answer to one of them belongs into its thread.
     pub(in crate::backend) fn aim_comment(&self, t: &Task, a: Action) -> Result<Action, String> {
         let c = self.event(a.event);
         let c = c.and_then(|e| self.connection(e.connection));
-        let Some(c) = c.filter(|c| c.wire.is_some() && a.kind == "change.comment") else {
+        let threads = matches!(a.kind.as_str(), "change.comment" | RESOLVE);
+        let Some(c) = c.filter(|c| c.wire.is_some() && threads) else {
             return Ok(a);
         };
         let call = json!({"event":a.event,"body":a.body,"depends_on":a.depends_on});
@@ -587,7 +609,8 @@ impl State {
                 Some(e) => a.event = e.id,
                 None => item(to),
             }
-            return Ok((kind == "change.comment").then_some(Named::Item(r)));
+            let threads = matches!(kind.as_str(), "change.comment" | RESOLVE);
+            return Ok(threads.then_some(Named::Item(r)));
         }
         if pipeline && kind != "object" {
             return Err(format!(
@@ -600,7 +623,7 @@ impl State {
     }
 
     /// Puts a comment under the one it answers: the one the agent names, or else the target
-    /// itself when `own` is set.
+    /// itself when `own` is set. A thread is resolved by any of its comments.
     fn comment(
         &self,
         c: &Connection,
@@ -608,13 +631,21 @@ impl State {
         answers: Option<Named>,
         own: bool,
     ) -> Result<(), String> {
-        if a.kind != "change.comment" {
-            return Ok(());
-        }
+        let resolve = match a.kind.as_str() {
+            "change.comment" => None,
+            RESOLVE => Some(resolves(&a.body)?),
+            _ => return Ok(()),
+        };
         let event = self.event(a.event).filter(|_| a.aim.item.is_none());
         let own = event.filter(|e| own && v1(e)["kind"] == COMMENTED);
         let Some(answers) = answers.or(own.map(|e| Named::Event(e.id))) else {
-            return Ok(());
+            return match resolve {
+                None => Ok(()),
+                Some(_) => Err(format!(
+                    "Name a review comment of the thread, by the number of its event or such as {}.",
+                    example(c, RESOLVE)
+                )),
+            };
         };
         let change = match (&a.aim.item, event) {
             (Some(item), _) => item.id.clone(),
@@ -659,13 +690,37 @@ impl State {
             };
             (e, r, &row["actor"])
         };
+        if let Some(resolve) = resolve {
+            match v1(e)["fields"]["resolved"].as_bool() {
+                None => {
+                    return Err("That comment isn't part of a thread that can be resolved.".into());
+                }
+                Some(resolved) if resolved == resolve => {
+                    let state = if resolved { "resolved" } else { "open" };
+                    return Err(format!(
+                        "That thread is already {state}. If this has changed, look it up with thread first."
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
         // The card shows that comment or its thread, and an edit of it has to reach the draft.
         a.event = e.id;
         a.aim.item = None;
-        let who = if actor["is_me"] == true {
-            "your comment".into()
+        let mine = actor["is_me"] == true;
+        let who = called(actor).filter(|_| !mine);
+        let what = if let Some(resolve) = resolve {
+            let verb = if resolve { "Resolve" } else { "Reopen" };
+            let whose = match who {
+                _ if mine => "your".into(),
+                Some(who) => format!("{who}’s"),
+                None => "a".into(),
+            };
+            format!("{verb} {whose} thread")
+        } else if mine {
+            "Reply to your comment".into()
         } else {
-            called(actor).unwrap_or_else(|| "a comment".into())
+            format!("Reply to {}", who.as_deref().unwrap_or("a comment"))
         };
         let on = self.heading(c.id, &change).map_or(String::new(), |(t, _)| {
             // “!118 Fix login” is named in full further down.
@@ -674,7 +729,7 @@ impl State {
         });
         a.aim.reply = Some(Reply {
             id,
-            title: format!("Reply to {who}{on}"),
+            title: format!("{what}{on}"),
         });
         Ok(())
     }
@@ -727,7 +782,7 @@ impl State {
         }
         let knows = |field| self.is_told(a, &(c.id, to.clone()), field);
         let ready = match (system(c), a.kind.as_str()) {
-            ("gitlab", "change.comment" | "change.approve") => knows(stale::COMMIT),
+            ("gitlab", "change.comment" | "change.approve" | RESOLVE) => knows(stale::COMMIT),
             ("jira" | "sentry", "ticket.comment" | "ticket.transition" | "ticket.assign") => {
                 knows(stale::STATUS)
             }
@@ -857,7 +912,7 @@ impl State {
             url = url.split('#').next().unwrap_or_default();
         }
         let check = match (&p.change, kind.split_once('.')) {
-            (Change::Action(_), Some(("change", _))) => text(&data["fields"]["head_sha"]),
+            (Change::Action(_), _) if stale::for_commit(kind) => text(&data["fields"]["head_sha"]),
             (Change::Action(_), Some(("ticket", _))) => text(&data["fields"]["status"]),
             _ => "",
         };

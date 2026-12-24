@@ -9,6 +9,7 @@ use armageddon_bridge::testing::{self, FakeClock, FakeDaemon, Lines, TOKEN};
 use armageddon_proto::{CheckResponse, Hello};
 use common::*;
 use gitlab_bridge::GitLabBridge;
+use gitlab_bridge::actions::RESOLVE;
 use serde_json::{Value, json};
 
 async fn post_check(base: &str, body: &Value) -> (u16, Option<String>, Value) {
@@ -46,7 +47,7 @@ async fn hello_declares_descriptions_and_gitlab_preconditions() {
         .unwrap();
     assert!(hello.check().is_empty(), "{:?}", hello.check());
 
-    for kind in ["change.comment", "change.approve"] {
+    for kind in ["change.comment", "change.approve", RESOLVE] {
         let decl = hello
             .action_kinds
             .iter()
@@ -94,7 +95,7 @@ async fn hello_declares_descriptions_and_gitlab_preconditions() {
             .iter()
             .map(|k| k.as_str())
             .collect::<Vec<_>>(),
-        ["change.comment", "change.approve"]
+        ["change.comment", "change.approve", RESOLVE]
     );
     assert_eq!(
         exists.params,
@@ -126,7 +127,7 @@ async fn hello_declares_descriptions_and_gitlab_preconditions() {
             .iter()
             .map(|k| k.as_str())
             .collect::<Vec<_>>(),
-        ["change.comment", "change.approve"]
+        ["change.comment", "change.approve", RESOLVE]
     );
     assert_eq!(
         head.params,

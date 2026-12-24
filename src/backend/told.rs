@@ -271,7 +271,7 @@ impl State {
             return None;
         };
         let drafted = drafted(p, p.target_event(), COMMIT)?;
-        let about = kind.starts_with("change.").then(|| self.writes_to(p))?;
+        let about = stale::for_commit(kind).then(|| self.writes_to(p))?;
         Some((about?, drafted))
     }
     /// A commit that is newer than the one a draft is for.
@@ -288,7 +288,7 @@ impl State {
         };
         let target = self.writes_to(p);
         let own = match kind.split_once('.') {
-            Some(("change", _)) => Some(COMMIT),
+            _ if stale::for_commit(kind) => Some(COMMIT),
             Some(("ticket", _)) => Some(STATUS),
             _ => None,
         };

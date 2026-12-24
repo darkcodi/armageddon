@@ -402,6 +402,20 @@ impl GitLab {
         self.post(&path, thread).await
     }
 
+    /// Resolves a thread, or reopens it. `discussion` is GitLab's own id for it.
+    pub async fn resolve(
+        &self,
+        project: u64,
+        iid: u64,
+        discussion: &str,
+        resolved: bool,
+    ) -> Result<(), Error> {
+        let path = format!("projects/{project}/merge_requests/{iid}/discussions/{discussion}");
+        let body = serde_json::json!({ "resolved": resolved });
+        let _: (IgnoredAny, _) = self.send(Method::PUT, &path, &[], Some(&body)).await?;
+        Ok(())
+    }
+
     /// GitLab approves only while the head is still `sha`, and answers 409 if not.
     pub async fn approve(&self, project: u64, iid: u64, sha: &str) -> Result<(), Error> {
         let path = format!("projects/{project}/merge_requests/{iid}/approve");

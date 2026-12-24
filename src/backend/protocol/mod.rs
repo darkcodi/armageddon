@@ -16,6 +16,7 @@ use armageddon_bridge::client::BridgeClient;
 use armageddon_proto as p;
 pub(super) use calls::{ready, request_id, trouble};
 use error::ApiError;
+use gitlab_bridge::actions::RESOLVE;
 use ingest::Push;
 #[cfg(test)]
 pub(super) use runner::PROVIDER_SERVICE;

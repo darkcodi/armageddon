@@ -386,10 +386,10 @@ fn account_label(s: &State, q: &Proposal) -> Option<String> {
     }
 }
 
-/// Renders the diff and/or parent comment context above the Draft editor while
-/// editing an inline comment or reply.
+/// Renders the diff and/or parent comment on their own: above the Draft editor of
+/// an inline comment or reply, and for a thread to resolve.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn render_edit_context(
+pub(super) fn render_context(
     p: &Painter,
     t: &Theme,
     x: f32,
@@ -1326,7 +1326,7 @@ mod tests {
         assert_eq!(parent.text, "Why open a fresh connection per retry?");
         assert_eq!(parent.position.as_ref().unwrap().line.get(), 40);
 
-        for dark in [false, true] {
+        let card = |q: &Proposal, dark: bool| {
             let ctx = Context::default();
             setup(&ctx);
             let t = Theme::new(dark);
@@ -1346,18 +1346,20 @@ mod tests {
                     send: &mut send,
                     reasons: BTreeMap::new(),
                 };
-                desktop.card(&mut page, &q);
+                desktop.card(&mut page, q);
             });
             out.textures_delta.clear();
 
-            let texts: Vec<String> = out
-                .shapes
+            out.shapes
                 .iter()
                 .filter_map(|cs| match &cs.shape {
                     Shape::Text(text) => Some(text.galley.text().to_owned()),
                     _ => None,
                 })
-                .collect();
+                .collect::<Vec<String>>()
+        };
+        for dark in [false, true] {
+            let texts = card(&q, dark);
             for want in [
                 "src/checkout/retry.rs",
                 "Line 40",
@@ -1377,6 +1379,37 @@ mod tests {
                 texts.iter().any(|s| s.contains("pool.connect(timeout)")),
                 "missing diff code line (dark={dark}): {texts:?}"
             );
+        }
+
+        // Case 2: The same thread is to be resolved. There is no text to show or edit.
+        let q = Proposal {
+            change: Change::Action(gitlab_bridge::actions::RESOLVE.into()),
+            reply: Some(domain::Reply {
+                id: "gitlab:note:acme/web!312:40718".into(),
+                title: "Resolve Dana Kim’s thread on Keep one connection per attempt".into(),
+            }),
+            body: "resolve".into(),
+            ..q
+        };
+        for dark in [false, true] {
+            let texts = card(&q, dark);
+            for want in [
+                "Resolve Dana Kim’s thread on Keep one connection per attempt",
+                "acme/web!312",
+                "src/checkout/retry.rs",
+                "Line 40",
+                "Why open a fresh connection per retry?",
+                "Reject",
+                "Approve",
+            ] {
+                assert!(
+                    texts.iter().any(|s| s == want),
+                    "missing {want:?} (dark={dark}): {texts:?}"
+                );
+            }
+            for odd in ["resolve", "replied", "Edit"] {
+                assert!(!texts.iter().any(|s| s == odd), "{odd:?} in {texts:?}");
+            }
         }
     }
 }

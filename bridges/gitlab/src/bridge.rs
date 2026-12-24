@@ -192,6 +192,27 @@ impl Bridge for GitLabBridge {
                 "Approve a GitLab merge request at its current head commit",
                 ACTION_PRECONDITIONS,
             )
+            .vendor_action_described(
+                actions::RESOLVE,
+                "Resolve a thread",
+                "Resolve or reopen the thread of a review comment on a GitLab merge request",
+                json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["comment", "resolved"],
+                    "properties": {
+                        "comment": {
+                            "type": "string",
+                            "description": "GitLab ref of any comment in the thread"
+                        },
+                        "resolved": {
+                            "type": "boolean",
+                            "description": "true to resolve the thread, false to reopen it"
+                        }
+                    }
+                }),
+                ACTION_PRECONDITIONS,
+            )
             .request_described(
                 "object",
                 "Read an MR or a pipeline",
@@ -222,7 +243,7 @@ impl Bridge for GitLabBridge {
             )
             .precondition_decl(
                 "gitlab.exists",
-                ["change.comment", "change.approve"],
+                ["change.comment", "change.approve", actions::RESOLVE],
                 Some(json!({
                     "type": "object",
                     "required": ["change", "exists"],
@@ -242,7 +263,7 @@ impl Bridge for GitLabBridge {
             )
             .precondition_decl(
                 "gitlab.head_sha",
-                ["change.comment", "change.approve"],
+                ["change.comment", "change.approve", actions::RESOLVE],
                 Some(json!({
                     "type": "object",
                     "required": ["change", "sha"],

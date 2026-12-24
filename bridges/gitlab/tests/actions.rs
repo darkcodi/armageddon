@@ -1,10 +1,11 @@
-//! Actions, through the SDK, against the fake GitLab: comments and approvals.
+//! Actions, through the SDK, against the fake GitLab: comments, approvals and threads.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod common;
 
 use common::*;
+use gitlab_bridge::actions::RESOLVE;
 use serde_json::{Value, json};
 
 fn key(n: u32) -> String {
@@ -327,6 +328,68 @@ async fn an_approval_names_the_head_it_was_checked_at() {
     assert_eq!(posts(&started).len(), 1);
 }
 
+fn thread_of(note: &str, resolved: bool) -> Value {
+    json!({"comment": format!("gitlab:note:pay/api!{note}"), "resolved": resolved})
+}
+
+#[tokio::test]
+async fn a_thread_is_resolved_and_reopened_once() {
+    let started = start().await;
+    let thread = "/api/v4/projects/3/merge_requests/118/discussions/d908";
+    let mut written = vec![];
+    for (n, resolved, state) in [(1, true, "resolved"), (3, false, "open")] {
+        let payload = thread_of("118:908", resolved);
+        let head = both_preconditions(HEAD_118);
+        let done = act(&started, n, RESOLVE, payload.clone(), head).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert_eq!(
+            done["receipt"],
+            json!({
+                "external_id": "908",
+                "ref": "gitlab:note:pay/api!118:908",
+                "url": "https://gitlab.example.com/pay/api/-/merge_requests/118#note_908"
+            })
+        );
+        written.push((thread.to_owned(), json!({"resolved": resolved})));
+        assert_eq!(posts(&started), written);
+
+        // Somebody else can have done it before the person approves.
+        let again = act(&started, n + 1, RESOLVE, payload, json!({})).await;
+        assert_eq!(again["status"], "failed", "{again}");
+        assert_eq!(again["error"]["code"], "conflict");
+        assert_eq!(again["error"]["retryable"], false);
+        let message = format!("the thread is already {state}");
+        assert_eq!(again["error"]["message"], message);
+        assert_eq!(posts(&started), written);
+    }
+}
+
+#[tokio::test]
+async fn a_thread_that_cannot_be_resolved_stays_as_it_is() {
+    let started = start().await;
+    // A comment outside any thread, one that is gone, and a push since the draft.
+    let plain = act(&started, 1, RESOLVE, thread_of("118:904", true), json!({})).await;
+    assert_eq!(plain["status"], "rejected", "{plain}");
+    assert_eq!(plain["error"]["field"], "payload.comment");
+    let gone = act(&started, 2, RESOLVE, thread_of("118:999", true), json!({})).await;
+    assert_eq!(gone["error"]["code"], "not_found", "{gone}");
+    let head = both_preconditions(HEAD_120);
+    let moved = act(&started, 3, RESOLVE, thread_of("118:908", true), head).await;
+    assert_eq!(moved["error"]["code"], "precondition_failed", "{moved}");
+    assert!(posts(&started).is_empty());
+
+    // Only its author and the project's developers may resolve a thread.
+    started.world.lock().unwrap().fail = Some(("/discussions/d908", 403));
+    let refused = act(&started, 4, RESOLVE, thread_of("118:908", true), json!({})).await;
+    assert_eq!(refused["status"], "failed", "{refused}");
+    assert_eq!(refused["error"]["retryable"], false);
+    let message = refused["error"]["message"].as_str().unwrap();
+    assert!(message.contains("the account may not"), "{message}");
+    started.world.lock().unwrap().fail = Some(("/discussions/d908", 502));
+    let lost = act(&started, 5, RESOLVE, thread_of("118:908", true), json!({})).await;
+    assert_eq!(lost["status"], "unknown", "{lost}");
+}
+
 #[tokio::test]
 async fn a_refused_write_fails_and_a_lost_answer_is_unknown() {
     let started = start().await;
@@ -370,6 +433,16 @@ async fn payloads_the_bridge_cannot_do_are_refused() {
                 "position": {"path": "src/client.rs", "line": 1, "side": "new"}
             }),
             "payload.position",
+        ),
+        (
+            RESOLVE,
+            json!({"comment": mr, "resolved": true}),
+            "payload.comment",
+        ),
+        (
+            RESOLVE,
+            json!({"comment": "gitlab:note:pay/api!118:908"}),
+            "payload.resolved",
         ),
     ];
     for (n, (kind, payload, path)) in (1..).zip(cases) {

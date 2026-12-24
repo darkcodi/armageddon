@@ -51,6 +51,11 @@ pub(super) const BASIS: [&str; 2] = ["head_sha", "status"];
 pub(super) const COMMIT: usize = 0;
 pub(super) const STATUS: usize = 1;
 
+// Whether an action is written to a merge request, for the commit that this has.
+pub(super) fn for_commit(kind: &str) -> bool {
+    kind.starts_with("change.") || kind == gitlab_bridge::actions::RESOLVE
+}
+
 pub(super) fn detail(data: &Delivery, field: usize) -> Option<&str> {
     let v1 = &data.target["v1"];
     // The status of a pipeline is its own, as for all of these. Only tickets have one that counts.

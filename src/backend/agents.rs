@@ -467,11 +467,15 @@ impl State {
                             a.kind.clone()
                         })
                     }) {
+                        let what = match a.kind.as_str() {
+                            "change.comment" => "A comment",
+                            _ => "An action",
+                        };
                         let a = if read { Ok(a) } else { self.aim_comment(t, a) };
                         match a {
                             Ok(a) => self.suggest_action(t.stream, a, read, force_review)?,
                             Err(why) => {
-                                let left = format!("A comment was left out. {why}");
+                                let left = format!("{what} was left out. {why}");
                                 self.message(t.stream, "System", left, vec![], None);
                             }
                         }

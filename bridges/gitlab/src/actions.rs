@@ -1,5 +1,6 @@
-//! Actions (SPEC §12, §15.2): a comment on an MR, and an approval. Each one is the person's
-//! approved write, done exactly as sent, once, after its preconditions hold.
+//! Actions (SPEC §12, §15.2, §15.4): a comment on an MR, an approval, and a thread to resolve or
+//! reopen. Each one is the person's approved write, done exactly as sent, once, after its
+//! preconditions hold.
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -11,12 +12,16 @@ use armageddon_proto::error::Problem;
 use armageddon_proto::ids::CommitSha;
 use armageddon_proto::payloads::{ChangeApprove, ChangeComment, Side, StandardPayload};
 use armageddon_proto::{ErrorCode, ErrorDetail, Link, OpaqueId, PreconditionName, Ref};
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::bridge::Session;
 use crate::client::{self, Project};
-use crate::model::{FileDiff, MergeRequest, Note, VersionDetail};
+use crate::model::{Discussion, FileDiff, MergeRequest, Note, VersionDetail};
 use crate::requests::Target;
+
+/// Resolves the thread of a comment, or reopens it.
+pub const RESOLVE: &str = "x.gitlab.resolve";
 
 const EXISTS: &str = "exists";
 const HEAD_SHA: &str = "change_head_sha";
@@ -24,8 +29,19 @@ const GITLAB_EXISTS: &str = "gitlab.exists";
 const GITLAB_HEAD_SHA: &str = "gitlab.head_sha";
 const MAX_RETRY_AFTER_SECS: u64 = 3600;
 
+/// The payload of [`RESOLVE`].
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Resolve {
+    comment: Ref,
+    resolved: bool,
+}
+
 /// Problems with a payload that its schema can't see: each at its path below `payload`.
 pub fn check(action: &ActionRequest) -> Vec<Problem> {
+    if action.kind.as_str() == RESOLVE {
+        return check_resolve(&action.payload);
+    }
     let Some(Ok(payload)) = action.standard_payload() else {
         return Vec::new();
     };
@@ -65,6 +81,19 @@ fn check_comment(comment: &ChangeComment) -> Vec<Problem> {
     problems
 }
 
+fn check_resolve(payload: &Value) -> Vec<Problem> {
+    let mut problems = Vec::new();
+    let comment = payload.get("comment").and_then(Value::as_str);
+    if !matches!(comment.and_then(Target::parse), Some(Target::Note { .. })) {
+        problems.push(Problem::new("comment", "not a GitLab comment ref"));
+    }
+    if !payload.get("resolved").is_some_and(Value::is_boolean) {
+        let message = "true resolves the thread, and false reopens it";
+        problems.push(Problem::new("resolved", message));
+    }
+    problems
+}
+
 fn mr_target(change: &Ref) -> Option<(&str, u64)> {
     match Target::parse(change.as_str()) {
         Some(Target::Mr { path, iid }) => Some((path, iid)),
@@ -78,18 +107,19 @@ fn not_an_mr() -> Problem {
 
 /// Performs one action. The SDK performs `test.echo`, and checked the kind and the payload.
 pub async fn act(session: &Session, action: &ActionRequest, ctx: &Ctx) -> Acted {
-    let payload = match action.standard_payload() {
-        Some(Ok(payload)) => payload,
+    let done = match action.standard_payload() {
+        Some(Ok(StandardPayload::ChangeComment(comment))) => {
+            self::comment(session, action, &comment).await
+        }
+        Some(Ok(StandardPayload::ChangeApprove(approve))) => {
+            self::approve(session, action, &approve).await
+        }
         Some(Err(e)) => return rejected(ErrorCode::InvalidPayload, e.to_string()),
-        None => return rejected(ErrorCode::UnknownKind, "not a kind of this bridge"),
-    };
-    let done = match payload {
-        StandardPayload::ChangeComment(comment) => self::comment(session, action, &comment).await,
-        StandardPayload::ChangeApprove(approve) => self::approve(session, action, &approve).await,
-        _ => Err(stop(rejected(
-            ErrorCode::UnknownKind,
-            "not a kind of this bridge",
-        ))),
+        None if action.kind.as_str() == RESOLVE => match Resolve::deserialize(&action.payload) {
+            Ok(resolve) => self::resolve(session, action, &resolve).await,
+            Err(e) => return rejected(ErrorCode::InvalidPayload, e.to_string()),
+        },
+        _ => return rejected(ErrorCode::UnknownKind, "not a kind of this bridge"),
     };
     done.unwrap_or_else(|stopped| {
         let (acted, reconfigure) = *stopped;
@@ -549,8 +579,8 @@ async fn comment(
                 "not a GitLab comment ref",
             )));
         };
-        let discussion = thread_of(session, &mr, id).await?;
-        gitlab.reply(mr.project_id, iid, &discussion, text).await
+        let thread = thread_of(session, &mr, id).await?;
+        gitlab.reply(mr.project_id, iid, &thread.id, text).await
     } else if let Some(position) = &comment.position {
         let line = position.line.get();
         let thread = inline_thread(
@@ -582,8 +612,46 @@ async fn comment(
     Ok(Acted::succeeded(note_receipt(&mr, path, &note)))
 }
 
-/// GitLab's id of the thread that holds the note.
-async fn thread_of(session: &Session, mr: &MergeRequest, note: u64) -> Result<String, Stop> {
+async fn resolve(
+    session: &Session,
+    action: &ActionRequest,
+    resolve: &Resolve,
+) -> Result<Acted, Stop> {
+    let Some(Target::Note { path, iid, id }) = Target::parse(resolve.comment.as_str()) else {
+        return Err(stop(rejected(
+            ErrorCode::InvalidPayload,
+            "not a GitLab comment ref",
+        )));
+    };
+    let mr = checked_mr(session, action, path, iid).await?;
+    let thread = thread_of(session, &mr, id).await?;
+    if !thread.notes.iter().any(|n| n.resolvable) {
+        let message = "GitLab can't resolve this comment: it isn't part of a thread";
+        return Err(stop(Acted::Rejected(
+            ErrorDetail::new(ErrorCode::InvalidPayload, message).with_field("payload.comment"),
+        )));
+    }
+    // A thread is resolved once nothing in it is open.
+    let resolved = thread.notes.iter().all(|n| n.resolved || !n.resolvable);
+    if resolved == resolve.resolved {
+        let state = if resolved { "resolved" } else { "open" };
+        let message = format!("the thread is already {state}");
+        return Err(stop(Acted::Failed(
+            ErrorDetail::new(ErrorCode::Conflict, message).with_retryable(false),
+        )));
+    }
+    session
+        .gitlab
+        .resolve(mr.project_id, iid, &thread.id, resolve.resolved)
+        .await
+        .map_err(write_failed)?;
+    let note = thread.notes.iter().find(|n| n.id == id);
+    let receipt = note.map(|note| note_receipt(&mr, path, note));
+    Ok(Acted::succeeded(receipt.unwrap_or_default()))
+}
+
+/// The thread that holds the note. Its id is safe in an API path.
+async fn thread_of(session: &Session, mr: &MergeRequest, note: u64) -> Result<Discussion, Stop> {
     let discussions = session
         .gitlab
         .discussions(mr.project_id, mr.iid)
@@ -594,15 +662,15 @@ async fn thread_of(session: &Session, mr: &MergeRequest, note: u64) -> Result<St
         .into_iter()
         .find(|d| d.notes.iter().any(|n| n.id == note));
     match found {
-        // The id goes into an API path: GitLab's ids are hex.
-        Some(d) if !d.id.is_empty() && d.id.bytes().all(|b| b.is_ascii_alphanumeric()) => Ok(d.id),
+        // GitLab's ids are hex.
+        Some(d) if !d.id.is_empty() && d.id.bytes().all(|b| b.is_ascii_alphanumeric()) => Ok(d),
         Some(_) => Err(stop(Acted::failed(
             ErrorCode::UpstreamError,
             "GitLab gave the thread an id the bridge can't use",
         ))),
         None => Err(stop(Acted::failed(
             ErrorCode::NotFound,
-            "the comment to reply to is gone",
+            "the comment is gone",
         ))),
     }
 }

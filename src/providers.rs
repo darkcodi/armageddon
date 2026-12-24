@@ -12,7 +12,7 @@ pub fn capabilities(source: Source) -> (Vec<String>, Vec<String>) {
     let tickets = &["ticket.comment", "ticket.transition", "ticket.assign"];
     let (actions, reads): (&[&str], &[&str]) = match source {
         Source::GitLab => (
-            &["change.comment", "change.approve"],
+            &["change.comment", "change.approve", "x.gitlab.resolve"],
             &["object", "thread", "change.diff", "pipeline", "search"],
         ),
         Source::Slack => (

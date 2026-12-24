@@ -263,6 +263,10 @@ fn parameters(row: &Proposal, kind: &str, event: &Value) -> Result<Value, String
         },
         "change.approve" if matches!(body, "approve" | "") => json!({"change":subject}),
         "change.approve" => return Err("Use approve as the entire draft".into()),
+        RESOLVE => {
+            let comment = &row.reply.as_ref().ok_or("Missing comment")?.id;
+            json!({"comment":comment,"resolved":target::resolves(body)?})
+        }
         _ => serde_json::from_str(body)
             .map_err(|_| "Enter the declared JSON object for this operation")?,
     })

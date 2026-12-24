@@ -1,11 +1,13 @@
 use super::*;
 use crate::discovery::Purpose;
+use gitlab_bridge::actions::RESOLVE;
 use std::borrow::Cow;
 
 pub(super) fn operation(kind: &str) -> &str {
     match kind {
         "change.comment" => "Comment on a merge request",
         "change.approve" => "Approve a merge request",
+        RESOLVE => "Resolve or reopen a thread",
         "ticket.comment" => "Comment on an issue",
         "ticket.transition" => "Change issue status",
         "ticket.assign" => "Assign an issue",
@@ -633,9 +635,11 @@ impl Desktop<'_> {
             }
         }
         let comment_draft = comment::parse_comment(q);
-        let reply_ctx = comment_draft
-            .as_ref()
-            .and_then(|_| comment::find_reply_context(self.s, q));
+        // The title says what happens to the thread, and there is nothing to write.
+        let resolves = matches!(&q.change, Change::Action(k) if k == RESOLVE);
+        let reply_ctx = (comment_draft.is_some() || resolves)
+            .then(|| comment::find_reply_context(self.s, q))
+            .flatten();
         let comment_pos = comment_draft
             .as_ref()
             .and_then(|d| d.position.as_ref())
@@ -645,7 +649,7 @@ impl Desktop<'_> {
         let editing = self.v.edits.get_mut(&q.id);
         if let Some(edit) = editing {
             if comment_pos.is_some() || reply_ctx.as_ref().is_some_and(|r| !r.text.is_empty()) {
-                b.y = comment::render_edit_context(
+                b.y = comment::render_context(
                     &p,
                     t,
                     left,
@@ -714,6 +718,17 @@ impl Desktop<'_> {
                         left,
                         b.y,
                         width,
+                    ) + 15.;
+                } else if resolves && reply_ctx.is_some() {
+                    b.y = comment::render_context(
+                        &p,
+                        t,
+                        left,
+                        b.y,
+                        width,
+                        comment_pos,
+                        comment_excerpt.as_ref(),
+                        reply_ctx.as_ref(),
                     ) + 15.;
                 } else if let Some(sctx) = &slack_ctx {
                     b.y = slack::render_slack(&p, t, sctx, &q.body, left, b.y, width) + 15.;
@@ -789,9 +804,9 @@ impl Desktop<'_> {
                             | Change::Rename(_)
                             | Change::Group(_)
                             | Change::Guideline(_)
-                    ) && b
-                        .action_at(left - 10., "Edit", Some(Icon::Edit), ButtonStyle::Secondary)
-                        .0
+                    ) && !resolves
+                        && b.action_at(left - 10., "Edit", Some(Icon::Edit), ButtonStyle::Secondary)
+                            .0
                     {
                         self.v.edits.insert(
                             q.id,
@@ -826,6 +841,7 @@ impl Desktop<'_> {
                         (self.send)(decide(true));
                     }
                     if matches!(q.change, Change::Action(_))
+                        && !resolves
                         && b.action_at(left - 10., "Edit", Some(Icon::Edit), ButtonStyle::Secondary)
                             .0
                     {

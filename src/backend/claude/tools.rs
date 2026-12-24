@@ -6,6 +6,7 @@ use agent::mcp::{
     dynamic::{BRIDGE_PROPOSE_PREFIX, BRIDGE_READ_PREFIX, clean_text, make_tool_name},
 };
 use armageddon_proto::local_api::proposals::MAX_WHY_NOW_CHARS;
+use gitlab_bridge::actions::RESOLVE;
 
 /// What the schemas of the bridges' own kinds may take in one turn.
 const SCHEMA_BYTES: usize = 64 * 1024;
@@ -112,10 +113,16 @@ fn arguments(c: &Connection, kind: &str, read: bool, schema: Option<&Value>) -> 
         fields["event"] =
             json!({"type":"integer","description":"The number of an event it is about, if any."});
     } else if kind != "search" {
-        fields["event"] =
-            json!({"type":"integer","description":"The target, by the number of any event."});
+        let (event, item) = match kind {
+            RESOLVE => (
+                "Any comment of the thread, by the number of its event.",
+                "Or the comment",
+            ),
+            _ => ("The target, by the number of any event.", "Or the target"),
+        };
+        fields["event"] = json!({"type":"integer","description":event});
         fields["item"] = json!({"type":"string","description":
-            format!("Or the target by its reference, such as {}.", protocol::example(c, kind))});
+            format!("{item} by its reference, such as {}.", protocol::example(c, kind))});
     }
     let text = |about: &str| json!({"type":"string","description":about});
     let body = match kind {
@@ -127,6 +134,7 @@ fn arguments(c: &Connection, kind: &str, read: bool, schema: Option<&Value>) -> 
             "me, or the reference of a user, such as {}:user:ID.",
             protocol::system(c)
         ))),
+        RESOLVE => Some(json!({"type":"string","enum":["resolve","reopen"]})),
         "change.comment" => Some(json!({"type":["string","object"],"description":
             "The exact text. For a new comment on a line of the diff: {\"text\":…,\"position\":{\"path\":…,\"line\":…,\"side\":\"new\" or \"old\"}}."})),
         _ if own_format => Some(schema.cloned().unwrap_or_else(

@@ -408,6 +408,153 @@ note("draft", draft({gl}, "change.comment", item="gitlab:mr:pay/api!120", in_rep
     );
 }
 
+/// Every write to a thread itself, and what it says.
+fn threads(lab: &Lab) -> Vec<(String, bool)> {
+    let world = lab.world.lock().unwrap();
+    let rows = world.posts.iter().map(|(path, body)| {
+        let path = path.trim_start_matches("projects/3/merge_requests/");
+        (path.to_owned(), body["resolved"].as_bool().unwrap())
+    });
+    rows.collect()
+}
+
+/// A thread can be named by any of its comments, and the card says whose it is.
+#[test]
+fn a_thread_is_resolved_by_any_of_its_comments() {
+    if !child("replies::a_thread_is_resolved_by_any_of_its_comments") {
+        return;
+    }
+    let mut lab = lab();
+    let (gl, mr) = (lab.gitlab, lab.link(MR));
+    let (dana, sam) = (
+        lab.link("gitlab:note:pay/api!118:902"),
+        lab.link("gitlab:note:pay/api!120:950"),
+    );
+    lab.permit_lookups(Policy::Always);
+    lab.plan(&format!(
+        r##"
+def say(**k): note("draft", draft({gl}, "x.gitlab.resolve", **k))
+if not first: return
+if data["task"] == "Look": return note("look", read({gl}, "thread", item="{MR}"))
+if data["task"] == "Resolve":
+    say(event={dana}, body="resolve")
+    say(item="gitlab:note:pay/api!120:870", body="resolve")
+if data["task"] == "Reopen": say(item="gitlab:note:pay/api!118:902", body="reopen")
+if data["task"] == "Wrong":
+    say(event={mr}, body="resolve")
+    say(item="{MR}", body="resolve")
+    say(event={dana}, body="done")
+    say(event={dana})
+    say(event={dana}, body="reopen")
+    say(item="gitlab:note:pay/api!118:99999", body="resolve")
+"##
+    ));
+    lab.say("Wrong");
+    assert_eq!(lab.settle(|_| Some(true)), []);
+    let refused = lab.notes("draft");
+    let whys = [
+        "Name a review comment of the thread",
+        "Name a review comment of the thread",
+        "Put resolve or reopen in body",
+        "Put resolve or reopen in body",
+        "That thread is already open",
+        "Armageddon doesn't know the comment",
+    ];
+    assert_eq!(refused.len(), whys.len());
+    for (why, says) in refused.iter().zip(whys) {
+        assert!(why.starts_with("refused: ") && why.contains(says), "{why}");
+    }
+    assert_eq!(threads(&lab), []);
+
+    // Nothing is written until the person approves.
+    lab.say("Resolve");
+    let cards = lab.settle(|_| None);
+    let titles: Vec<_> = cards
+        .iter()
+        .map(|p| p.reply.as_ref().unwrap().title.as_str())
+        .collect();
+    let on_sams = "Resolve Dana Kim’s thread on Retry budget for the payment client";
+    let on_yours = "Resolve Dana Kim’s thread on Fix login";
+    assert_eq!(titles, [on_sams, on_yours], "{:?}", lab.notes("draft"));
+    let url = "https://gitlab.example.com/pay/api/-/merge_requests";
+    let place = |iid, note| {
+        [
+            format!("{url}/{iid}#note_{note}"),
+            format!("gitlab:note:pay/api!{iid}:{note}"),
+        ]
+    };
+    assert_eq!(places(&cards), [place(118, 902), place(120, 870)]);
+    let shown: Vec<_> = cards.iter().map(|p| p.events.clone()).collect();
+    assert_eq!(shown, [[dana], [sam]]);
+    assert_eq!(threads(&lab), []);
+    for p in &cards {
+        assert!(p.target.contains(SHA), "{}", p.target);
+        lab.decide(p, true);
+    }
+    lab.settle(|_| None);
+    let (first, second) = ("118/discussions/d902", "120/discussions/d870");
+    let mut written = vec![(first.to_owned(), true), (second.to_owned(), true)];
+    assert_eq!(threads(&lab), written);
+
+    // A lookup brings the new state, and then the thread can be reopened.
+    lab.say("Look");
+    lab.settle(|_| None);
+    lab.say("Reopen");
+    let cards = lab.settle(|_| Some(true));
+    assert_eq!(cards.len(), 1, "{}", lab.last("draft"));
+    let title = &cards[0].reply.as_ref().unwrap().title;
+    assert!(title.starts_with("Reopen Dana Kim’s thread on"), "{title}");
+    written.push((first.into(), false));
+    assert_eq!(threads(&lab), written);
+}
+
+/// Whether a thread is settled depends on the code that its agent has seen.
+#[test]
+fn a_new_commit_outdates_a_thread_to_resolve() {
+    if !child("replies::a_new_commit_outdates_a_thread_to_resolve") {
+        return;
+    }
+    let mut lab = lab();
+    let (gl, dana) = (lab.gitlab, lab.link("gitlab:note:pay/api!118:902"));
+    lab.plan(&format!(
+        r##"
+if data["task"] == "Resolve": note("draft", draft({gl}, "x.gitlab.resolve", event={dana}, body="resolve"))
+"##
+    ));
+    lab.say("Resolve");
+    let cards = lab.settle(|_| None);
+    assert_eq!(cards.len(), 1, "{}", lab.last("draft"));
+    assert_eq!(cards[0].status, Status::Pending);
+    let more = json!({"title":"New commits","fields":{"head_sha":"b".repeat(40)}});
+    let push = occurrence("gitlab:version:pay/api!118:13", "change.updated", MR, more);
+    lab.push(gl, vec![push]);
+    let p = lab.app.state.proposal(cards[0].id).unwrap();
+    assert_eq!(p.status, Status::Superseded);
+    assert!(p.note.contains("new commits"), "{}", p.note);
+    assert_eq!(threads(&lab), []);
+}
+
+/// A comment outside any thread has nothing to resolve. You never see a card for it.
+#[test]
+fn a_comment_without_a_thread_cannot_be_resolved() {
+    if !child("replies::a_comment_without_a_thread_cannot_be_resolved") {
+        return;
+    }
+    let mut w = World::review();
+    for n in w.notes.values_mut().flatten() {
+        n["resolvable"] = json!(false);
+    }
+    let mut lab = Lab::new(w);
+    let (gl, dana) = (lab.gitlab, lab.link("gitlab:note:pay/api!118:902"));
+    lab.plan(&format!(
+        r##"note("draft", draft({gl}, "x.gitlab.resolve", event={dana}, body="resolve"))"##
+    ));
+    lab.say("Resolve");
+    assert_eq!(lab.settle(|_| None), []);
+    let why = lab.last("draft");
+    assert!(why.contains("isn't part of a thread"), "{why}");
+}
+
 /// A Lead that works on selected files has no tools. What it answers goes to the same place.
 #[test]
 fn an_answer_without_tools_lands_in_the_thread_too() {
@@ -464,6 +611,60 @@ fn an_answer_without_tools_lands_in_the_thread_too() {
         }
     }
     assert_eq!(posts(&lab).len(), 2);
+}
+
+/// It is offered this only for a comment in a thread, and does it like a Lead with tools.
+#[test]
+fn a_thread_is_resolved_without_tools_too() {
+    if !child("replies::a_thread_is_resolved_without_tools_too") {
+        return;
+    }
+    let mut lab = lab();
+    let (stream, mr) = (lab.stream, lab.link(MR));
+    let dana = lab.link("gitlab:note:pay/api!118:902");
+    for body in ["resolve", "done"] {
+        assert!(lab.app.change(|s| {
+            let t = s.queue(stream, "Lead", "Resolve".into(), vec![mr, dana]);
+            let t = t.clone();
+            let input = s.input(&t);
+            let offers = |id| {
+                input.capabilities[&id]
+                    .iter()
+                    .any(|k| k == "x.gitlab.resolve")
+            };
+            assert!(offers(dana) && !offers(mr), "{:?}", input.capabilities);
+            let action = Action {
+                event: dana,
+                kind: "x.gitlab.resolve".into(),
+                body: body.into(),
+                ..Default::default()
+            };
+            let turn = agents::Turn {
+                output: AgentOutput {
+                    actions: vec![action],
+                    told: input.told,
+                    text: "Done".into(),
+                    ..Default::default()
+                },
+                patch: None,
+                allowed: input.capabilities,
+            };
+            s.complete(t.id, Ok(turn));
+            Ok(())
+        }));
+    }
+    let s = &lab.app.state;
+    let last = &s.messages.last().unwrap().text;
+    assert!(
+        last.starts_with("An action was left out. Put resolve"),
+        "{last}"
+    );
+    let [card] = &s.proposals.clone()[..] else {
+        panic!("{:?}", s.proposals);
+    };
+    lab.decide(card, true);
+    lab.settle(|_| None);
+    assert_eq!(threads(&lab), [("118/discussions/d902".to_owned(), true)]);
 }
 
 /// You took this comment out of the workstream. Another one of the same merge request is still in

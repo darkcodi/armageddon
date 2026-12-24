@@ -431,6 +431,26 @@ impl Describe {
         self
     }
 
+    /// A vendor action kind (`x.<system>.<name>`), with a short description for agents and the
+    /// UI, and its payload's schema (SPEC §15.4).
+    pub fn vendor_action_described<S: Into<String>>(
+        mut self,
+        kind: impl Into<String>,
+        label: impl Into<String>,
+        description: impl Into<String>,
+        payload_schema: Value,
+        preconditions: impl IntoIterator<Item = S>,
+    ) -> Self {
+        self.actions.push(DeclaredAction {
+            kind: kind.into(),
+            label: label.into(),
+            description: Some(description.into()),
+            payload_schema: Some(payload_schema),
+            preconditions: preconditions.into_iter().map(Into::into).collect(),
+        });
+        self
+    }
+
     /// A standard request kind it answers (SPEC §13.4). `scan`, `history` and `test.ping` are
     /// the SDK's: the first two are declared once a scope has an interval.
     pub fn request(mut self, kind: impl Into<String>) -> Self {

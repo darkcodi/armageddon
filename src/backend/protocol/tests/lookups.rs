@@ -31,6 +31,7 @@ for name in sorted(tools):
     args = dict(event={event})
     if name.endswith("search"): args["body"] = "retry"
     if name.endswith("comment"): args["body"] = "Looks good"
+    if name.endswith("resolve"): args["body"] = "resolve"
     if name.startswith("bridge_read"): note(name, call(name, params=args, why="To answer"))
     else: note(name, call(name, payload=args, why_now="Asked"))
 "##
@@ -57,6 +58,7 @@ for name in sorted(tools):
             [
                 format!("bridge_propose__connection_{id}__change_approve"),
                 format!("bridge_propose__connection_{id}__change_comment"),
+                format!("bridge_propose__connection_{id}__x_gitlab_resolve"),
                 format!("bridge_read__connection_{id}__change_diff"),
                 format!("bridge_read__connection_{id}__object"),
                 format!("bridge_read__connection_{id}__search"),
@@ -64,18 +66,18 @@ for name in sorted(tools):
             ]
         );
         // One card for each lookup and draft, and none for the tool itself.
-        assert_eq!(cards.len(), 6, "{role}: {cards:#?}");
+        assert_eq!(cards.len(), 7, "{role}: {cards:#?}");
         assert_eq!(cards.iter().filter(|p| is_lookup(p)).count(), 4);
         let sent = |p: &&Proposal| p.status == Status::Sent;
-        assert_eq!(lab.app.state.proposals.iter().filter(sent).count(), 6);
+        assert_eq!(lab.app.state.proposals.iter().filter(sent).count(), 7);
         drop(lab);
         let (_lab, offered, cards) = run(role, capability, Policy::Always);
-        assert_eq!(offered.len(), 6);
-        assert_eq!(cards.len(), 2, "{role}: {cards:#?}");
+        assert_eq!(offered.len(), 7);
+        assert_eq!(cards.len(), 3, "{role}: {cards:#?}");
         assert!(!cards.iter().any(is_lookup));
         let (_lab, offered, cards) = run(role, capability, Policy::Never);
-        assert_eq!(offered.len(), 2);
-        assert_eq!(cards.len(), 2, "{role}: {cards:#?}");
+        assert_eq!(offered.len(), 3);
+        assert_eq!(cards.len(), 3, "{role}: {cards:#?}");
     }
 }
 

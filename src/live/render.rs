@@ -193,6 +193,7 @@ pub fn generate(only: &str) -> Result<(), Box<dyn std::error::Error>> {
             ("guideline-scope-edit", Review(state.next + 1)),
             ("reply-unlinked", Review(state.next + 1)),
             ("mr-comment", Review(state.next + 1)),
+            ("mr-resolve", Review(state.next + 1)),
             ("slack-reply", Review(state.next + 1)),
             ("slack-react", Review(state.next + 1)),
             ("permission", Review(state.next + 1)),
@@ -430,7 +431,7 @@ pub fn generate(only: &str) -> Result<(), Box<dyn std::error::Error>> {
                     _ => Tab::Coverage,
                 };
             }
-            if name == "reply-unlinked"
+            if matches!(name, "reply-unlinked" | "mr-resolve")
                 && let Bridge(gitlab) = connection(Source::GitLab)?
             {
                 let c = state
@@ -504,13 +505,24 @@ pub fn generate(only: &str) -> Result<(), Box<dyn std::error::Error>> {
                     ..Default::default()
                 };
                 let cause = state.events.iter().find(|e| e.links.contains(&checkout));
+                let (kind, reply, body) = if name == "mr-resolve" {
+                    let reply = "Resolve Dana Kim’s thread on Keep one connection per attempt";
+                    (gitlab_bridge::actions::RESOLVE, reply, "resolve")
+                } else {
+                    let reply = "Reply to Dana Kim on Keep one connection per attempt";
+                    (
+                        "change.comment",
+                        reply,
+                        "Yes, on purpose. Two attempts that share a connection also share its timeout, which is what caused the errors at checkout.",
+                    )
+                };
                 preview.proposals.push(Proposal {
                     id: state.next + 1,
                     stream: checkout,
-                    change: Change::Action("change.comment".into()),
+                    change: Change::Action(kind.into()),
                     reply: Some(domain::Reply {
                         id: note.into(),
-                        title: "Reply to Dana Kim on Keep one connection per attempt".into(),
+                        title: reply.into(),
                     }),
                     target: format!(
                         "{} · {} · {}\n{title}\n{}/web/-/merge_requests/312#note_40718\n{note}\n{sha}",
@@ -519,7 +531,7 @@ pub fn generate(only: &str) -> Result<(), Box<dyn std::error::Error>> {
                     payload: serde_json::json!({
                         "binding": { "basis": { (state.next + 2).to_string(): { "head_sha": sha } } }
                     }),
-                    body: "Yes, on purpose. Two attempts that share a connection also share its timeout, which is what caused the errors at checkout.".into(),
+                    body: body.into(),
                     note: "Not linked to this workstream.".into(),
                     events: [Some(&comment), cause].into_iter().flatten().map(|e| e.id).collect(),
                     ..Default::default()

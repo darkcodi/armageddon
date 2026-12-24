@@ -12,7 +12,7 @@ const CACHE_SIZE: usize = 16;
 
 impl State {
     pub(crate) fn review_target(&self, q: &Proposal) -> Option<ReviewTarget> {
-        if !matches!(&q.change, Change::Action(k) if k == "change.comment") {
+        if !matches!(&q.change, Change::Action(k) if k == "change.comment" || k == RESOLVE) {
             return None;
         }
         let (bridge, subject) = self.place(q)?;

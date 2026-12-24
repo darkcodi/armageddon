@@ -156,7 +156,7 @@ pub(super) fn message(number: u32, text: &str) -> Value {
 #[derive(Default)]
 pub(super) struct World {
     mrs: BTreeMap<u64, Value>,
-    notes: BTreeMap<u64, Vec<Value>>,
+    pub notes: BTreeMap<u64, Vec<Value>>,
     pipelines: BTreeMap<u64, Value>,
     /// The only one that it lets in. Without it, any is good.
     pub token: Option<String>,
@@ -200,7 +200,8 @@ impl World {
     /// A comment in the thread that the comment `to` started.
     pub fn reply(&mut self, iid: u64, id: u64, to: u64, by: u64, seconds: i64, body: &str) {
         self.notes.entry(iid).or_default().push(
-            json!({"id":id,"thread":to,"body":body,"author":person(by),"created_at":ago(seconds),"system":false}),
+            json!({"id":id,"thread":to,"body":body,"author":person(by),"created_at":ago(seconds),
+                "system":false,"resolvable":true,"resolved":false}),
         );
         if let Some(mr) = self.mrs.get_mut(&iid)
             && mr["updated_at"].as_str() < Some(ago(seconds).as_str())
@@ -247,6 +248,22 @@ impl World {
                     json!({"id":id,"body":body["body"],"author":person(42),"created_at":ago(0),"system":false}),
                 )
             };
+        }
+        if method == "PUT" {
+            let body: Value = serde_json::from_str(body).unwrap_or_default();
+            self.posts.push((path.into(), body.clone()));
+            let mut parts = path.split('/').skip(3);
+            let iid = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+            let thread = parts.nth(1).and_then(|s| s.strip_prefix('d')?.parse().ok());
+            for n in self.notes.get_mut(&iid).into_iter().flatten() {
+                if n["thread"].as_u64() == thread {
+                    n["resolved"] = body["resolved"].clone();
+                }
+            }
+            return (
+                200,
+                json!({"id":format!("d{}", thread.unwrap_or(0)),"notes":[]}),
+            );
         }
         self.reads.push(format!("{path}?{query}"));
         if let Some((part, status)) = &self.refuses

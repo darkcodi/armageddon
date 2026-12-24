@@ -32,6 +32,8 @@ pub struct World {
     pub truncate_versions: bool,
     /// Where the remark 908 is, instead of line 118.
     pub position: Option<Value>,
+    /// Whether the thread of the remark 908 is resolved.
+    pub resolved: bool,
 }
 
 pub type Shared = Arc<Mutex<World>>;
@@ -236,10 +238,10 @@ pub async fn serve(
 ) -> (StatusCode, HeaderMap, String) {
     let path = uri.path().to_owned();
     let query = uri.query().unwrap_or_default().to_owned();
-    let (fail, retry_after, truncate_versions, position) = {
+    let (fail, retry_after, truncate_versions, position, resolved) = {
         let mut world = world.lock().unwrap();
         world.calls.push(format!("{method} {path}?{query}"));
-        if method == Method::POST {
+        if method == Method::POST || method == Method::PUT {
             let body = serde_json::from_str(&body).unwrap_or(Value::Null);
             world.posts.push((path.clone(), body));
         }
@@ -248,6 +250,7 @@ pub async fn serve(
             world.retry_after,
             world.truncate_versions,
             world.position.clone(),
+            world.resolved,
         )
     };
     let mut headers = HeaderMap::new();
@@ -292,8 +295,21 @@ pub async fn serve(
             None => (StatusCode::NOT_FOUND, headers, "{}".into()),
         };
     }
+    if method == Method::PUT {
+        let body: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+        let thread = "/api/v4/projects/3/merge_requests/118/discussions/d908";
+        let (true, Some(resolved)) = (path == thread, body["resolved"].as_bool()) else {
+            return (StatusCode::NOT_FOUND, headers, "{}".into());
+        };
+        world.lock().unwrap().resolved = resolved;
+        let answer = json!({"id": "d908", "notes": []});
+        return (StatusCode::OK, headers, answer.to_string());
+    }
     match answer(&path, &query) {
         Some((mut body, next)) => {
+            if body[3]["id"] == "d908" {
+                body[3]["notes"][0]["resolved"] = json!(resolved);
+            }
             if let Some(position) = position
                 && body[3]["id"] == "d908"
             {

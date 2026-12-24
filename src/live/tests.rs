@@ -20,6 +20,7 @@ mod questions;
 mod resize;
 mod selection;
 mod shape;
+mod sidebar;
 mod start;
 mod targets;
 mod unread;

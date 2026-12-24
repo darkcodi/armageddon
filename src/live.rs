@@ -1272,7 +1272,9 @@ impl Desktop<'_> {
         let area = rect(0., 252., w, height.min(floor - 252.).max(1.));
         let mut list = ui.new_child(UiBuilder::new().max_rect(area).id_salt(heading));
         list.set_clip_rect(area);
-        ScrollArea::vertical().show(&mut list, |ui| {
+        // The rows are only painted, so it would shrink to no width and miss the wheel.
+        let scroll = ScrollArea::vertical().auto_shrink(false);
+        scroll.show(&mut list, |ui| {
             let mut cy = ui.max_rect().top() + 21.;
             ui.set_min_height(height);
             if let Some(active) = section {

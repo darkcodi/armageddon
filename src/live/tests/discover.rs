@@ -434,3 +434,34 @@ fn a_notice_from_before_is_no_refusal_of_a_search() {
     press(&mut h);
     assert_eq!(told(&h), ["FindWork [8, 9] 14"]);
 }
+
+#[test]
+fn the_wheel_scrolls_many_accounts_to_the_last_and_back() {
+    // From one edge of the list to the other.
+    for dx in [-245., 0., 245.] {
+        let mut s = accounts();
+        for n in 0..10 {
+            let mut c = s.connections[0].clone();
+            (c.id, c.name) = (100 + n, format!("Account {n}"));
+            s.connections.push(c);
+        }
+        let mut h = open(s);
+        h.size = vec2(960., 650.);
+        let title = composer::field(&mut h, "What have you been working on?").text;
+        let first = composer::field(&mut h, "GitLab");
+        first.assert_all_shows();
+        let last = composer::field(&mut h, "Account 9");
+        assert!(last.text.top() > last.clip.bottom(), "{}", last.text);
+
+        let at = pos2(title.center().x + dx, first.text.center().y);
+        h.wheel(at, -5000.);
+        let last = composer::field(&mut h, "Account 9");
+        last.assert_all_shows();
+        assert!(h.live.discover.without.is_empty());
+        h.click(last.text.center());
+        assert!(h.live.discover.without.iter().eq([&109]));
+
+        h.wheel(at, 5000.);
+        assert_eq!(composer::field(&mut h, "GitLab").text, first.text);
+    }
+}

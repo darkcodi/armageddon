@@ -2,21 +2,22 @@
 use super::*;
 
 /// Where the text of the message is, and what part of the window shows it.
-struct Field {
-    text: Rect,
-    clip: Rect,
+pub(super) struct Field {
+    pub(super) text: Rect,
+    pub(super) clip: Rect,
     rows: usize,
 }
 
 impl Field {
-    fn assert_all_shows(&self) {
+    pub(super) fn assert_all_shows(&self) {
         let (text, clip) = (self.text, self.clip);
         assert!(clip.expand(1.).contains_rect(text), "{text} in {clip}");
     }
 }
 
 /// What the window shows of the message that is being written, after the page has made room for it.
-fn field(h: &mut Harness, text: &str) -> Field {
+/// It finds any other text too.
+pub(super) fn field(h: &mut Harness, text: &str) -> Field {
     for _ in 0..2 {
         h.frame(vec![]);
     }

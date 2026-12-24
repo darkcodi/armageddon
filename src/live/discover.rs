@@ -202,7 +202,9 @@ impl Desktop<'_> {
         list.set_clip_rect(box_r.intersect(a.ui.clip_rect()));
         let (mut sources, mut partly, mut events) = (vec![], vec![], 0);
         let mut importing = false;
-        ScrollArea::vertical().show(&mut list, |ui| {
+        // The rows are only painted, so it would shrink to no width and miss the wheel.
+        let scroll = ScrollArea::vertical().auto_shrink(false);
+        scroll.show(&mut list, |ui| {
             let p = ui.painter().clone();
             let top = ui.max_rect().top();
             ui.set_min_height(whole);

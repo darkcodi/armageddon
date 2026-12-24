@@ -489,7 +489,9 @@ impl Desktop<'_> {
             let notice = rect(side + 25., top + 10., width, height - 18.);
             let mut inner = ui.new_child(UiBuilder::new().max_rect(notice).id_salt("notice"));
             inner.set_clip_rect(notice);
-            ScrollArea::vertical().show(&mut inner, |ui| {
+            // The text is only painted, so it would shrink to no width and miss the wheel.
+            let scroll = ScrollArea::vertical().auto_shrink(false);
+            scroll.show(&mut inner, |ui| {
                 ui.painter()
                     .galley(ui.max_rect().min, galley.clone(), t.ink);
                 ui.set_min_height(galley.size().y);

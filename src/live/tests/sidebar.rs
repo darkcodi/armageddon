@@ -18,20 +18,6 @@ fn many() -> Harness {
     h
 }
 
-fn wheel(h: &mut Harness, at: Pos2, by: f32) {
-    let wheel = Event::MouseWheel {
-        unit: MouseWheelUnit::Point,
-        delta: vec2(0., by),
-        phase: TouchPhase::Move,
-        source: MouseWheelSource::Wheel,
-        modifiers: Modifiers::NONE,
-    };
-    h.frame(vec![Event::PointerMoved(at), wheel]);
-    for _ in 0..30 {
-        h.frame(vec![]);
-    }
-}
-
 /// Where the row of a workstream is, also when it is scrolled out of view.
 fn row(h: &mut Harness, name: &str) -> Pos2 {
     let side = h.live.side_width(h.size.x);
@@ -54,13 +40,13 @@ fn the_wheel_scrolls_the_workstreams_to_the_last_and_back() {
         let last = row(&mut h, "Work 39");
         assert!(in_view(&h, first) && !in_view(&h, last), "{first} {last}");
 
-        wheel(&mut h, pos2(x, 500.), -5000.);
+        h.wheel(pos2(x, 500.), -5000.);
         let last = row(&mut h, "Work 39");
         assert!(in_view(&h, last), "at {x}: {last}");
         h.click(last);
         assert_eq!(h.live.screen, Chat(139));
 
-        wheel(&mut h, pos2(x, 500.), 5000.);
+        h.wheel(pos2(x, 500.), 5000.);
         assert_eq!(row(&mut h, "Work 0").y, first.y);
     }
 }
@@ -71,7 +57,7 @@ fn a_sidebar_with_only_icons_scrolls_too() {
     h.live.small = true;
     // Its lowest icon is another workstream after scrolling to the end.
     let lowest = pos2(SIDE_SMALL / 2., h.size.y - 64. - 21.);
-    wheel(&mut h, lowest, -5000.);
+    h.wheel(lowest, -5000.);
     h.click(lowest);
     assert_eq!(h.live.screen, Chat(139));
 }
@@ -80,6 +66,6 @@ fn a_sidebar_with_only_icons_scrolls_too() {
 fn a_short_list_of_workstreams_stays_in_place() {
     let mut h = Harness::new(state());
     let at = row(&mut h, "Investigate");
-    wheel(&mut h, at, -5000.);
+    h.wheel(at, -5000.);
     assert_eq!(row(&mut h, "Investigate"), at);
 }

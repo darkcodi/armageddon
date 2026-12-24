@@ -430,3 +430,24 @@ fn someone_reading_further_up_learns_of_a_failure() {
     let shown = scroll(&mut h, -2000.).pop().unwrap();
     shown.assert_in_its_row("Failed", WHY);
 }
+
+#[test]
+fn a_banner_too_long_for_its_place_scrolls_to_its_end_and_back() {
+    let mut h = Harness::new(state());
+    let lines: Vec<_> = (1..=20).map(|n| format!("Problem {n}")).collect();
+    h.state.notice = lines.join("\n");
+    let text = h.state.notice.clone();
+    let start = composer::field(&mut h, &text);
+    assert!(start.text.top() >= start.clip.top() - 1.);
+    assert!(start.text.bottom() > start.clip.bottom() + 100.);
+
+    // Also beside its short lines.
+    for x in [start.clip.left() + 5., start.clip.right() - 5.] {
+        let at = pos2(x, start.clip.center().y);
+        h.wheel(at, -5000.);
+        let end = composer::field(&mut h, &text);
+        assert!((end.text.bottom() - end.clip.bottom()).abs() < 3.);
+        h.wheel(at, 5000.);
+        assert_eq!(composer::field(&mut h, &text).text, start.text);
+    }
+}

@@ -109,6 +109,21 @@ impl Harness {
         }
         self.frame(vec![]);
     }
+
+    /// Turn the wheel at a point and wait until nothing moves. More than zero goes back up.
+    fn wheel(&mut self, at: Pos2, by: f32) {
+        let wheel = Event::MouseWheel {
+            unit: MouseWheelUnit::Point,
+            delta: vec2(0., by),
+            phase: TouchPhase::Move,
+            source: MouseWheelSource::Wheel,
+            modifiers: Modifiers::NONE,
+        };
+        self.frame(vec![Event::PointerMoved(at), wheel]);
+        for _ in 0..30 {
+            self.frame(vec![]);
+        }
+    }
 }
 
 fn key(key: Key) -> Event {

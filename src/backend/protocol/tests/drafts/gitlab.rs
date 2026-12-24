@@ -124,8 +124,13 @@ impl Site for Lab {
                 let mut versions = mr["versions"].as_array()?.iter();
                 let sha = &versions.find(|v| v["id"].as_u64() == id)?["head_commit_sha"];
                 let base = "0".repeat(40);
-                let diff = "@@ -1 +1,2 @@\n fn run() {\n+    while true { send() }\n";
-                let diffs = json!([{"old_path": "loop.rs", "new_path": "loop.rs", "diff": diff}]);
+                // As with `unidiff=true`: file headers, but only a notice for a binary file.
+                let diff = "--- a/loop.rs\n+++ b/loop.rs\n\
+                    @@ -1 +1,2 @@\n fn run() {\n+    while true { send() }\n";
+                let binary = "Binary files a/loop.png and b/loop.png differ\n";
+                let diffs = json!([
+                    {"old_path": "loop.png", "new_path": "loop.png", "diff": binary},
+                    {"old_path": "loop.rs", "new_path": "loop.rs", "diff": diff}]);
                 let commits = json!({"head_commit_sha": sha, "base_commit_sha": base,
                     "start_commit_sha": base, "diffs": diffs});
                 (200, commits)

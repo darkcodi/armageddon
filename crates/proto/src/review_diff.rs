@@ -156,6 +156,23 @@ fn parse(file: &DiffFile, remaining: &mut usize) -> Result<Vec<Hunk>, Error> {
     let mut hunks = Vec::new();
     let (mut old_end, mut new_end) = (1, 1);
     let (mut old_eof, mut new_eof) = (false, false);
+    // A binary file has only this notice, and no lines to point at.
+    if lines
+        .next_if(|(_, s)| s.starts_with("Binary files ") && s.ends_with(" differ"))
+        .is_some()
+    {
+        return if lines.next().is_none() {
+            Ok(hunks)
+        } else {
+            Err(Invalid)
+        };
+    }
+    // The file headers are optional, but come as a pair.
+    if lines.next_if(|(_, s)| s.starts_with("--- ")).is_some() {
+        lines
+            .next_if(|(_, s)| s.starts_with("+++ "))
+            .ok_or(Invalid)?;
+    }
     while let Some((row, header)) = lines.next() {
         let (positions, title) = header
             .strip_prefix("@@ ")
@@ -273,6 +290,57 @@ mod tests {
         ] {
             assert!(!index.contains(&pos));
             assert!(locate(&files, &pos).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn file_headers_and_binary_notices_do_not_move_or_hide_a_line() {
+        let named = |path: &str, status, diff: &str| DiffFile {
+            path: path.try_into().unwrap(),
+            old_path: None,
+            status,
+            diff: diff.into(),
+        };
+        // The changed lines look like headers themselves.
+        let files = [
+            file("--- a/before.rs\n+++ b/client.rs\n@@ -1,2 +1,2 @@\n same\n--- old\n+++ new\n"),
+            named(
+                "added.rs",
+                FileStatus::Added,
+                "--- /dev/null\n+++ b/added.rs\n@@ -0,0 +1 @@\n+a\n",
+            ),
+            named(
+                "gone.rs",
+                FileStatus::Deleted,
+                "--- a/gone.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-a\n",
+            ),
+            named(
+                "logo.png",
+                FileStatus::Modified,
+                "Binary files a/logo.png and b/logo.png differ\n",
+            ),
+        ];
+        for (side, changed) in [(Side::Old, "-- old"), (Side::New, "++ new")] {
+            let found = locate(&files, &at(side, 2)).unwrap().unwrap();
+            assert_eq!(
+                found.lines().collect::<Vec<_>>(),
+                [(1, "same"), (2, changed)]
+            );
+        }
+        let mut image = at(Side::New, 1);
+        image.path = "logo.png".try_into().unwrap();
+        assert!(locate(&files, &image).unwrap().is_none());
+
+        for text in [
+            "--- a/client.rs\n@@ -1 +1 @@\n-a\n+b\n",
+            "+++ b/client.rs\n@@ -1 +1 @@\n-a\n+b\n",
+            "+++ b/client.rs\n--- a/client.rs\n@@ -1 +1 @@\n-a\n+b\n",
+            "diff --git a/client.rs b/client.rs\n@@ -1 +1 @@\n-a\n+b\n",
+            "@@ -1 +1 @@\n-a\n+b\n--- a/other.rs\n+++ b/other.rs\n@@ -9 +9 @@\n-a\n+b\n",
+            "Binary files a/x and b/x differ\n@@ -1 +1 @@\n-a\n+b\n",
+            "Binary files a/x and b/x",
+        ] {
+            assert_eq!(Index::new(&[file(text)]).err(), Some(Invalid), "{text}");
         }
     }
 

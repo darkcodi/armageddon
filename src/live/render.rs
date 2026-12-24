@@ -163,6 +163,7 @@ pub fn generate(only: &str) -> Result<(), Box<dyn std::error::Error>> {
             ("answer", Chat(sdk)),
             ("answer-events", Events(Some(sdk))),
             ("agents", Agents(checkout)),
+            ("waiting-agents", Agents(checkout)),
             ("events", Events(None)),
             ("events-bridge", Events(None)),
             ("bulk-events", Events(None)),
@@ -311,6 +312,8 @@ pub fn generate(only: &str) -> Result<(), Box<dyn std::error::Error>> {
             };
             if name.starts_with("waiting") || name == "undelivered" {
                 needs_you(&mut preview, checkout, reply.id);
+                let asks = preview.tasks.iter().filter(|t| t.question.is_some());
+                app.tasks.extend(asks.map(|t| t.id));
             }
             if name.starts_with("waiting") {
                 for stream in [checkout, sdk] {
@@ -1144,6 +1147,7 @@ fn needs_you(s: &mut State, stream: Id, reply: Id) {
         stream,
         role: "Subagent".into(),
         label: "Trace review".into(),
+        at: domain::now(),
         status: "Completed".into(),
         question: Some(question.into()),
         session: Some(domain::LeadSession {

@@ -35,7 +35,15 @@ impl Desktop<'_> {
         let (x, w) = (a.x, a.w);
         a.x += 9.;
         a.w -= 18.;
-        a.y = markdown(&*a.ui, a.t, a.x, a.y + 4., a.w, m.question(), 16., a.t.text) + 12.;
+        a.y += 4.;
+        if dismiss(a, m.id) {
+            (self.send)(Command::DismissQuestion {
+                stream: m.stream,
+                question: m.id,
+            });
+        }
+        let room = a.w - BTN_SM;
+        a.y = markdown(&*a.ui, a.t, a.x, a.y, room, m.question(), 16., a.t.text) + 12.;
         if let Some(choice) = choices(a, m) {
             (self.send)(Command::Answer {
                 stream: m.stream,
@@ -46,6 +54,15 @@ impl Desktop<'_> {
         (a.x, a.w) = (x, w);
         a.y += 6.;
     }
+}
+
+/// The cross at the top right of a question, next to its first line.
+pub(super) fn dismiss(a: &mut Page, id: Id) -> bool {
+    let r = rect(a.end() - BTN_SM + 7., a.y - 4., BTN_SM, BTN_SM);
+    let scoped =
+        a.ui.new_child(UiBuilder::new().max_rect(r).id_salt(("dismiss", id)));
+    let cross = Some(Icon::Close);
+    a.t.button(&scoped, r, "", cross, ButtonStyle::Ghost)
 }
 
 /// The buttons, side by side if none has a detail. Returns the one that was clicked.

@@ -683,6 +683,7 @@ impl State {
                 question,
                 choice,
             } => self.answer(stream, question, choice)?,
+            DismissQuestion { stream, question } => self.dismiss_question(stream, question)?,
             Link {
                 event,
                 revision,

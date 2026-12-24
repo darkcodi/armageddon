@@ -631,6 +631,7 @@ impl Desktop<'_> {
             let gone = match m.ask.as_ref().map(|a| &a.state) {
                 Some(domain::Asked::Withdrawn(why)) => Some(format!("Withdrawn  ·  {why}")),
                 Some(domain::Asked::Replaced) => Some("Replaced".into()),
+                Some(domain::Asked::Dismissed(_)) => Some("Dismissed".into()),
                 _ => None,
             };
             if let Some(gone) = gone {
@@ -1003,7 +1004,14 @@ impl Desktop<'_> {
                 let top = a.y;
                 if let Some(q) = &task.question {
                     a.y += 10.;
-                    a.y = markdown(&*a.ui, t, a.x, a.y, a.w, q, 15., t.muted);
+                    if question::dismiss(a, task.id) {
+                        (self.send)(Command::DismissQuestion {
+                            stream: task.stream,
+                            question: task.id,
+                        });
+                    }
+                    let room = a.w - BTN_SM;
+                    a.y = markdown(&*a.ui, t, a.x, a.y, room, q, 15., t.muted);
                 }
                 a.y += 12.;
                 let body = self.v.followups.entry(task.id).or_default();

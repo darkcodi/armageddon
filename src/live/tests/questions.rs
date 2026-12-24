@@ -151,14 +151,71 @@ fn several_questions_are_answered_one_by_one_and_a_message_answers_none() {
 }
 
 #[test]
+fn the_cross_next_to_a_question_dismisses_that_one() {
+    let mut s = state();
+    ask(&mut s, "Which branch?", &[("main", ""), ("release", "")]);
+    let second = ask(&mut s, "Slow tests too?", &[]);
+    let mut h = Harness::new(s);
+    h.frame(vec![]);
+    let labels = h.frame(vec![]);
+    let hide = labels.iter().find(|(text, _)| text == "Hide").unwrap().1;
+    // It ends with the row of the title above.
+    h.click(pos2(hide.x + 27., height(&labels, "Slow tests too?")));
+    assert!(
+        matches!(h.commands.as_slice(), [Command::DismissQuestion { stream: 5, question }]
+            if *question == second)
+    );
+}
+
+#[test]
+fn the_question_of_a_subagent_can_be_dismissed_where_it_is_answered() {
+    let mut s = state();
+    s.next += 1;
+    let id = s.next;
+    s.tasks.push(domain::Task {
+        id,
+        stream: 5,
+        role: "Subagent".into(),
+        label: "Trace review".into(),
+        status: "Completed".into(),
+        question: Some("Which branch?".into()),
+        session: Some(domain::LeadSession {
+            id: uuid::Uuid::nil(),
+            through: 0,
+        }),
+        ..Default::default()
+    });
+    let mut h = Harness::new(s);
+    h.live.go(Agents(5));
+    h.live.tasks.insert(id);
+    h.frame(vec![]);
+    let labels = h.frame(vec![]);
+    let y = height(&labels, "Which branch?");
+    // Only the cross does something in this row, and a click may miss it by a few pixels.
+    let hits: Vec<_> = (300..1200)
+        .step_by(12)
+        .filter(|x| {
+            h.commands.clear();
+            h.click(pos2(*x as f32, y));
+            !h.commands.is_empty()
+        })
+        .collect();
+    assert!((1..=4).contains(&hits.len()), "{hits:?}");
+    h.click(pos2(hits[0] as f32, y));
+    assert!(matches!(h.commands.last(),
+        Some(Command::DismissQuestion { stream: 5, question }) if *question == id));
+}
+
+#[test]
 fn the_chat_says_why_a_question_is_gone() {
     let mut s = state();
-    let [first, second, third] = ["Which branch?", "Reply now?", "Slow tests too?"]
-        .map(|question| ask(&mut s, question, &[]));
+    let questions = ["Which branch?", "Reply now?", "Deploy?", "Slow tests too?"];
+    let [first, second, third, last] = questions.map(|question| ask(&mut s, question, &[]));
     let why = domain::Asked::Withdrawn("The branch was merged".into());
     close(&mut s, first, why);
     close(&mut s, second, domain::Asked::Replaced);
-    close(&mut s, third, domain::Asked::Answered);
+    close(&mut s, third, domain::Asked::Dismissed(9));
+    close(&mut s, last, domain::Asked::Answered);
     let mut h = Harness::new(s);
     h.frame(vec![]);
     let labels = h.frame(vec![]);
@@ -168,6 +225,8 @@ fn the_chat_says_why_a_question_is_gone() {
         "Withdrawn  ·  The branch was merged",
         "Reply now?",
         "Replaced",
+        "Deploy?",
+        "Dismissed",
         "Slow tests too?",
     ];
     let heights = order.map(|name| height(&labels, name));

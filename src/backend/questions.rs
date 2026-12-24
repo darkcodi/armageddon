@@ -65,6 +65,31 @@ impl State {
         self.close_question(stream, id, Asked::Answered)
     }
 
+    /// The Lead isn't started for this. It learns of it in its next turn.
+    pub(super) fn dismiss_question(&mut self, stream: Id, id: Id) -> Result<(), String> {
+        let at = self.id();
+        current(
+            self.close_question(stream, id, Asked::Dismissed(at))
+                .is_ok(),
+        )
+    }
+
+    /// What the person has dismissed since the last turn of this Lead.
+    pub(super) fn dismissed_questions(&self, stream: Id) -> Vec<Value> {
+        let session = self.stream(stream).and_then(|w| w.lead_session.as_ref());
+        let through = session.map_or(0, |s| s.through);
+        let news = self.messages.iter().rev().filter(|m| {
+            let state = m.ask.as_ref().map(|a| &a.state);
+            m.stream == stream && matches!(state, Some(Asked::Dismissed(at)) if *at > through)
+        });
+        let mut all: Vec<_> = news
+            .take(LISTED)
+            .map(|m| json!(clip_text(&m.text, 2048)))
+            .collect();
+        all.reverse();
+        all
+    }
+
     /// A subagent's question counts from the start, before the person can follow up on it.
     fn asks(&self, t: &Task) -> bool {
         t.question.is_some() && (!terminal(&t.status) || self.can_follow_up(t))

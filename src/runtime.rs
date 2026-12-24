@@ -415,6 +415,9 @@ pub(crate) fn context(
         if !input.questions.is_empty() {
             payload["open_questions"] = json!(input.questions);
         }
+        if !input.dismissed.is_empty() {
+            payload["dismissed_questions"] = json!(input.dismissed);
+        }
         if !input.declarations.is_empty() {
             payload["bridge_v1"] = json!(input.declarations);
         }

@@ -1464,7 +1464,8 @@ pub fn description(tool: McpTool) -> &'static str {
         McpTool::AskUser => {
             "Asks the person a question. The answer arrives later as a new message in this \
              conversation. Every question waits until it is answered or withdrawn, so to \
-             change one that waits, name it in `replaces`."
+             change one that waits, name it in `replaces`. Don't repeat one that the person \
+             dismissed (`dismissed_questions`)."
         }
         McpTool::WithdrawQuestion => {
             "Closes a question of yours or of your subagents that waits for the person \

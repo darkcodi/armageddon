@@ -343,6 +343,8 @@ pub enum Asked {
     Replaced,
     /// With the reason.
     Withdrawn(String),
+    /// By the person, without an answer. The number tells a Lead's turns whether it is news.
+    Dismissed(Id),
 }
 /// How the choices of a question read below it.
 pub fn choice_list(choices: &[Choice]) -> String {
@@ -1378,6 +1380,11 @@ pub enum Command {
         question: Id,
         choice: usize,
     },
+    /// Close a question of a Lead or a subagent without an answer.
+    DismissQuestion {
+        stream: Id,
+        question: Id,
+    },
     Link {
         revision: u64,
         event: Id,
@@ -1483,6 +1490,9 @@ pub struct AgentInput {
     /// What its workstream still asks the person, for a Lead.
     #[serde(skip)]
     pub questions: Vec<serde_json::Value>,
+    /// The questions that the person has dismissed since this Lead's last turn.
+    #[serde(skip)]
+    pub dismissed: Vec<serde_json::Value>,
     /// What this tells the agent about commits and statuses.
     #[serde(skip)]
     pub told: Vec<Told>,

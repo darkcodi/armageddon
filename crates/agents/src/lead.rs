@@ -91,7 +91,9 @@ review, and you get a briefing once they confirm it.\n\
 question waits until they pick an answer to it or you close it: none of their messages closes one \
 by itself. Look at the list in each turn. When a message of theirs answers a question, call \
 `withdraw_question` with `answered`. When events made it obsolete, call it with a short reason. \
-When it has to change, call `ask_user` again and name it in `replaces`.\n\
+When it has to change, call `ask_user` again and name it in `replaces`. The person closed those \
+in `dismissed_questions` without an answer since your last turn: don't ask them again, and go on \
+without one where you can.\n\
 8. **Concise updates.** End each turn with a brief, factual status summary naming what you \
 checked, proposed, spawned, or are waiting on.";
 

@@ -16,6 +16,7 @@ pub enum Icon {
     Clock,
     To,
     Plus,
+    Close,
     Attach,
     Scan,
     Arrow,
@@ -69,6 +70,7 @@ impl Icon {
             Self::Clock => "clock",
             Self::To => "to",
             Self::Plus => "plus",
+            Self::Close => "close",
             Self::Attach => "attach",
             Self::Scan => "scan",
             Self::Arrow => "arrow",
@@ -138,6 +140,10 @@ pub fn icon(p: &Painter, glyph: Icon, at: Pos2, size: f32, c: Color32) {
         Icon::Plus | Icon::Attach => {
             path(&[(4., 12.), (20., 12.)]);
             path(&[(12., 4.), (12., 20.)])
+        }
+        Icon::Close => {
+            path(&[(6., 6.), (18., 18.)]);
+            path(&[(18., 6.), (6., 18.)])
         }
         Icon::Scan => {
             path(&[(21., 4.), (21., 10.), (15., 10.)]);

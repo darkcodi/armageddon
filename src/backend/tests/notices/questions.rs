@@ -155,3 +155,34 @@ fn a_question_that_was_stored_without_a_state_counts_as_answered() {
     s.messages.last_mut().unwrap().ask = serde_json::from_value(old).unwrap();
     quiet(&restart(&s));
 }
+
+#[test]
+fn a_dismissed_question_is_news_for_one_turn_and_starts_none() {
+    let mut s = seeded();
+    s.streams[0].lead_session = session();
+    let ids = asks(&mut s, &[(NOW, &["Yes", "No"]), (BRANCH, &["main"])]);
+    let dismiss =
+        |s: &mut State, stream, question| s.command(Command::DismissQuestion { stream, question });
+    let (messages, tasks) = (s.messages.len(), s.tasks.len());
+    assert!(dismiss(&mut s, 2, ids[0]).is_err());
+    dismiss(&mut s, 1, ids[0]).unwrap();
+    assert!(dismiss(&mut s, 1, ids[0]).is_err());
+    assert_eq!((s.messages.len(), s.tasks.len()), (messages, tasks));
+    let mut s = restart(&s);
+    let open: Vec<_> = s.questions(1).iter().map(|m| m.id).collect();
+    assert_eq!(open, [ids[1]]);
+
+    let t = s.queue(1, "Lead", "News".into(), vec![]).clone();
+    let input = s.input(&t);
+    let gone = &input.dismissed;
+    assert!(gone.len() == 1 && gone[0].as_str().unwrap().starts_with(NOW));
+    assert_eq!(input.questions.len(), 1);
+    // Not for another Lead, and not once this one has had a turn with it.
+    let other = s.queue(2, "Lead", "News".into(), vec![]).clone();
+    assert!(s.input(&other).dismissed.is_empty());
+    s.streams[0].lead_session.as_mut().unwrap().through = input.observed;
+    assert!(s.input(&t).dismissed.is_empty());
+    dismiss(&mut s, 1, ids[1]).unwrap();
+    assert_eq!(s.input(&t).dismissed.len(), 1);
+    quiet(&s);
+}

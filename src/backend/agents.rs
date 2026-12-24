@@ -228,6 +228,7 @@ impl State {
         };
         if t.role == "Lead" {
             input.questions = self.open_questions(t.stream);
+            input.dismissed = self.dismissed_questions(t.stream);
             input.proposals = self
                 .proposals
                 .iter()
@@ -380,7 +381,7 @@ impl State {
                 .map(|t| {
                     let asked = t.question.as_ref().or(t.asked.as_ref());
                     let asked = asked.map(|q| {
-                        format!("\nIt asked the person, who may have answered in this chat: {q}")
+                        format!("\nIt asked the person, who may have answered in this chat or dismissed it: {q}")
                     });
                     format!(
                         "{} · {}\n{}{}",

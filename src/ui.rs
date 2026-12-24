@@ -133,6 +133,7 @@ impl Theme {
             Some(Icon::Back) => "Back",
             Some(Icon::Attach) => "Reference an event",
             Some(Icon::Plus) => "New workstream",
+            Some(Icon::Close) => "Dismiss",
             Some(Icon::Sidebar) => "Toggle sidebar",
             Some(Icon::Moon) => "Dark appearance",
             Some(Icon::Sun) => "Light appearance",

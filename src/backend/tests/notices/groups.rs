@@ -110,6 +110,24 @@ fn a_lead_can_close_the_question_of_a_subagent_that_is_still_busy() {
 }
 
 #[test]
+fn dismissing_the_question_of_a_subagent_lets_its_group_report() {
+    let (mut s, id) = group("Which branch?");
+    let dismiss = Command::DismissQuestion {
+        stream: 1,
+        question: id,
+    };
+    command(&mut s, dismiss);
+    quiet(&s);
+    let all = reports(&s);
+    assert!(all.len() == 1 && all[0].contains("dismissed it: Which branch?"));
+    let gone = s.input(s.tasks.last().unwrap()).dismissed;
+    assert!(gone.len() == 1 && gone[0].as_str().unwrap().contains("Which branch?"));
+    // It can still be given something to do.
+    let child = task(&mut s, id).clone();
+    assert!(s.can_follow_up(&child));
+}
+
+#[test]
 fn a_follow_up_answers_only_its_own_subagent() {
     let (mut s, id) = group("Which branch?");
     let parent = task(&mut s, id).parent;

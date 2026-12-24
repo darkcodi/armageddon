@@ -1,4 +1,7 @@
 use eframe::egui::*;
+
+mod sprites;
+
 pub fn rgb(n: u32) -> Color32 {
     Color32::from_rgb((n >> 16) as u8, (n >> 8) as u8, n as u8)
 }
@@ -515,87 +518,7 @@ pub fn sorting_hat(p: &Painter, at: Pos2, unit: f32, dark: bool) {
 }
 
 pub fn sprite(p: &Painter, index: usize, at: Pos2, unit: f32, dark: bool) {
-    let masks = [
-        [
-            0b00100000100,
-            0b00010001000,
-            0b00111111100,
-            0b01111111110,
-            0b11101110111,
-            0b11111111111,
-            0b10111111101,
-            0b10100000101,
-            0b00011011000,
-        ],
-        [
-            0,
-            0b00001110000,
-            0b00111111100,
-            0b01111111110,
-            0b01101110110,
-            0b11111111111,
-            0b10111111101,
-            0b00100100100,
-            0b01001000010,
-        ],
-        [
-            0b01000000010,
-            0b01100000110,
-            0b01111111110,
-            0b11111111111,
-            0b11001110011,
-            0b11111111111,
-            0b01111111110,
-            0b00110001100,
-            0,
-        ],
-        [
-            0b00000100000,
-            0b00001110000,
-            0b01111111110,
-            0b11111111111,
-            0b11001110011,
-            0b11111111111,
-            0b10111111101,
-            0b00010001000,
-            0b00110001100,
-        ],
-        [
-            0,
-            0b00001110000,
-            0b00111111100,
-            0b11111111111,
-            0b10101110101,
-            0b10111111101,
-            0b00111111100,
-            0b01100100110,
-            0b01000100010,
-        ],
-        [
-            0b10000000001,
-            0b01000000010,
-            0b01111111110,
-            0b01001110010,
-            0b01111111110,
-            0b11111111111,
-            0b01010101010,
-            0b11000000011,
-            0,
-        ],
-        [
-            0b00010001000,
-            0b00111111100,
-            0b01111111110,
-            0b11111111111,
-            0b11001110011,
-            0b01111111110,
-            0b00111111100,
-            0b01100000110,
-            0,
-        ],
-    ];
-    let i = index % 7;
-    let color = rgb(if dark {
+    let colors = if dark {
         [
             0xff8553, 0xb09afa, 0x54c6a6, 0x72abfa, 0xe59bd0, 0xeeb85e, 0x86b9be,
         ]
@@ -603,10 +526,12 @@ pub fn sprite(p: &Painter, index: usize, at: Pos2, unit: f32, dark: bool) {
         [
             0xef5727, 0x8867d6, 0x269c80, 0x4681db, 0xc96194, 0xd99624, 0x5b8898,
         ]
-    }[i]);
-    for (y, row) in masks[i].iter().enumerate() {
-        for x in 0..11 {
-            if row & (1 << x) != 0 {
+    };
+    let (shape, color) = (index % sprites::COUNT, rgb(colors[index % colors.len()]));
+    let (width, height) = sprites::SIZE;
+    for y in 0..height {
+        for x in 0..width {
+            if sprites::lit(shape, x, y) {
                 let pt = at + vec2(x as f32 - 5.5, y as f32 - 4.5) * unit;
                 p.add(Shape::mesh({
                     let mut m = Mesh::default();
@@ -906,4 +831,30 @@ fn unlink_icon_renders_two_chain_halves_and_slash() {
     assert_eq!(paths.len(), 3);
     assert!(paths.iter().any(|p| p.points.len() == 2));
     assert_eq!(paths.iter().filter(|p| p.points.len() > 2).count(), 2);
+}
+
+#[test]
+fn sprites_repeat_only_after_every_shape_has_had_every_color() {
+    let ctx = Context::default();
+    let mut seen = std::collections::HashSet::new();
+    for index in 0..700 {
+        let mut out = ctx.run_ui(RawInput::default(), |ui| {
+            sprite(ui.painter(), index, pos2(50., 50.), 2., false);
+        });
+        out.textures_delta.clear();
+        let pixels: Vec<_> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Mesh(m) => Some((m.vertices[0].pos, m.vertices[0].color)),
+                _ => None,
+            })
+            .map(|(pos, color)| (pos.x as i32, pos.y as i32, color))
+            .collect();
+        assert!(!pixels.is_empty());
+        assert!(
+            seen.insert(pixels),
+            "sprite {index} looks like an earlier one"
+        );
+    }
 }

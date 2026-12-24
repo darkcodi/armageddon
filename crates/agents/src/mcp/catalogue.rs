@@ -5,7 +5,6 @@
 
 use armageddon_proto::Timestamp;
 use armageddon_proto::ids::{BridgeId, EventId, Ref};
-use armageddon_proto::local_api::guidelines::GuidelineScope;
 use armageddon_proto::local_api::ids::{GuidelineId, ModelName, ProposalId};
 use armageddon_proto::local_api::proposals::{
     Claim, MAX_ALTERNATIVES, MAX_CLAIMS, MAX_CONTEXT_OBJECTS, MAX_PACKET_TEXT_CHARS, MAX_SOURCES,
@@ -291,18 +290,31 @@ pub struct ProposeAddFolder {
     pub reason: String,
 }
 
-/// Suggests a new plain-English guideline, or another name or text for a saved one.
+/// An agent that a guideline is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum GuidelineRole {
+    /// The Lead of every workstream.
+    Lead,
+    /// The subagents that Leads start.
+    Subagents,
+    /// The Sorting Hat, who sorts events into workstreams.
+    SortingHat,
+}
+
+/// Suggests a new plain-English guideline, or another name, text or scope for a saved one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProposeGuideline {
     /// Existing guideline id to update; omit to propose creating a new guideline, which needs
-    /// both a name and a text.
+    /// a scope, a name and a text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guideline_id: Option<GuidelineId>,
-    /// Which agents receive this guideline: `categorizer` (Categorizer only) or `general`
-    /// (Workstream Lead and Subagents).
-    #[schemars(schema_with = "guideline_scope_schema")]
-    pub scope: GuidelineScope,
+    /// Every agent that the guideline is for. Name only those that need it. Omit to keep the
+    /// scope of an existing guideline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = 3))]
+    pub scope: Option<Vec<GuidelineRole>>,
     /// Guideline name (1 to 100 chars). Omit to keep the name of an existing guideline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1, max = 100))]
@@ -995,13 +1007,6 @@ fn subagent_capability_schema(_gen: &mut schemars::SchemaGenerator) -> schemars:
     })
 }
 
-fn guideline_scope_schema(_gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
-    schemars::json_schema!({
-        "type": "string",
-        "enum": ["categorizer", "general"]
-    })
-}
-
 fn check_folder_path(path: &str) -> Option<&'static str> {
     if path.is_empty() || path.len() > 4096 {
         return Some("must be 1 to 4096 bytes");
@@ -1030,12 +1035,22 @@ impl Check for ProposeAddFolder {
 
 impl Check for ProposeGuideline {
     fn check(&self) -> Result<(), String> {
-        match (&self.name, &self.text) {
-            (Some(_), Some(_)) => {}
-            (None, None) => return Err("give a name, a text or both".into()),
-            _ if self.guideline_id.is_some() => {}
-            (None, _) => return Err("name: a new guideline needs one".into()),
-            (_, None) => return Err("text: a new guideline needs one".into()),
+        let given = [
+            ("scope", self.scope.is_some()),
+            ("name", self.name.is_some()),
+            ("text", self.text.is_some()),
+        ];
+        if self.guideline_id.is_some() {
+            if given.iter().all(|(_, given)| !given) {
+                return Err("give a name, a text or a scope to change".into());
+            }
+        } else if let Some((field, _)) = given.iter().find(|(_, given)| !given) {
+            return Err(format!("{field}: a new guideline needs one"));
+        }
+        if let Some(scope) = &self.scope
+            && !(1..=3).contains(&scope.len())
+        {
+            return Err("scope: name one to three agents".into());
         }
         for (field, value, max) in [("name", &self.name, 100), ("text", &self.text, 16000)] {
             if let Some(value) = value {
@@ -1434,9 +1449,9 @@ pub fn description(tool: McpTool) -> &'static str {
              subagents. The person reviews and approves before access is granted."
         }
         McpTool::ProposeGuideline => {
-            "Proposes a new plain-English guideline (`general` or `categorizer` scope), or \
-             another name, another text or both for a saved one, for the person to review and \
-             approve. Nothing changes until the person accepts it."
+            "Proposes a new plain-English guideline for the agents in `scope` (any of `lead`, \
+             `subagents` and `sorting_hat`), or another name, text or scope for a saved one, for \
+             the person to review and approve. Nothing changes until the person accepts it."
         }
         McpTool::ProposePromise => {
             "Proposes adding a promise (commitment) to this workstream for the person to \

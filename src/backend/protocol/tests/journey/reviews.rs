@@ -420,7 +420,7 @@ fn a_suggestion_that_is_approved_meanwhile_gets_the_rest_and_no_twin() {
 if role == "Hat":
     event = dict(bridge="connection-{gitlab}", id="gitlab:event:{mr}")
     note("routed", call("propose_routing", events=[event], propose="Idempotent payments", proposal_key="new_1", reason="Your merge request"))
-    note("rule", call("propose_guideline", scope="categorizer", name="Titles", text="Prefer short titles.", reason="You said so"))
+    note("rule", call("propose_guideline", scope=["sorting_hat"], name="Titles", text="Prefer short titles.", reason="You said so"))
 if role == "Discover":
     note("open", data["pending_streams"])
     c = next(c for c in data["candidates"] if c["title"] == "Customers are charged twice")

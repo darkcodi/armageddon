@@ -92,6 +92,8 @@ impl Screen {
 struct TextEditState {
     revision: u64,
     body: String,
+    /// Which agents it is for, of a guideline that waits.
+    scope: Option<GuidelineScope>,
 }
 
 #[derive(Default)]
@@ -354,8 +356,11 @@ impl Live {
             }
         }
         self.edits.retain(|id, edit| {
-            !s.proposal(*id)
-                .is_some_and(|q| q.revision != edit.revision && q.body == edit.body.trim())
+            !s.proposal(*id).is_some_and(|q| {
+                q.revision != edit.revision
+                    && q.body == edit.body.trim()
+                    && edit.scope.is_none_or(|scope| scope == s.proposed_scope(q))
+            })
         });
         self.sync_settings(&s.settings);
         self.sync_bulk(s);

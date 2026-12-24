@@ -173,7 +173,7 @@ fn another_name_for_a_guideline_shows_its_text_once() {
         stream: 0,
         revision: 1,
         change: Change::Guideline(3),
-        target: "categorizer · Pipelines → CI noise".into(),
+        target: "Pipelines → CI noise".into(),
         original: "Fold them".into(),
         body: "Fold them".into(),
         ..Default::default()
@@ -183,7 +183,7 @@ fn another_name_for_a_guideline_shows_its_text_once() {
         let labels = h.frame(vec![]);
         labels.iter().filter(|(t, _)| t == text).count()
     };
-    assert_eq!(count(&mut h, "categorizer · Pipelines → CI noise"), 1);
+    assert_eq!(count(&mut h, "Pipelines → CI noise"), 1);
     assert_eq!(
         (count(&mut h, "Fold them"), count(&mut h, "Original")),
         (1, 0)
@@ -192,4 +192,57 @@ fn another_name_for_a_guideline_shows_its_text_once() {
     for text in ["Original", "Fold them", "Proposed", "Ignore them"] {
         assert_eq!(count(&mut h, text), 1, "{text}");
     }
+}
+
+/// Nothing else says who would go by it, and approving it saves just that.
+#[test]
+fn a_guideline_card_shows_who_it_is_for_and_lets_the_person_change_that() {
+    let mut h = two();
+    h.state.guidelines.push(crate::domain::Guideline {
+        scope: GuidelineScope::all(),
+        id: 3,
+        name: "Tone".into(),
+        text: "Be brief".into(),
+        revision: 1,
+    });
+    let scope = GuidelineScope::lead_and_subagents();
+    h.state.proposals.push(Proposal {
+        id: 7,
+        stream: 6,
+        revision: 1,
+        change: Change::Guideline(3),
+        base: 1,
+        target: "Tone".into(),
+        original: "Be brief".into(),
+        body: "Be brief".into(),
+        payload: serde_json::json!({"scope": scope, "name": "Tone"}),
+        ..Default::default()
+    });
+    h.live.go(Review(7));
+    let shows = |h: &mut Harness, text: &str| h.frame(vec![]).iter().any(|(t, _)| t == text);
+    assert!(shows(&mut h, "Applies to All  →  Lead · Subagents"));
+    h.label("Edit");
+    assert!(shows(&mut h, "Applies to"));
+    // One for nobody can't be saved.
+    h.label("Lead");
+    h.label("Subagents");
+    assert!(shows(&mut h, "Select at least one role."));
+    h.label("Save draft");
+    assert!(h.commands.is_empty());
+    h.label("Subagents");
+    h.label("Save draft");
+    let scope = GuidelineScope::subagents_only();
+    assert!(matches!(
+        h.commands.pop(),
+        Some(Command::EditGuideline { id: 7, revision: 1, body, scope: sent })
+            if body == "Be brief" && sent == scope
+    ));
+    // Only what was sent closes the editor.
+    h.state.proposals[0].revision = 2;
+    assert!(shows(&mut h, "Save draft"));
+    h.state.proposals[0].payload = serde_json::json!({"scope": scope, "name": "Tone"});
+    assert!(shows(&mut h, "Applies to All  →  Subagents"));
+    // Without a change there is nothing to compare.
+    h.state.guidelines[0].scope = scope;
+    assert!(shows(&mut h, "Applies to Subagents"));
 }

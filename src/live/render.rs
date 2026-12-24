@@ -189,6 +189,8 @@ pub fn generate(only: &str) -> Result<(), Box<dyn std::error::Error>> {
             ("group-new", New),
             ("guideline-update", review(Change::Guideline(guideline))?),
             ("guideline-rename", Review(state.next + 1)),
+            ("guideline-scope", Review(state.next + 1)),
+            ("guideline-scope-edit", Review(state.next + 1)),
             ("reply-unlinked", Review(state.next + 1)),
             ("mr-comment", Review(state.next + 1)),
             ("slack-reply", Review(state.next + 1)),
@@ -402,6 +404,7 @@ pub fn generate(only: &str) -> Result<(), Box<dyn std::error::Error>> {
                 app.rule = TextEditState {
                     revision: g.revision,
                     body: g.text.clone(),
+                    scope: None,
                 };
             }
             if screen == Bridge(0) {
@@ -711,12 +714,41 @@ pub fn generate(only: &str) -> Result<(), Box<dyn std::error::Error>> {
                 preview.proposals.push(Proposal {
                     id: state.next + 1,
                     change: Change::Guideline(guideline),
-                    target: "categorizer · Pipelines → CI noise".into(),
+                    target: "Pipelines → CI noise".into(),
+                    payload: serde_json::json!({"scope": GuidelineScope::sorting_hat()}),
                     original: text.into(),
                     body: text.into(),
                     note: "You asked for a shorter name.".into(),
                     ..Default::default()
                 });
+            }
+            if name.starts_with("guideline-scope") {
+                let g = preview.guidelines.iter().find(|g| g.id == guideline);
+                let g = g.ok_or("Missing preview guideline")?;
+                let mut scope = g.scope;
+                scope.sorting_hat = false;
+                let card = Proposal {
+                    id: state.next + 1,
+                    stream: checkout,
+                    change: Change::Guideline(guideline),
+                    target: g.name.clone(),
+                    original: g.text.clone(),
+                    body: g.text.clone(),
+                    note: "It is about writing reports, which the Sorting Hat never does.".into(),
+                    payload: serde_json::json!({"scope": scope, "name": g.name}),
+                    ..Default::default()
+                };
+                if name != "guideline-scope" {
+                    app.edits.insert(
+                        card.id,
+                        TextEditState {
+                            revision: card.revision,
+                            body: card.body.clone(),
+                            scope: Some(scope),
+                        },
+                    );
+                }
+                preview.proposals.push(card);
             }
             if name == "permission" {
                 preview.proposals.push(Proposal {
@@ -751,6 +783,7 @@ pub fn generate(only: &str) -> Result<(), Box<dyn std::error::Error>> {
                     TextEditState {
                         revision: reply.revision,
                         body: reply.body.clone(),
+                        scope: None,
                     },
                 );
             }

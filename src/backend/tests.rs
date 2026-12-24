@@ -2283,7 +2283,6 @@ fn empty_guideline_scope_is_rejected_and_legacy_sorting_deserializes() {
         change: Change::Guideline(1),
         base: 1,
         body: "Lead only revised".into(),
-        payload: serde_json::json!("general"),
         ..Default::default()
     });
     s.decide(p, 1, true).unwrap();
@@ -2292,7 +2291,7 @@ fn empty_guideline_scope_is_rejected_and_legacy_sorting_deserializes() {
     let p2 = s.propose(Proposal {
         change: Change::Guideline(0),
         body: "Sort payment alerts together".into(),
-        payload: serde_json::json!({"scope": "categorizer", "name": "Payment routing"}),
+        payload: serde_json::json!({"scope": GuidelineScope::sorting_hat(), "name": "Payment routing"}),
         ..Default::default()
     });
     s.decide(p2, 1, true).unwrap();

@@ -413,6 +413,7 @@ mod tests {
         };
         let guidelines = vec![GuidelineEntry {
             id: None,
+            scope: Vec::new(),
             name: "PAY-42 routing".into(),
             text: "Route anything mentioning PAY-42 to Refund rounding.".into(),
         }];

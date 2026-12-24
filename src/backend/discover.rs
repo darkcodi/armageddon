@@ -11,7 +11,7 @@ use crate::{
     splunk,
 };
 use armageddon_agents::mcp::catalogue::{ProposeGuideline, ReviewEdit, ReviewOperation, WorkState};
-use armageddon_proto::{local_api::guidelines::GuidelineScope as Audience, text::cleaned};
+use armageddon_proto::text::cleaned;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use workspace::{clip_text, current, stale};
@@ -1567,8 +1567,8 @@ impl State {
         Ok(json!({"review": d.id}))
     }
 
-    /// Offers a new guideline, or another name, another text or both for a saved one, for the person
-    /// to decide on. What an agent leaves out stays as it is.
+    /// Offers a new guideline, or another name, text or scope for a saved one, for the person to
+    /// decide on. What an agent leaves out stays as it is.
     pub(super) fn propose_guideline(
         &mut self,
         chat: Id,
@@ -1601,10 +1601,20 @@ impl State {
         if name.chars().any(char::is_control) {
             return Err("Keep the name of the guideline on one line.".into());
         }
+        let scope = match (&a.scope, &saved) {
+            (Some(roles), _) => GuidelineScope::of(roles),
+            (None, Some(g)) => g.scope,
+            (None, None) => return Err("scope: a new guideline needs one".into()),
+        };
         if chat == 0
-            && let Some(why) = self.guideline_from_hat(a.scope, saved.as_ref(), &name, &text)?
+            && let Some(why) = self.guideline_from_hat(scope, saved.as_ref(), &name, &text)?
         {
             return Ok(json!({"refused": why}));
+        }
+        if let Some(g) = &saved
+            && (&*g.display_name(), &g.text, g.scope) == (&*name, &text, scope)
+        {
+            return Err("The guideline is saved like this already.".into());
         }
         let old = saved.as_ref().map(Guideline::display_name);
         let title = match old.filter(|old| *old != name) {
@@ -1614,12 +1624,12 @@ impl State {
         let id = self.propose(Proposal {
             stream: chat,
             change,
-            target: format!("{} · {title}", a.scope.as_str()),
+            target: title,
             base: saved.as_ref().map_or(0, |g| g.revision),
             original: saved.map(|g| g.text).unwrap_or_default(),
             body: text,
             note: a.reason,
-            payload: json!({"scope": a.scope, "name": name}),
+            payload: json!({"scope": scope, "name": name}),
             ..Default::default()
         });
         Ok(json!({"proposal_id": claude::proposal_id(id)}))
@@ -1632,7 +1642,7 @@ impl State {
     /// the Sorting Hat offers after it was told can be a refinement of theirs.
     fn guideline_from_hat(
         &mut self,
-        scope: Audience,
+        scope: GuidelineScope,
         saved: Option<&Guideline>,
         name: &str,
         text: &str,
@@ -1643,15 +1653,15 @@ impl State {
                 g.display_name()
             )
         };
-        if scope != Audience::Categorizer {
-            return Err(
-                "From here a guideline can only be for the Sorting Hat. Use the scope categorizer."
-                    .into(),
-            );
-        }
         let own = GuidelineScope::sorting_hat();
         if let Some(g) = saved.filter(|g| g.scope != own) {
             return Err(shared(g));
+        }
+        if scope != own {
+            return Err(
+                "From here a guideline can only be for the Sorting Hat. Use the scope [\"sorting_hat\"]."
+                    .into(),
+            );
         }
         let target = saved.map_or(0, |g| g.id);
         let renamed = saved.is_some_and(|g| g.display_name() != name);
@@ -1719,6 +1729,11 @@ impl State {
                     || discovery::same_text(named(p), name)
                     || discovery::same_text(&p.body, text))
         };
+        // What they have extended to other agents is no longer up to the Sorting Hat.
+        let mut waiting = self.proposals.iter().filter(|p| replaced(p));
+        if waiting.any(|p| self.proposed_scope(p) != own) {
+            return Err("The person has made the guideline that waits apply to other agents, so it can't be changed from here. They can edit it on its card.".into());
+        }
         let mut waiting = self.proposals.iter_mut().filter(|p| replaced(p));
         if let Some(p) = waiting.find(|p| p.revision > 1 && p.payload["told"] != p.revision) {
             p.payload["told"] = json!(p.revision);

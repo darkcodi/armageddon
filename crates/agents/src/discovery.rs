@@ -146,7 +146,7 @@ Their answer arrives as a new message. You can't act on a service, and you can't
 name fits several people, ask which one they mean.\n\n\
 Guidelines:\n   - ",
     guideline_rules!(
-        "propose_guideline with the scope categorizer",
+        "propose_guideline with the scope [\"sorting_hat\"]",
         "When they refine it, propose it again under the same name. It takes the place of the one \
 that still waits."
     )

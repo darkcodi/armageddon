@@ -595,6 +595,16 @@ impl Desktop<'_> {
             };
             b.y = show(b.y, &target, 15., t.muted) + 15.;
         }
+        if matches!(q.change, Change::Guideline(_)) && !self.v.edits.contains_key(&q.id) {
+            let scope = self.s.proposed_scope(q);
+            let mut saved = self.s.guidelines.iter();
+            let saved = saved.find(|g| pending(q) && q.change == Change::Guideline(g.id));
+            let text = match saved.filter(|g| g.scope != scope) {
+                Some(g) => format!("Applies to {}  →  {}", g.scope.summary(), scope.summary()),
+                None => format!("Applies to {}", scope.summary()),
+            };
+            b.y = show(b.y - 9., &text, 15., t.muted) + 15.;
+        }
         if matches!(&q.change, Change::Tool(k) if matches!(k.as_str(), "Read" | "Edit")) {
             b.note(if q.change == Change::Tool("Edit".into()) {
                 "Approving lets the subagent edit temporary copies for this turn. A Git push needs separate approval."
@@ -656,6 +666,10 @@ impl Desktop<'_> {
                 _ => ("Draft", 120.),
             };
             b.field(name, &mut edit.body, name, height);
+            if let Some(scope) = &mut edit.scope {
+                b.scope(scope);
+            }
+            let some = edit.scope.is_none_or(|scope| !scope.is_empty());
             let valid = edit.revision == q.revision && (pending(q) || q.failed_send());
             if !valid {
                 b.note("This proposal changed. Copy your edits before closing this draft.");
@@ -664,16 +678,21 @@ impl Desktop<'_> {
             if b.action(
                 "Save draft",
                 None,
-                primary(valid && !edit.body.trim().is_empty()),
+                primary(valid && some && !edit.body.trim().is_empty()),
             ) {
                 let body = match &comment_draft {
                     Some(draft) => comment::encode_edited(q, draft, &edit.body),
                     None => edit.body.trim().into(),
                 };
-                (self.send)(Command::Edit {
-                    id: q.id,
-                    revision: q.revision,
-                    body,
+                let (id, revision) = (q.id, q.revision);
+                (self.send)(match edit.scope {
+                    Some(scope) => Command::EditGuideline {
+                        id,
+                        revision,
+                        body,
+                        scope,
+                    },
+                    None => Command::Edit { id, revision, body },
                 });
             }
             if t.ghost_button(b.ui, b.x, b.y, BTN_MD, "Cancel", None) {
@@ -781,6 +800,8 @@ impl Desktop<'_> {
                                 body: comment_draft
                                     .as_ref()
                                     .map_or_else(|| q.body.clone(), |d| d.text.clone()),
+                                scope: matches!(q.change, Change::Guideline(_))
+                                    .then(|| self.s.proposed_scope(q)),
                             },
                         );
                     }
@@ -815,6 +836,7 @@ impl Desktop<'_> {
                                 body: comment_draft
                                     .as_ref()
                                     .map_or_else(|| q.body.clone(), |d| d.text.clone()),
+                                scope: None,
                             },
                         );
                     }

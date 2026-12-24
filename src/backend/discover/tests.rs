@@ -436,7 +436,7 @@ fn a_guideline_rests_on_what_the_person_wrote_and_never_on_an_event() {
 
 /// Has the Sorting Hat offer a guideline in its chat. What is null is left out.
 fn offer(s: &mut State, more: Value) -> Result<Id, String> {
-    let mut a = json!({"scope":"categorizer","name":"Titles","text":"Use short titles","reason":"They said so"});
+    let mut a = json!({"scope":["sorting_hat"],"name":"Titles","text":"Use short titles","reason":"They said so"});
     for (key, value) in more.as_object().unwrap() {
         a[key] = value.clone();
     }
@@ -457,7 +457,16 @@ fn the_chat_offers_guidelines_for_the_sorting_hat_alone_and_each_once() {
         ..hat_rule(7, "Tone", "Be brief")
     });
     for (more, why) in [
-        (json!({"scope":"general"}), "only be for the Sorting Hat"),
+        (
+            json!({"scope":["lead","subagents"]}),
+            "only be for the Sorting Hat",
+        ),
+        (
+            json!({"scope":["lead","sorting_hat"]}),
+            "only be for the Sorting Hat",
+        ),
+        (json!({"scope":[]}), "name one to three agents"),
+        (json!({"scope":null}), "scope: a new guideline needs one"),
         (json!({"text":"fold  them."}), "goes by this already"),
         (json!({"text":"Be brief"}), "goes by this already"),
         (
@@ -532,7 +541,7 @@ fn the_chat_offers_another_name_for_a_saved_guideline_with_or_without_another_te
         (target.to_owned(), original.to_owned(), body.to_owned())
     };
     for (more, why) in [
-        (json!({}), "give a name, a text or both"),
+        (json!({}), "goes by this already"),
         (json!({"name":"Pipelines"}), "goes by this already"),
         (json!({"name":"tone"}), "is called “Tone” already"),
         (json!({"name":"CI\nnoise"}), "on one line"),
@@ -549,11 +558,7 @@ fn the_chat_offers_another_name_for_a_saved_guideline_with_or_without_another_te
     let first = offer(&mut s, six(json!({"name":"CI noise"}))).unwrap();
     assert_eq!(
         card(&s, first),
-        of(
-            "categorizer · Pipelines → CI noise",
-            "Fold them",
-            "Fold them"
-        )
+        of("Pipelines → CI noise", "Fold them", "Fold them")
     );
     s.decide(first, 1, false).unwrap();
     let said = offer(&mut s, six(json!({"name":"CI noise"}))).unwrap_err();
@@ -568,11 +573,7 @@ fn the_chat_offers_another_name_for_a_saved_guideline_with_or_without_another_te
     }
     assert_eq!(
         card(&s, last),
-        of(
-            "categorizer · Pipelines → Failed builds",
-            "Fold them",
-            "Ignore them"
-        )
+        of("Pipelines → Failed builds", "Fold them", "Ignore them")
     );
     s.decide(last, 1, true).unwrap();
     let saved = |s: &State| {
@@ -599,7 +600,7 @@ fn a_lead_offers_another_name_or_text_for_a_guideline() {
         (json!({"text":"Be kind"}), "Replies", "Be kind"),
         (json!({"name":"Tone","text":"Be both"}), "Tone", "Be both"),
     ] {
-        let mut a = json!({"scope":"general","reason":"x","guideline_id":guideline_id(6)});
+        let mut a = json!({"reason":"x","guideline_id":guideline_id(6)});
         for (key, value) in more.as_object().unwrap() {
             a[key] = value.clone();
         }
@@ -612,6 +613,156 @@ fn a_lead_offers_another_name_or_text_for_a_guideline() {
         let g = &s.guidelines[0];
         assert_eq!((g.name.as_str(), g.text.as_str()), (name, text));
         assert_eq!(g.scope, GuidelineScope::lead_only());
+    }
+}
+
+/// Has a Lead offer a guideline.
+fn propose(s: &mut State, a: Value) -> Result<(Id, u64), String> {
+    let a = armageddon_agents::mcp::catalogue::parse(&a)?;
+    s.propose_guideline(1, a)?;
+    let p = s.proposals.last().unwrap();
+    Ok((p.id, p.revision))
+}
+
+#[test]
+fn a_lead_offers_a_guideline_for_any_mix_of_agents() {
+    let mut s = state();
+    for roles in [
+        json!(["lead"]),
+        json!(["subagents"]),
+        json!(["sorting_hat"]),
+        json!(["subagents", "lead"]),
+        json!(["lead", "sorting_hat"]),
+        json!(["lead", "subagents", "sorting_hat"]),
+    ] {
+        let a = json!({"scope":roles,"name":"Tone","text":"Be brief","reason":"x"});
+        let (id, revision) = propose(&mut s, a).unwrap();
+        assert_eq!(s.proposal(id).unwrap().target, "Tone");
+        s.decide(id, revision, true).unwrap();
+        let scope = s.guidelines.last().unwrap().scope;
+        let has = |role: &str| roles.as_array().unwrap().contains(&json!(role));
+        assert_eq!(
+            (scope.lead, scope.subagents, scope.sorting_hat),
+            (has("lead"), has("subagents"), has("sorting_hat")),
+            "{roles}"
+        );
+    }
+}
+
+/// Another wording by a Lead used to take a guideline away from the Sorting Hat.
+#[test]
+fn who_a_saved_guideline_is_for_changes_only_when_a_lead_says_so() {
+    let mut s = state();
+    s.guidelines.push(Guideline {
+        scope: GuidelineScope::all(),
+        ..hat_rule(6, "Tone", "Be brief")
+    });
+    for (more, text, scope) in [
+        (json!({"text":"Be kind"}), "Be kind", GuidelineScope::all()),
+        (
+            json!({"scope":["subagents"]}),
+            "Be kind",
+            GuidelineScope::subagents_only(),
+        ),
+        (
+            json!({"scope":["lead"],"text":"Be both"}),
+            "Be both",
+            GuidelineScope::lead_only(),
+        ),
+    ] {
+        let mut a = json!({"reason":"x","guideline_id":guideline_id(6)});
+        let more = more.as_object().unwrap().clone();
+        a.as_object_mut().unwrap().extend(more);
+        let (id, revision) = propose(&mut s, a.clone()).unwrap();
+        s.decide(id, revision, true).unwrap();
+        let g = &s.guidelines[0];
+        assert_eq!((g.name.as_str(), g.text.as_str()), ("Tone", text));
+        assert_eq!(g.scope, scope);
+        // There is nothing left to decide on.
+        let said = propose(&mut s, a).unwrap_err();
+        assert!(said.contains("saved like this already"), "{said}");
+    }
+}
+
+#[test]
+fn the_person_chooses_on_the_card_who_a_guideline_is_for() {
+    let mut s = state();
+    let rename = s.propose(Proposal {
+        change: Change::Rename(1),
+        body: "Payments".into(),
+        ..Default::default()
+    });
+    let a = json!({"scope":["lead"],"name":"Tone","text":"Be brief","reason":"x"});
+    let (id, _) = propose(&mut s, a).unwrap();
+    let edit = |id, revision, scope| Command::EditGuideline {
+        id,
+        revision,
+        body: "Be kind".into(),
+        scope,
+    };
+    let none = GuidelineScope::of(&[]);
+    let both = GuidelineScope::lead_and_subagents();
+    for (bad, why) in [
+        (edit(id, 1, none), "at least one role"),
+        (edit(id, 2, both), "has changed"),
+        (edit(rename, 1, both), "has changed"),
+    ] {
+        let said = s.command(bad).unwrap_err();
+        assert!(said.contains(why), "{said}");
+    }
+    s.command(edit(id, 1, both)).unwrap();
+    // The Lead hears of it.
+    let wake = &s.tasks.last().unwrap().prompt;
+    assert!(wake.contains("applies to: Lead · Subagents"), "{wake}");
+    // What they looked at before that can't be approved any more.
+    s.decide(id, 1, true).unwrap_err();
+    s.decide(id, 2, true).unwrap();
+    let g = &s.guidelines[0];
+    assert_eq!((g.name.as_str(), g.text.as_str()), ("Tone", "Be kind"));
+    assert_eq!(g.scope, both);
+}
+
+/// Otherwise its next wording would undo that, or reach the Leads.
+#[test]
+fn the_sorting_hat_leaves_a_card_that_the_person_has_extended_to_other_agents() {
+    let mut s = state();
+    let id = offer(&mut s, json!({})).unwrap();
+    s.command(Command::EditGuideline {
+        id,
+        revision: 1,
+        body: "Use short titles".into(),
+        scope: GuidelineScope::all(),
+    })
+    .unwrap();
+    for text in ["Use English titles", "Use short English titles"] {
+        let said = offer(&mut s, json!({"text":text})).unwrap_err();
+        assert!(said.contains("apply to other agents"), "{said}");
+    }
+    assert_eq!(s.proposal(id).unwrap().status, Status::Pending);
+    s.decide(id, 2, true).unwrap();
+    let g = &s.guidelines[0];
+    assert_eq!(
+        (g.text.as_str(), g.scope),
+        ("Use short titles", GuidelineScope::all())
+    );
+}
+
+#[test]
+fn a_card_without_a_scope_is_for_the_agents_of_whoever_offered_it() {
+    let mut s = state();
+    for (stream, scope) in [
+        (0, GuidelineScope::sorting_hat()),
+        (1, GuidelineScope::lead_and_subagents()),
+    ] {
+        let id = s.propose(Proposal {
+            stream,
+            change: Change::Guideline(0),
+            body: "Be brief".into(),
+            ..Default::default()
+        });
+        assert_eq!(s.proposed_scope(s.proposal(id).unwrap()), scope);
+        s.decide(id, 1, true).unwrap();
+        assert_eq!(s.guidelines.last().unwrap().scope, scope);
     }
 }
 

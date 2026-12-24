@@ -468,6 +468,7 @@ fn proposals(s: &mut State) -> Result<(), &'static str> {
         stream: CI,
         change: Change::Guideline(0),
         target: "Event categorization".into(),
+        payload: serde_json::json!({"scope": GuidelineScope::sorting_hat()}),
         body: "Group cache warnings from the same GitLab pipeline into one workstream, even when the jobs run on different runners.".into(),
         ..Default::default()
     });

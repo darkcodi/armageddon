@@ -1,5 +1,5 @@
 //! Value types shared across the desktop and its embedded coordinator.
-use armageddon_agents::mcp::catalogue::Choice;
+use armageddon_agents::mcp::catalogue::{Choice, GuidelineRole};
 use serde::{Deserialize, Serialize};
 use std::{borrow::Cow, collections::BTreeMap};
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -472,6 +472,28 @@ impl GuidelineScope {
         }
     }
 
+    pub fn of(roles: &[GuidelineRole]) -> Self {
+        Self {
+            lead: roles.contains(&GuidelineRole::Lead),
+            subagents: roles.contains(&GuidelineRole::Subagents),
+            sorting_hat: roles.contains(&GuidelineRole::SortingHat),
+        }
+    }
+
+    pub fn roles(self) -> Vec<GuidelineRole> {
+        let mut roles = Vec::with_capacity(3);
+        if self.lead {
+            roles.push(GuidelineRole::Lead);
+        }
+        if self.subagents {
+            roles.push(GuidelineRole::Subagents);
+        }
+        if self.sorting_hat {
+            roles.push(GuidelineRole::SortingHat);
+        }
+        roles
+    }
+
     pub const fn is_empty(self) -> bool {
         !self.lead && !self.subagents && !self.sorting_hat
     }
@@ -752,6 +774,11 @@ impl Proposal {
             self.status,
             Status::Pending | Status::Countdown(_) | Status::Unknown
         ) || self.undelivered && self.failed_send()
+    }
+
+    /// The scope that a guideline was offered with, or that the person has chosen on its card.
+    pub fn scope(&self) -> Option<GuidelineScope> {
+        serde_json::from_value(self.payload["scope"].clone()).ok()
     }
 
     // These proposal kinds originate only from Lead turns. File consent,
@@ -1100,6 +1127,22 @@ impl State {
     pub fn proposal(&self, id: Id) -> Option<&Proposal> {
         self.proposals.iter().find(|p| p.id == id)
     }
+    /// Who a proposed guideline is for. Its card shows this, and approving it saves this. Without a
+    /// scope of its own, it is for the agents of the saved one, or for whoever offered it: what the
+    /// Sorting Hat offers never reaches a Lead unless the person says so.
+    pub fn proposed_scope(&self, p: &Proposal) -> GuidelineScope {
+        let saved = || {
+            self.guidelines
+                .iter()
+                .find(|g| p.change == Change::Guideline(g.id))
+        };
+        p.scope()
+            .or_else(|| saved().map(|g| g.scope))
+            .unwrap_or_else(|| match p.stream {
+                0 => GuidelineScope::sorting_hat(),
+                _ => GuidelineScope::lead_and_subagents(),
+            })
+    }
     pub fn discovery(&self, id: Id) -> Option<&crate::discovery::Discovery> {
         self.reviews.iter().find(|r| r.id == id)
     }
@@ -1401,6 +1444,13 @@ pub enum Command {
         id: Id,
         revision: u64,
         body: String,
+    },
+    /// An edit of a guideline that waits, with the agents that it is for.
+    EditGuideline {
+        id: Id,
+        revision: u64,
+        body: String,
+        scope: GuidelineScope,
     },
     Decide {
         id: Id,

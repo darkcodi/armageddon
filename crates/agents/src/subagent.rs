@@ -91,6 +91,7 @@ mod tests {
             workstream_summary: Some("PAY-42 rounding bug".into()),
             guidelines: vec![GuidelineEntry {
                 id: None,
+                scope: Vec::new(),
                 name: "Review limit".into(),
                 text: "Don't review more than 1 MR in each subagent.".into(),
             }],

@@ -137,7 +137,12 @@ if task == "Shorter":
         (&told["history"], &told["events"]),
         (&json!([]), &json!([]))
     );
-    assert!(lab.last("guidance").contains("Use short titles."));
+    let guidance = lab.last("guidance");
+    assert!(guidance.contains("Use short titles."));
+    assert!(
+        guidance.contains(r#""scope":["sorting_hat"]"#),
+        "{guidance}"
+    );
     let c = &told["candidates"][0];
     let timeline = c["timeline"].as_str().unwrap();
     assert!(timeline.contains("the first try was pay/api!77") && !timeline.contains("Lunch"));
@@ -499,7 +504,7 @@ note("bridges", bridges())
 event = dict(bridge="connection-{slack}", id="slack:event:1")
 for name, args in [
     ("propose_routing", dict(event=event, propose="Owned", proposal_key="new_1", reason="x")),
-    ("propose_guideline", dict(scope="categorizer", name="First", text="Sort their messages first.", reason="x")),
+    ("propose_guideline", dict(scope=["sorting_hat"], name="First", text="Sort their messages first.", reason="x")),
     ("propose_action", dict(bridge="connection-{gl}", kind="change.approve", payload=dict(), why_now="x", sources=[event])),
     ("find_related_events", dict(text="x")),
     ("workstream_note", dict(workstream="x", text="x")),
@@ -1058,7 +1063,7 @@ fn the_sorting_hat_hears_of_a_guideline_that_the_person_has_edited() {
     plan(
         &lab,
         r##"
-def offer(text): return call("propose_guideline", scope="categorizer", name="Titles", text=text, reason="They said so")
+def offer(text): return call("propose_guideline", scope=["sorting_hat"], name="Titles", text=text, reason="They said so")
 if task == "I prefer short titles": note("offer", offer("Use short titles"))
 else:
     note("again", offer("Use short English titles"))

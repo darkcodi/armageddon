@@ -96,6 +96,27 @@ impl Page<'_> {
         self.action_at(self.end(), name, glyph, style).0
     }
 
+    /// Which agents a guideline is for.
+    pub fn scope(&mut self, scope: &mut GuidelineScope) {
+        let (x, p) = (self.x, self.ui.painter().clone());
+        label(&p, x, self.y + 10., "Applies to", 15., "M", self.t.text);
+        self.y += 31.;
+        let mut left = x;
+        for (key, name, flag) in [
+            ("scope-lead", "Lead", &mut scope.lead),
+            ("scope-subagents", "Subagents", &mut scope.subagents),
+            ("scope-sorting-hat", "Sorting Hat", &mut scope.sorting_hat),
+        ] {
+            left += self.t.checkbox(self.ui, left, self.y, key, name, flag) + 10.;
+        }
+        self.y += BTN_MD + 22.;
+        if scope.is_empty() {
+            let hint = "Select at least one role.";
+            label(&p, x, self.y - 6., hint, 13., "M", self.t.warning_text);
+            self.y += 18.;
+        }
+    }
+
     pub fn field(
         &mut self,
         name: &str,

@@ -36,6 +36,12 @@ pub(super) fn proposal_summary(p: &Proposal) -> String {
     if !target.is_empty() {
         parts.push(format!("target: {target}"));
     }
+    if let Some(scope) = p
+        .scope()
+        .filter(|_| matches!(p.change, Change::Guideline(_)))
+    {
+        parts.push(format!("applies to: {}", scope.summary()));
+    }
     let body = clip_text(&p.body, 512);
     if !body.is_empty() {
         parts.push(format!("body: {body}"));
@@ -816,6 +822,23 @@ impl State {
                 );
                 self.wake_user_action(edited.stream, note, edited.events);
             }
+            EditGuideline {
+                id,
+                revision,
+                body,
+                scope,
+            } => {
+                if scope.is_empty() {
+                    return Err("Select at least one role for the guideline".into());
+                }
+                let mut all = self.proposals.iter_mut();
+                let p = all
+                    .find(|p| p.id == id && p.revision == revision)
+                    .filter(|p| matches!(p.change, Change::Guideline(_)))
+                    .ok_or("The proposal has changed")?;
+                p.payload = serde_json::json!({"scope": scope, "name": p.payload["name"]});
+                self.command(Edit { id, revision, body })?;
+            }
             Decide {
                 id,
                 revision,
@@ -1246,25 +1269,9 @@ impl State {
             Change::Rename(id) => self.rename(id, &p.body)?,
             Change::Group(id) => self.set_group(id, &p.body)?,
             Change::Guideline(g) => {
-                let existing = self
-                    .guidelines
-                    .iter()
-                    .find(|r| r.id == g)
-                    .map(|r| (r.scope, r.name.clone()));
-                let payload_scope = p
-                    .payload
-                    .as_str()
-                    .or_else(|| p.payload.get("scope").and_then(|v| v.as_str()));
-                let scope = match payload_scope {
-                    Some("categorizer") => GuidelineScope::sorting_hat(),
-                    Some(_) => match existing.as_ref().map(|(s, _)| *s) {
-                        Some(s) if (s.lead || s.subagents) && !s.sorting_hat => s,
-                        _ => GuidelineScope::lead_and_subagents(),
-                    },
-                    None => existing
-                        .as_ref()
-                        .map_or_else(GuidelineScope::default, |(s, _)| *s),
-                };
+                let scope = self.proposed_scope(&p);
+                let mut saved = self.guidelines.iter();
+                let existing = saved.find(|r| r.id == g).map(|r| r.name.clone());
                 let name = p
                     .payload
                     .get("name")
@@ -1272,7 +1279,7 @@ impl State {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned)
-                    .or_else(|| existing.map(|(_, n)| n))
+                    .or(existing)
                     .unwrap_or_else(|| p.target.trim().to_owned());
                 self.guideline(g, p.base, name, Some(p.body), scope)?;
                 if by_user {

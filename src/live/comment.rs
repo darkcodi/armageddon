@@ -1186,6 +1186,7 @@ mod tests {
             TextEditState {
                 revision: 4,
                 body: "Updated note.".into(),
+                scope: None,
             },
         );
         let mut sent = Vec::new();

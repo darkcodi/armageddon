@@ -388,6 +388,7 @@ impl Desktop<'_> {
                 self.v.rule = TextEditState {
                     revision: g.revision,
                     body: g.text.clone(),
+                    scope: None,
                 };
                 self.v.go(Guideline(g.id));
             }
@@ -418,45 +419,7 @@ impl Desktop<'_> {
             "e.g. Incident update checklist",
             46.,
         );
-        label(
-            a.ui.painter(),
-            a.x,
-            a.y + 10.,
-            "Applies to",
-            15.,
-            "M",
-            a.t.text,
-        );
-        a.y += 31.;
-        let mut x = a.x;
-        for (key, name, flag) in [
-            ("scope-lead", "Lead", &mut self.v.rule_scope.lead),
-            (
-                "scope-subagents",
-                "Subagents",
-                &mut self.v.rule_scope.subagents,
-            ),
-            (
-                "scope-sorting-hat",
-                "Sorting Hat",
-                &mut self.v.rule_scope.sorting_hat,
-            ),
-        ] {
-            x += a.t.checkbox(a.ui, x, a.y, key, name, flag) + 10.;
-        }
-        a.y += BTN_MD + 22.;
-        if self.v.rule_scope.is_empty() {
-            label(
-                a.ui.painter(),
-                a.x,
-                a.y - 6.,
-                "Select at least one role.",
-                13.,
-                "M",
-                a.t.warning_text,
-            );
-            a.y += 18.;
-        }
+        a.scope(&mut self.v.rule_scope);
         let edit = &mut self.v.rule;
         a.field("Instruction", &mut edit.body, "When…", 170.);
         if id != 0 && self.v.confirm {

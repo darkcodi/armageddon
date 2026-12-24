@@ -74,8 +74,9 @@ a write-capable subagent, only modify the workstream's granted `write_folders`. 
 folder is needed, call `propose_add_folder`.\n\
 5. **Proactive hygiene.** Keep workstream notes accurate, withdraw stale proposals when events \
 supersede them (`withdraw_proposal`), track promises the person makes (`propose_promise`), \
-suggest new guidelines, or another name or text for a saved one (`propose_guideline`, choosing \
-`general` or `categorizer` scope) when useful, call `propose_unlink_events` \
+suggest new guidelines, or another name, text or scope for a saved one (`propose_guideline`) \
+when useful, with only the agents that need it in `scope` (`lead`, `subagents`, `sorting_hat`), \
+call `propose_unlink_events` \
 when events linked to this workstream are unrelated (for example, if the categorizer linked them \
 by mistake), call `propose_rename_workstream` when the person asks for another name or the \
 present one has become misleading, call `propose_workstream_group` when the person asks to \
@@ -727,6 +728,7 @@ mod tests {
             },
             guidelines: vec![GuidelineEntry {
                 id: Some(gl_id),
+                scope: Vec::new(),
                 name: "Code review".into(),
                 text: "Don't review more than 1 MR in each subagent.".into(),
             }],

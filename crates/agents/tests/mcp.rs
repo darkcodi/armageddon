@@ -641,6 +641,43 @@ fn no_word_the_model_reads_says_that_a_review_has_made_something() {
 }
 
 #[test]
+fn a_guideline_names_the_agents_that_it_is_for() {
+    let schema = input_schema(McpTool::ProposeGuideline);
+    let roles = schema["properties"]["scope"].to_string();
+    for role in ["lead", "subagents", "sorting_hat"] {
+        assert!(roles.contains(&format!("\"{role}\"")), "{roles}");
+    }
+    assert_eq!(schema["required"], json!(["reason"]));
+    let id = "gl_00000000000000000000000006";
+    for (args, why) in [
+        (
+            json!({"scope":["lead"],"name":"Tone","text":"Be brief"}),
+            "",
+        ),
+        (
+            json!({"guideline_id":id,"scope":["sorting_hat","subagents"]}),
+            "",
+        ),
+        (json!({"guideline_id":id,"name":"Tone"}), ""),
+        (json!({"guideline_id":id}), "a name, a text or a scope"),
+        (json!({"name":"Tone","text":"Be brief"}), "scope: a new"),
+        (json!({"scope":["lead"],"text":"Be brief"}), "name: a new"),
+        (json!({"scope":["lead"],"name":"Tone"}), "text: a new"),
+        (json!({"guideline_id":id,"scope":[]}), "scope: name one"),
+        (json!({"guideline_id":id,"scope":["hat"]}), "hat"),
+        (json!({"guideline_id":id,"scope":"general"}), "general"),
+    ] {
+        let mut args = args;
+        args["reason"] = json!("They said so");
+        let said = catalogue::parse::<catalogue::ProposeGuideline>(&args);
+        match said {
+            Ok(_) => assert!(why.is_empty(), "{args}"),
+            Err(said) => assert!(!why.is_empty() && said.contains(why), "{args}: {said}"),
+        }
+    }
+}
+
+#[test]
 fn an_edit_of_a_review_is_read_exactly_or_refused_with_the_place() {
     let schema = input_schema(McpTool::ReviewEdit);
     let kinds = schema["properties"]["operations"]["items"]["oneOf"].as_array();
@@ -714,7 +751,7 @@ fn an_edit_of_a_review_is_read_exactly_or_refused_with_the_place() {
     let mut quiet = rule.clone();
     quiet.as_object_mut().unwrap().remove("their_words");
     let mut lead = rule;
-    lead["scope"] = json!("general");
+    lead["scope"] = json!(["lead"]);
     for (bad, why) in [
         (json!({"op":"create","title":"Retries"}), "name a candidate"),
         (json!({"op":"create","title":" ","candidate":1}), "title"),

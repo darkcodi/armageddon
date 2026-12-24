@@ -133,6 +133,7 @@ fn payload(
         .iter()
         .map(|g| prompt::GuidelineEntry {
             id: format!("gl_{:026}", g.id).parse().ok(),
+            scope: g.scope.roles(),
             name: g.display_name().into_owned(),
             text: g.text.clone(),
         })
@@ -283,7 +284,8 @@ async fn once(
              workstream to a group (groups only arrange the person's list; reuse the spelling of \
              a group in streams, and set group in propose_routing or update_workstream_proposal \
              for a new one); and propose_guideline to propose a new sorting guideline, or \
-             another name, another text or both for a saved one. \
+             another name, another text or both for a saved one (its scope is always \
+             `sorting_hat` alone). \
              Never claim a workstream was created or an active workstream's name, group, links or \
              guidelines were changed—all proposals require the person's review.\n\n\
              {}\n\n{BRIDGE_TOOLS}",

@@ -2,23 +2,6 @@
 use super::*;
 
 impl Harness {
-    /// Press at one point, move to the other in a few steps and let go.
-    fn drag(&mut self, from: Pos2, to: Pos2) {
-        let button = |pos, pressed| Event::PointerButton {
-            pos,
-            button: PointerButton::Primary,
-            pressed,
-            modifiers: Modifiers::NONE,
-        };
-        self.frame(vec![Event::PointerMoved(from), button(from, true)]);
-        for i in 1..=4 {
-            let at = from + (to - from) * (i as f32 / 4.);
-            self.frame(vec![Event::PointerMoved(at)]);
-        }
-        self.frame(vec![Event::PointerMoved(to), button(to, false)]);
-        self.frame(vec![]);
-    }
-
     /// Where the page's title is drawn.
     fn title(&mut self) -> Pos2 {
         let texts = self.frame(vec![]);

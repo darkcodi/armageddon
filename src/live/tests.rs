@@ -124,6 +124,35 @@ impl Harness {
             self.frame(vec![]);
         }
     }
+
+    /// Press at one point, move to the other in a few steps and let go.
+    fn drag(&mut self, from: Pos2, to: Pos2) {
+        self.hold(from, to);
+        self.release(to);
+    }
+
+    /// Press at one point and move to the other in a few steps.
+    fn hold(&mut self, from: Pos2, to: Pos2) {
+        self.frame(vec![Event::PointerMoved(from), button(from, true)]);
+        for i in 1..=4 {
+            let at = from + (to - from) * (i as f32 / 4.);
+            self.frame(vec![Event::PointerMoved(at)]);
+        }
+    }
+
+    fn release(&mut self, at: Pos2) {
+        self.frame(vec![Event::PointerMoved(at), button(at, false)]);
+        self.frame(vec![]);
+    }
+}
+
+fn button(pos: Pos2, pressed: bool) -> Event {
+    Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    }
 }
 
 fn key(key: Key) -> Event {

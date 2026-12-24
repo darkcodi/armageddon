@@ -1,4 +1,5 @@
-//! Groups of workstreams: in the sidebar, beside the name in the header and on the New page.
+//! Groups of workstreams: in the sidebar, where one can be dragged to another, beside the name in
+//! the header and on the New page.
 use super::*;
 
 /// Workstream 5, "Investigate", in no group; 6, "Checkout", and 7, "Refunds", in "Payments"; and
@@ -109,6 +110,142 @@ fn a_workstream_moves_to_a_group_from_its_header() {
     press(&mut h, "Payments", false);
     press(&mut h, "No group", false);
     assert_eq!(moved(&h)[2..], [(6, "")]);
+}
+
+/// Drags a workstream in the sidebar onto another text in it.
+fn drop_on(h: &mut Harness, name: &str, target: &str) {
+    let from = at(h, name, true);
+    let to = at(h, target, true);
+    h.drag(from, to);
+}
+
+#[test]
+fn a_workstream_dropped_on_a_group_in_the_sidebar_moves_there() {
+    let mut h = grouped();
+    // On the name of the group or on any workstream in it.
+    drop_on(&mut h, "Investigate", "Payments");
+    drop_on(&mut h, "Investigate", "Refunds");
+    drop_on(&mut h, "Checkout", "Release");
+    // A group whose workstreams are hidden takes it too.
+    press(&mut h, "Platform", true);
+    drop_on(&mut h, "Refunds", "Platform");
+    let moves = [
+        (5, "Payments"),
+        (5, "Payments"),
+        (6, "Platform"),
+        (7, "Platform"),
+    ];
+    assert_eq!(moved(&h), moves);
+    // Nothing else happened, and the page is still the same.
+    assert_eq!(h.commands.len(), moves.len());
+    assert_eq!(h.live.screen, Chat(5));
+}
+
+#[test]
+fn a_workstream_dropped_above_the_groups_leaves_its_group() {
+    let mut h = grouped();
+    drop_on(&mut h, "Checkout", "Investigate");
+    assert_eq!(moved(&h), [(6, "")]);
+    // The heading of the list, for when each workstream is in a group.
+    h.state.streams[0].group = "Platform".into();
+    drop_on(&mut h, "Refunds", "Workstreams");
+    assert_eq!(moved(&h)[1..], [(7, "")]);
+}
+
+#[test]
+fn a_workstream_dropped_anywhere_else_stays_in_its_group() {
+    let mut h = grouped();
+    for target in ["Payments", "Refunds", "Proposals", "Events"] {
+        drop_on(&mut h, "Checkout", target);
+    }
+    drop_on(&mut h, "Investigate", "Workstreams");
+    let from = at(&mut h, "Checkout", true);
+    let group = at(&mut h, "Platform", true);
+    h.drag(from, pos2(SIDE + 200., group.y));
+    h.drag(from, pos2(from.x, group.y + 200.));
+    assert!(h.commands.is_empty(), "{:?}", moved(&h));
+
+    // Escape puts it back, also over another group.
+    h.hold(from, group);
+    h.frame(vec![key(Key::Escape)]);
+    h.release(group);
+    assert!(h.commands.is_empty(), "{:?}", moved(&h));
+    assert_eq!(h.live.screen, Chat(5));
+}
+
+#[test]
+fn a_click_that_slips_onto_the_next_row_opens_the_workstream() {
+    let mut h = grouped();
+    h.live.go(Queue);
+    let row = at(&mut h, "Investigate", true);
+    let from = pos2(100., row.y + 18.5);
+    let to = pos2(100., row.y + 24.);
+    h.drag(from, to);
+    assert!(h.commands.is_empty(), "{:?}", moved(&h));
+    assert_eq!(h.live.screen, Chat(5));
+    // From there, a longer way is a drag onto the group below.
+    h.drag(from, to + vec2(20., 0.));
+    assert_eq!(moved(&h), [(5, "Payments")]);
+}
+
+#[test]
+fn a_dragged_workstream_is_shown_at_the_pointer() {
+    let mut h = grouped();
+    let from = at(&mut h, "Investigate", true);
+    let to = at(&mut h, "Release", true);
+    h.hold(from, to);
+    let near = |labels: &[(String, Pos2)]| {
+        let mut names = labels.iter().filter(|(t, _)| t == "Investigate");
+        names.any(|(_, pos)| pos.distance(to) < 120.)
+    };
+    assert!(near(&h.frame(vec![])));
+    h.release(to);
+    assert!(!near(&h.frame(vec![])));
+}
+
+#[test]
+fn a_workstream_moves_to_a_group_among_the_icons() {
+    let mut h = grouped();
+    let from = at(&mut h, "Investigate", true).y;
+    let to = at(&mut h, "Release", true).y;
+    h.live.small = true;
+    h.frame(vec![]);
+    h.drag(pos2(34., from), pos2(34., to));
+    assert_eq!(moved(&h), [(5, "Platform")]);
+}
+
+#[test]
+fn a_drag_to_the_edge_of_a_long_list_reaches_the_groups_below() {
+    let mut h = grouped();
+    for id in 100..130 {
+        h.state.streams.push(Workspace {
+            id,
+            name: format!("Work {id}"),
+            ..Default::default()
+        });
+    }
+    let bottom = h.size.y - 70.;
+    let from = at(&mut h, "Investigate", true);
+    assert!(at(&mut h, "Platform", true).y > h.size.y);
+    h.hold(from, pos2(from.x, bottom));
+    for _ in 0..300 {
+        h.frame(vec![]);
+    }
+    let group = at(&mut h, "Platform", true);
+    assert!(group.y < bottom, "{group}");
+    h.release(group);
+    assert_eq!(moved(&h), [(5, "Platform")]);
+
+    // And back up, to leave the group.
+    let from = at(&mut h, "Release", true);
+    h.hold(from, pos2(from.x, 256.));
+    for _ in 0..300 {
+        h.frame(vec![]);
+    }
+    let first = at(&mut h, "Investigate", true);
+    assert!(first.y > 252., "{first}");
+    h.release(first);
+    assert_eq!(moved(&h)[1..], [(8, "")]);
 }
 
 #[test]

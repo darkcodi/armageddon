@@ -20,6 +20,8 @@ enum Act {
     Write(String),
     /// To the end of the page.
     Scroll,
+    /// From one text to another, without letting go.
+    Drag(&'static str, &'static str),
 }
 
 impl Act {
@@ -48,6 +50,22 @@ impl Act {
             }
             (Self::Click(_) | Self::ClickLast(_), 2) => vec![Event::PointerGone],
             (Self::Write(text), 0) => vec![Event::Text(text.clone())],
+            (Self::Drag(from, to), 0 | 1) => {
+                let name = if frame == 0 { from } else { to };
+                let Some((_, pos)) = shapes.iter().find(|(text, _)| text == name) else {
+                    return vec![];
+                };
+                let mut events = vec![Event::PointerMoved(*pos)];
+                if frame == 0 {
+                    events.push(Event::PointerButton {
+                        pos: *pos,
+                        button: PointerButton::Primary,
+                        pressed: true,
+                        modifiers: Modifiers::NONE,
+                    });
+                }
+                events
+            }
             (Self::Scroll, 0) => vec![Event::PointerMoved(middle)],
             (Self::Scroll, 1) => vec![Event::MouseWheel {
                 source: MouseWheelSource::Wheel,
@@ -185,6 +203,8 @@ pub fn generate(only: &str) -> Result<(), Box<dyn std::error::Error>> {
             ("groups", Chat(checkout)),
             ("groups-narrow", Chat(checkout)),
             ("group-picker", Chat(checkout)),
+            ("group-drag", Chat(checkout)),
+            ("group-drag-out", Chat(checkout)),
             ("group-proposal", Review(state.next + 1)),
             ("group-new", New),
             ("guideline-update", review(Change::Guideline(guideline))?),
@@ -275,6 +295,8 @@ pub fn generate(only: &str) -> Result<(), Box<dyn std::error::Error>> {
                 "setup-tools" => ["GitLab", "Slack", "Jira"].map(Act::Click).into(),
                 "setup-connect" => vec![Act::Click("From now on"), Act::Click("Last 30 days")],
                 "group-picker" => vec![Act::ClickLast("Payments")],
+                "group-drag" => vec![Act::Drag("Auth migration", "Webhook retries")],
+                "group-drag-out" => vec![Act::Drag("Webhook retries", "Workstreams")],
                 "review-message-long" => vec![
                     Act::Click("Tell me what you’d like to change…"),
                     Act::Write("Put the payment retries and the OAuth migration together, because Priya works on both of them this week. Leave out what is only about the weekly report, and call the rest Payments follow-ups.".into()),
@@ -839,6 +861,13 @@ pub fn generate(only: &str) -> Result<(), Box<dyn std::error::Error>> {
                 if name == "linked-events" {
                     input.events.push(Event::PointerMoved(pos2(568., 202.)));
                 } else if round == 0 {
+                    // The page before may have left something dragged.
+                    input.events.push(Event::PointerButton {
+                        pos: Pos2::ZERO,
+                        button: PointerButton::Primary,
+                        pressed: false,
+                        modifiers: Modifiers::NONE,
+                    });
                     input.events.push(Event::PointerGone);
                 }
                 if name == "review-matches" && round == 1 {

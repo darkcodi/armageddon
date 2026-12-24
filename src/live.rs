@@ -1053,6 +1053,60 @@ impl Desktop<'_> {
         }
     }
 
+    /// A workstream that is dragged in the sidebar moves to the group that it is dropped on.
+    fn drag_to_group(
+        &mut self,
+        ui: &Ui,
+        t: &Theme,
+        w: f32,
+        stream: &domain::Workspace,
+        zones: &[(&str, Rect)],
+        mark: layers::ShapeIdx,
+    ) {
+        let Some(pos) = ui.input(|i| i.pointer.interact_pos()) else {
+            return;
+        };
+        let over = |r: &Rect| (0. ..w).contains(&pos.x) && r.y_range().contains(pos.y);
+        let mut others = zones.iter().filter(|(group, _)| *group != stream.group);
+        let target = others.find(|(_, r)| over(r));
+        // A click that slipped onto the row beside it is still a click.
+        let (released, moved) = ui.input(|i| {
+            let pointer = &i.pointer;
+            (pointer.any_released(), pointer.is_decidedly_dragging())
+        });
+        if released {
+            if let Some((group, _)) = target.filter(|_| moved) {
+                (self.send)(Command::Group(stream.id, (*group).to_owned()));
+            }
+            return;
+        }
+        if let Some((_, r)) = target {
+            // Behind the rows, and its edge in front of the one that is open.
+            let p = ui.painter();
+            p.set(mark, Shape::rect_filled(*r, RADIUS_MD, t.hover));
+            p.rect_stroke(*r, RADIUS_MD, (1.5, t.orange), StrokeKind::Inside);
+        }
+        let layer = LayerId::new(Order::Tooltip, ui.scope_id().with("dragged"));
+        let p = ui.ctx().layer_painter(layer);
+        let width = measure(&p, &stream.name, 14., "M").min(200.);
+        let r = rect(pos.x + 10., pos.y + 8., width + 50., 34.);
+        p.rect(r, RADIUS_MD, t.pop, (1., t.line), StrokeKind::Inside);
+        let cy = r.center().y;
+        let at = pos2(r.left() + 19., cy);
+        sprite(&p, stream.id as usize, at, 1.4, t.dark);
+        fit(
+            &p,
+            r.left() + 37.,
+            cy,
+            &stream.name,
+            width + 1.,
+            14.,
+            "M",
+            t.text,
+        );
+        ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+    }
+
     /// Enter and a click elsewhere save the name, Escape doesn't.
     fn name_field(&mut self, ui: &mut Ui, t: &Theme, r: Rect) {
         let Some(naming) = &mut self.v.naming else {
@@ -1227,6 +1281,7 @@ impl Desktop<'_> {
         } else {
             "Workstreams"
         };
+        let mark = p.add(Shape::Noop);
         if full {
             label(p, 24., 231., heading, 13., "M", t.subtle);
         }
@@ -1272,6 +1327,10 @@ impl Desktop<'_> {
         };
         let floor = h - 64. - 34. * lines as f32;
         let area = rect(0., 252., w, height.min(floor - 252.).max(1.));
+        let dragged = DragAndDrop::payload::<Dragged>(ui.ctx()).filter(|_| section.is_none());
+        let dragged = dragged.and_then(|dragged| state.stream(dragged.0));
+        // Each group and where it is in view. The first is for no group, with the list's heading.
+        let mut zones = vec![("", rect(13., 213., w - 26., 36.))];
         let mut list = ui.new_child(UiBuilder::new().max_rect(area).id_salt(heading));
         list.set_clip_rect(area);
         // The rows are only painted, so it would shrink to no width and miss the wheel.
@@ -1309,11 +1368,16 @@ impl Desktop<'_> {
                 }
                 return;
             }
+            if dragged.is_some() && height > area.height() {
+                scroll_at_edge(ui, area);
+            }
             for row in &listed {
                 let stream = match *row {
                     Listed::Stream(stream) => stream,
                     Listed::Group(name, folded, waits) => {
                         let at = cy - 4.;
+                        zones.push((name, Rect::NOTHING));
+                        cover(&mut zones, rect(13., at - 14., w - 26., 28.), area);
                         if group_heading(ui, t, w, at, name, folded) {
                             if folded {
                                 self.v.folded.remove(name);
@@ -1330,6 +1394,11 @@ impl Desktop<'_> {
                     }
                 };
                 let id = stream.id;
+                cover(&mut zones, rect(13., cy - 19., w - 26., 38.), area);
+                let opacity = ui.opacity();
+                if dragged.is_some_and(|w| w.id == id) {
+                    ui.multiply_opacity(0.4);
+                }
                 let stream_waiting = waiting.iter().any(|item| item.stream() == id);
                 let stream_running = running.contains(&id);
                 if nav(
@@ -1356,6 +1425,7 @@ impl Desktop<'_> {
                     };
                     ui.painter().circle_filled(at, r, t.orange);
                 }
+                ui.set_opacity(opacity);
                 cy += 42.;
             }
             if archive
@@ -1377,6 +1447,9 @@ impl Desktop<'_> {
                 self.v.go(Archive);
             }
         });
+        if let Some(stream) = dragged {
+            self.drag_to_group(ui, t, w, stream, &zones, mark);
+        }
         if full && floor - area.bottom() > 90. {
             let height = (floor - area.bottom() - 6.).min(176.);
             p.image(
@@ -1674,6 +1747,36 @@ fn listed<'a>(
     rows
 }
 
+/// The workstream that is dragged in the sidebar.
+struct Dragged(Id);
+
+/// Adds a row to the last of the groups, as far as it is in view.
+fn cover(zones: &mut [(&str, Rect)], row: Rect, area: Rect) {
+    let seen = row.intersect(area);
+    if let Some((_, zone)) = zones.last_mut().filter(|_| seen.is_positive()) {
+        *zone = zone.union(seen);
+    }
+}
+
+/// Scrolls the list while something is dragged near its top or bottom, where the wheel does
+/// nothing.
+fn scroll_at_edge(ui: &Ui, area: Rect) {
+    let (pos, dt) = ui.input(|i| (i.pointer.interact_pos(), i.stable_dt.min(0.1)));
+    let Some(pos) = pos.filter(|pos| area.x_range().contains(pos.x)) else {
+        return;
+    };
+    let near = |edge: f32| (pos.y - edge).abs() < 32.;
+    let way = if near(area.top()) {
+        1.
+    } else if near(area.bottom()) {
+        -1.
+    } else {
+        return;
+    };
+    ui.scroll_with_delta_animation(vec2(0., way * 480. * dt), style::ScrollAnimation::none());
+    ui.ctx().request_repaint();
+}
+
 /// The heading of a group in the sidebar. A click hides its workstreams or shows them again.
 fn group_heading(ui: &Ui, t: &Theme, w: f32, cy: f32, name: &str, folded: bool) -> bool {
     let p = ui.painter();
@@ -1733,9 +1836,19 @@ fn nav(ui: &Ui, t: &Theme, w: f32, cy: f32, item: NavRow<'_>) -> bool {
     let full = w > 100.;
     let r = rect(13., cy - 19., w - 26., 38.);
     let key = item.glyph.map(Icon::key).unwrap_or("hat");
+    let sense = if item.stream.is_some() {
+        Sense::click_and_drag()
+    } else {
+        Sense::click()
+    };
     let row = ui
-        .interact(r, ui.scope_id().with((key, item.stream)), Sense::click())
+        .interact(r, ui.scope_id().with((key, item.stream)), sense)
         .on_hover_cursor(CursorIcon::PointingHand);
+    if let Some(id) = item.stream
+        && row.drag_started_by(PointerButton::Primary)
+    {
+        DragAndDrop::set_payload(ui.ctx(), Dragged(id));
+    }
     if item.selected {
         t.box_at(p, r, RADIUS_MD);
     } else if row.hovered() || row.has_focus() {

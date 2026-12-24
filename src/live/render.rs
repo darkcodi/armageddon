@@ -166,6 +166,9 @@ pub fn generate(only: &str) -> Result<(), Box<dyn std::error::Error>> {
             ("guideline-proposal", review(Change::Guideline(0))?),
             ("push", review(Change::Push)?),
             ("suggestion", review(Change::Create)?),
+            ("rename", Chat(checkout)),
+            ("rename-proposal", Review(state.next + 1)),
+            ("rename-queue", Queue),
             ("guideline-update", review(Change::Guideline(guideline))?),
             ("reply-unlinked", Review(state.next + 1)),
             ("mr-comment", Review(state.next + 1)),
@@ -557,6 +560,23 @@ pub fn generate(only: &str) -> Result<(), Box<dyn std::error::Error>> {
                     ..Default::default()
                 });
                 preview.events.push(msg);
+            }
+            app.naming = (name == "rename").then(|| Naming {
+                stream: checkout,
+                text: "Checkout timeouts".into(),
+                begun: false,
+                sent: false,
+            });
+            if name == "rename-proposal" || name == "rename-queue" {
+                preview.proposals.push(Proposal {
+                    id: state.next + 1,
+                    stream: checkout,
+                    change: Change::Rename(checkout),
+                    original: "Checkout timeouts".into(),
+                    body: "Checkout retries".into(),
+                    note: "The timeouts are fixed. What is left is how often it retries.".into(),
+                    ..Default::default()
+                });
             }
             if name == "permission" {
                 preview.proposals.push(Proposal {

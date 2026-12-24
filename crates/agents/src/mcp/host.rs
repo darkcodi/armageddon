@@ -21,9 +21,10 @@ use sha2::{Digest, Sha256};
 use super::catalogue::{
     AskUser, BridgeRequest, EventsGet, EventsSearch, FindRelated, FindRelatedEvents,
     MergeWorkstreamProposals, PinSet, ProposeAction, ProposeAddFolder, ProposeArchiveWorkstream,
-    ProposeGitPush, ProposeGuideline, ProposePromise, ProposeRouting, ProposeSubagent,
-    ProposeUnlinkEvents, ReviewEdit, ReviewGet, SpawnSubagent, UpdateWorkstreamProposal,
-    WithdrawProposal, WithdrawWorkstreamProposal, WorkstreamGet, WorkstreamNote,
+    ProposeGitPush, ProposeGuideline, ProposePromise, ProposeRenameWorkstream, ProposeRouting,
+    ProposeSubagent, ProposeUnlinkEvents, ReviewEdit, ReviewGet, SpawnSubagent,
+    UpdateWorkstreamProposal, WithdrawProposal, WithdrawWorkstreamProposal, WorkstreamGet,
+    WorkstreamNote,
 };
 use crate::model::{AgentKind, McpTool, SubagentCapability};
 use crate::runtime::BoxFuture;
@@ -144,6 +145,7 @@ pub enum DoneWords {
     PromiseProposed,
     GitPushProposed,
     WorkstreamArchiveProposed,
+    WorkstreamRenameProposed,
     WorkstreamUnlinkEventsProposed,
     RoutingProposed,
     WorkstreamProposalUpdated,
@@ -217,6 +219,10 @@ impl DoneWords {
             Self::WorkstreamArchiveProposed => {
                 "Workstream archive suggestion saved for the person to review. Nothing was \
                  archived yet."
+            }
+            Self::WorkstreamRenameProposed => {
+                "Rename suggestion saved for the person to review. The workstream keeps its name \
+                 until they approve it."
             }
             Self::WorkstreamUnlinkEventsProposed => {
                 "Event unlink suggestion saved for the person to review. Nothing was unlinked yet."
@@ -402,6 +408,18 @@ pub trait ToolHost: Send + Sync {
         Box::pin(async move {
             Err(ToolError::Refused(Data::from(serde_json::json!(
                 "propose_archive_workstream is not supported by this host."
+            ))))
+        })
+    }
+    fn propose_rename_workstream(
+        &self,
+        _run: &RunRef,
+        _key: CallKey,
+        _a: ProposeRenameWorkstream,
+    ) -> BoxFuture<'_, ToolResult<Done>> {
+        Box::pin(async move {
+            Err(ToolError::Refused(Data::from(serde_json::json!(
+                "propose_rename_workstream is not supported by this host."
             ))))
         })
     }

@@ -64,7 +64,8 @@ fn required(text: &str, what: &str, most: usize) -> Result<String, String> {
     }
     optional(text, what, most)
 }
-fn title(text: &str) -> Result<String, String> {
+/// The name of a workstream, or of a draft that becomes one.
+pub fn title(text: &str) -> Result<String, String> {
     let title = required(text, "a title", TITLE)?;
     if title.chars().any(char::is_control) {
         return Err("Keep the title on one line.".into());

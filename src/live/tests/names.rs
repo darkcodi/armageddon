@@ -1,0 +1,165 @@
+//! The name of a workstream in the header, which a click turns into a field.
+use super::*;
+
+/// Workstream 5, "Investigate", and 6, "Checkout".
+fn two() -> Harness {
+    let mut s = state();
+    s.streams.push(Workspace {
+        id: 6,
+        name: "Checkout".into(),
+        ..Default::default()
+    });
+    Harness::new(s)
+}
+/// The title in the header, not the row in the sidebar.
+fn title(h: &mut Harness, name: &str) -> Pos2 {
+    let labels = h.frame(vec![]);
+    let mut found = labels.iter().filter(|(text, _)| text == name);
+    let found = found.find(|(_, pos)| pos.y < 68. && pos.x > SIDE);
+    found
+        .unwrap_or_else(|| panic!("missing {name} in {labels:?}"))
+        .1
+}
+fn write(h: &mut Harness, name: &str, text: &str) {
+    let at = title(h, name);
+    h.click(at);
+    h.frame(vec![Event::Text(text.into())]);
+}
+fn sent(h: &Harness) -> Vec<(Id, &str)> {
+    let names = h.commands.iter().map(|c| match c {
+        Command::Rename(id, name) => (*id, name.as_str()),
+        _ => panic!("another command"),
+    });
+    names.collect()
+}
+
+#[test]
+fn a_workstream_is_renamed_in_the_header() {
+    let mut h = two();
+    write(&mut h, "Investigate", " 🚀");
+    h.frame(vec![key(Key::Escape)]);
+    assert!(h.commands.is_empty());
+    title(&mut h, "Investigate");
+
+    write(&mut h, "Investigate", " 🚀 ");
+    h.frame(vec![key(Key::Enter)]);
+    h.frame(vec![]);
+    assert_eq!(sent(&h), [(5, "Investigate 🚀")]);
+    h.commands.clear();
+    // An old notice says nothing about this name.
+    h.state.notice = "GitLab is offline.".into();
+    h.frame(vec![]);
+    h.state.streams[0].name = "Investigate 🚀".into();
+    title(&mut h, "Investigate 🚀");
+    assert!(h.live.naming.is_none());
+
+    // It works on the other pages of the workstream, too. A click elsewhere saves it.
+    h.state.notice.clear();
+    h.live.go(Workspace(5));
+    write(&mut h, "Investigate 🚀", "!");
+    h.click(pos2(700., 700.));
+    assert_eq!(sent(&h), [(5, "Investigate 🚀!")]);
+}
+
+#[test]
+fn a_name_that_was_refused_stays_in_its_field() {
+    let mut h = two();
+    write(&mut h, "Investigate", " more");
+    h.frame(vec![key(Key::Enter)]);
+    h.state.notice = "Keep a title within 200 bytes.".into();
+    for _ in 0..10 {
+        h.frame(vec![]);
+    }
+    assert_eq!(sent(&h).len(), 1);
+    let field = title(&mut h, "Investigate more");
+    h.click(field);
+    h.frame(vec![key(Key::Enter)]);
+    assert_eq!(sent(&h).len(), 2);
+}
+
+#[test]
+fn another_page_saves_the_name_that_is_open() {
+    let mut h = two();
+    write(&mut h, "Investigate", "!");
+    // The row in the sidebar.
+    h.label("Checkout");
+    assert_eq!(sent(&h), [(5, "Investigate!")]);
+    assert_eq!(h.live.screen, Chat(6));
+    title(&mut h, "Checkout");
+    assert!(h.live.naming.is_none());
+}
+
+#[test]
+fn an_unchanged_or_empty_name_is_not_sent() {
+    let mut h = two();
+    write(&mut h, "Investigate", "");
+    h.frame(vec![key(Key::Enter)]);
+    title(&mut h, "Investigate");
+    write(&mut h, "Investigate", "");
+    h.live.naming.as_mut().unwrap().text = "  ".into();
+    h.frame(vec![key(Key::Enter)]);
+    title(&mut h, "Investigate");
+    assert!(h.commands.is_empty());
+
+    // The Sorting Hat and an archived workstream keep their names.
+    h.live.go(Chat(0));
+    let hat = title(&mut h, "The Sorting Hat");
+    h.click(hat);
+    assert!(h.live.naming.is_none());
+    h.state.streams[0].archived = true;
+    h.live.go(Chat(5));
+    let archived = title(&mut h, "Investigate");
+    h.click(archived);
+    assert!(h.live.naming.is_none());
+}
+
+#[test]
+fn a_suggested_name_shows_beside_the_present_one() {
+    let mut h = two();
+    h.state.proposals.push(Proposal {
+        id: 7,
+        stream: 0,
+        revision: 1,
+        change: Change::Rename(6),
+        original: "Checkout".into(),
+        body: "Payment retries".into(),
+        note: "All of its events are about retries.".into(),
+        ..Default::default()
+    });
+    h.live.go(Queue);
+    h.label("Checkout   ·   Payment retries");
+    assert_eq!(h.live.screen, Review(7));
+    let labels = h.frame(vec![]);
+    for text in [
+        "Rename workstream",
+        "Original",
+        "Proposed",
+        "Payment retries",
+        "All of its events are about retries.",
+    ] {
+        assert!(labels.iter().any(|(t, _)| t == text), "{text}: {labels:?}");
+    }
+    h.label("Edit");
+    h.label("Name");
+    let at = labels
+        .iter()
+        .find(|(t, _)| t == "Payment retries")
+        .unwrap()
+        .1;
+    assert!(at.y > 68.);
+    h.label("Save draft");
+    assert!(matches!(
+        h.commands.last(),
+        Some(Command::Edit { id: 7, revision: 1, body }) if body == "Payment retries"
+    ));
+    h.label("Cancel");
+    h.label("Approve");
+    assert!(matches!(
+        h.commands.last(),
+        Some(Command::Decide {
+            id: 7,
+            revision: 1,
+            approve: true
+        })
+    ));
+}

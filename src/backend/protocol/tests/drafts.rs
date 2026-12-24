@@ -11,6 +11,7 @@ mod again;
 mod detour;
 mod gitlab;
 mod jira;
+mod names;
 mod policy;
 mod reasons;
 mod replacements;

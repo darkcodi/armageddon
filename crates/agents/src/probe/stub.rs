@@ -41,6 +41,7 @@ fn input_schema(tool: McpTool) -> Value {
         McpTool::ReviewGet => "draft",
         McpTool::ReviewEdit => "operations",
         McpTool::ProposeArchiveWorkstream
+        | McpTool::ProposeRenameWorkstream
         | McpTool::ProposeUnlinkEvents
         | McpTool::ProposeRouting
         | McpTool::UpdateWorkstreamProposal

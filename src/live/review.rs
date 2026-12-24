@@ -27,6 +27,7 @@ pub(super) fn title(q: &Proposal) -> &str {
         Change::Create if q.status == Status::Approved => "Workstream proposal",
         Change::Create => "Create workstream",
         Change::Archive => "Archive workstream",
+        Change::Rename(_) => "Rename workstream",
         Change::Guideline(0) => "Add guideline",
         Change::Guideline(_) => "Update guideline",
         Change::Action(k) | Change::Read(k) => q
@@ -50,6 +51,14 @@ pub(super) fn title(q: &Proposal) -> &str {
             _ => "Run MCP tool",
         },
     }
+}
+/// What a row says beside the title: the new name, or what the proposal is for.
+fn gist(q: &Proposal) -> &str {
+    let text = match q.change {
+        Change::Rename(_) => &q.body,
+        _ => &q.target,
+    };
+    text.lines().next().unwrap_or_default().trim()
 }
 fn status(q: &Proposal, t: &Theme) -> (&'static str, Color32) {
     match q.status {
@@ -78,7 +87,7 @@ fn section(q: &Proposal) -> &'static str {
         _ => {}
     }
     match q.change {
-        Change::Archive | Change::Create | Change::Route(_) => "Workstreams",
+        Change::Archive | Change::Create | Change::Rename(_) | Change::Route(_) => "Workstreams",
         Change::Guideline(_) => "Guidelines",
         _ => "Actions",
     }
@@ -115,6 +124,7 @@ impl Desktop<'_> {
     fn glyph(&self, q: &Proposal) -> Icon {
         match q.change {
             Change::Archive => Icon::Archive,
+            Change::Rename(_) => Icon::Edit,
             Change::Guideline(_) => Icon::Guideline,
             Change::Tool(_) | Change::Push => Icon::Code,
             _ if let Some(to) = &q.item => {
@@ -173,13 +183,16 @@ impl Desktop<'_> {
             }
             for q in rows.by_ref().take(self.v.limit) {
                 let (status, color) = status(q, a.t);
-                let detail = self.s.stream(q.stream).map_or(q.body.as_str(), |s| &s.name);
+                let detail = match q.change {
+                    Change::Rename(_) => &q.original,
+                    _ => self.s.stream(q.stream).map_or(&q.body, |s| &s.name),
+                };
                 let count;
                 let target = if q.change == Change::Create && q.events.len() > 1 {
                     count = format!("{} events", q.events.len());
                     &count
                 } else {
-                    q.target.lines().next().unwrap_or_default()
+                    gist(q)
                 };
                 if a.row(
                     &format!("review-{}", q.id),
@@ -426,7 +439,7 @@ impl Desktop<'_> {
         let avail = (w - 92. - status_w).max(40.);
         let heading_w = measure(&p, heading, 15., "M").min(avail);
         fit(&p, x + 42., cy, heading, avail, 15., "M", t.text);
-        let detail = q.target.lines().next().unwrap_or_default().trim();
+        let detail = gist(q);
         let detail_x = x + 42. + heading_w + 10.;
         let detail_w = r.right() - 44. - status_w - detail_x;
         if !detail.is_empty() && detail_w > 60. {
@@ -627,7 +640,11 @@ impl Desktop<'_> {
             {
                 b.y = slack::render_edit_context(&p, t, sctx, left, b.y, width) + 14.;
             }
-            b.field("Draft", &mut edit.body, "Draft", 120.);
+            let (name, height) = match q.change {
+                Change::Rename(_) => ("Name", 46.),
+                _ => ("Draft", 120.),
+            };
+            b.field(name, &mut edit.body, name, height);
             let valid = edit.revision == q.revision && (pending(q) || q.failed_send());
             if !valid {
                 b.note("This proposal changed. Copy your edits before closing this draft.");
@@ -737,7 +754,10 @@ impl Desktop<'_> {
                     }
                     if matches!(
                         q.change,
-                        Change::Action(_) | Change::Create | Change::Guideline(_)
+                        Change::Action(_)
+                            | Change::Create
+                            | Change::Rename(_)
+                            | Change::Guideline(_)
                     ) && b
                         .action_at(left - 10., "Edit", Some(Icon::Edit), ButtonStyle::Secondary)
                         .0

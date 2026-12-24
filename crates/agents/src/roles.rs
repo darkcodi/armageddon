@@ -75,6 +75,7 @@ const LEAD_MCP_TOOLS: &[McpTool] = &[
     McpTool::ProposePromise,
     McpTool::ProposeGitPush,
     McpTool::ProposeArchiveWorkstream,
+    McpTool::ProposeRenameWorkstream,
     McpTool::ProposeUnlinkEvents,
     McpTool::FindRelatedEvents,
 ];
@@ -94,6 +95,7 @@ const HAT_MCP_TOOLS: &[McpTool] = &[
     McpTool::EventsSearch,
     McpTool::EventsGet,
     McpTool::ProposeRouting,
+    McpTool::ProposeRenameWorkstream,
     McpTool::ProposeUnlinkEvents,
     McpTool::UpdateWorkstreamProposal,
     McpTool::WithdrawWorkstreamProposal,
@@ -471,6 +473,12 @@ mod tests {
                 .contains(&McpTool::ProposeArchiveWorkstream)
         );
         assert!(LEAD.mcp_allowed.contains(&McpTool::ProposeUnlinkEvents));
+        for spec in [LEAD, HAT] {
+            assert!(spec.mcp_allowed.contains(&McpTool::ProposeRenameWorkstream));
+        }
+        for spec in [SUBAGENT_READ_ONLY, SUBAGENT_WRITE_FOLDERS, DISCOVERY] {
+            assert!(!spec.mcp_allowed.contains(&McpTool::ProposeRenameWorkstream));
+        }
         assert!(LEAD.mcp_allowed.contains(&McpTool::WithdrawProposal));
 
         assert!(

@@ -4,6 +4,7 @@ use std::time::Instant;
 mod answers;
 mod failures;
 mod folders;
+mod names;
 mod notices;
 mod notifications;
 mod offline;

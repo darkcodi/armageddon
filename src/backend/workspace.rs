@@ -16,6 +16,7 @@ pub(super) fn proposal_summary(p: &Proposal) -> String {
     let kind = match &p.change {
         Change::Create => "create workstream".into(),
         Change::Archive => "archive workstream".into(),
+        Change::Rename(id) => format!("rename workstream #{id}"),
         Change::Guideline(0) => "new guideline".into(),
         Change::Guideline(id) => format!("update guideline #{id}"),
         Change::Action(k) => format!("action {k}"),
@@ -171,6 +172,57 @@ impl State {
         });
         Ok(id)
     }
+    /// Gives a workstream another name. Its Lead reads the present one in every turn.
+    fn rename(&mut self, id: Id, name: &str) -> Result<(), String> {
+        let name = crate::discovery::title(name)?;
+        let mut streams = self.streams.iter_mut();
+        let w = streams.find(|w| w.id == id && !w.archived);
+        let w = w.ok_or("No active workstream")?;
+        if w.name != name {
+            w.name = name;
+            self.outdate_names(id, "The workstream has another name now.");
+        }
+        Ok(())
+    }
+    /// Suggests a name for the person to decide on, in the chat of the agent that found it. The
+    /// Sorting Hat, whose chat is 0, may do so for any workstream, and a Lead only for its own.
+    pub(super) fn propose_rename(
+        &mut self,
+        chat: Id,
+        id: Option<Id>,
+        name: &str,
+        reason: &str,
+    ) -> Result<Id, String> {
+        let own = (chat != 0).then_some(chat);
+        let id = id.or(own).ok_or("Specify the workstream ID to rename.")?;
+        if own.is_some_and(|own| own != id) {
+            return Err("You can rename only your own workstream.".into());
+        }
+        let name = crate::discovery::title(name)?;
+        let w = self.stream(id).filter(|w| !w.archived);
+        let original = w.ok_or("No active workstream")?.name.clone();
+        if name == original {
+            return Err("The workstream already has this name.".into());
+        }
+        self.outdate_names(id, "A newer name was suggested.");
+        Ok(self.propose(Proposal {
+            stream: chat,
+            change: Change::Rename(id),
+            original,
+            body: name,
+            note: text(reason.trim(), 2000)?,
+            ..Default::default()
+        }))
+    }
+    /// A name that was suggested for what a workstream was called before must not replace a
+    /// newer one.
+    fn outdate_names(&mut self, id: Id, reason: &str) {
+        for p in &mut self.proposals {
+            if p.change == Change::Rename(id) {
+                stale(p, reason);
+            }
+        }
+    }
     pub(super) fn wake_user_action(&mut self, stream: Id, note: String, events: Vec<Id>) {
         if stream == 0 || !self.active(stream) {
             return;
@@ -292,7 +344,7 @@ impl State {
             }
         }
         for p in &mut self.proposals {
-            if p.stream == id {
+            if p.stream == id || p.change == Change::Rename(id) {
                 p.undelivered = false;
                 stale(p, "Workstream archived")
             }
@@ -508,6 +560,7 @@ impl State {
                 }
             }
             Archive(id) => self.archive(id)?,
+            Rename(id, name) => self.rename(id, &name)?,
             Grant(id, path, add) => {
                 current(id != 0 && self.active(id))?;
                 let path = if add && !self.demo {
@@ -614,7 +667,10 @@ impl State {
                                 | Change::Tool(_)
                         ),
                 )?;
-                let revised = text(&body, 16_384)?;
+                let revised = match p.change {
+                    Change::Rename(_) => crate::discovery::title(&body)?,
+                    _ => text(&body, 16_384)?,
+                };
                 let previous = p.body.clone();
                 let edited = if p.payload["binding"].is_object() {
                     let mut draft = p.clone();
@@ -1069,6 +1125,8 @@ impl State {
                 }
             }
             Change::Archive => self.archive(p.stream)?,
+            // There is nothing for the Lead to do about it, so this doesn't wake it.
+            Change::Rename(id) => self.rename(id, &p.body)?,
             Change::Guideline(g) => {
                 let existing = self
                     .guidelines

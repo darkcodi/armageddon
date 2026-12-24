@@ -338,6 +338,21 @@ pub struct ProposeArchiveWorkstream {
     pub reason: String,
 }
 
+/// Suggests another name for an existing workstream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProposeRenameWorkstream {
+    /// Existing workstream ID to rename. Required when called by The Sorting Hat; omit when called by a workstream Lead.
+    #[serde(default)]
+    pub workstream: Option<u32>,
+    /// The new name: short, on one line, at most 200 bytes. It may have an emoji if the person wants one.
+    #[schemars(length(min = 1, max = 200))]
+    pub title: String,
+    /// Plain-English explanation of why this name fits better (1 to 500 chars).
+    #[schemars(length(min = 1, max = 500))]
+    pub reason: String,
+}
+
 /// Suggests unlinking unrelated events from a workstream (for example when the categorizer
 /// linked them by mistake).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1015,6 +1030,18 @@ impl Check for ProposeArchiveWorkstream {
     }
 }
 
+impl Check for ProposeRenameWorkstream {
+    fn check(&self) -> Result<(), String> {
+        if self.workstream == Some(0) {
+            return Err("workstream: workstream id must be positive".into());
+        }
+        chars("title", self.title.trim(), 1, 200)?;
+        chars("title", &self.title, 1, 200)?;
+        chars("reason", self.reason.trim(), 1, 500)?;
+        chars("reason", &self.reason, 1, 500)
+    }
+}
+
 impl Check for ProposeUnlinkEvents {
     fn check(&self) -> Result<(), String> {
         if self.workstream == Some(0) {
@@ -1359,6 +1386,11 @@ pub fn description(tool: McpTool) -> &'static str {
              to review and accept. Only call this once no open promises, unresolved proposals, or \
              unfinished tasks remain. Nothing is archived until the person accepts it."
         }
+        McpTool::ProposeRenameWorkstream => {
+            "Proposes another name for an existing workstream, for the person to review and accept. \
+             Use it when they ask for one, or when the name has become misleading. The workstream \
+             keeps its name until the person accepts it."
+        }
         McpTool::ProposeUnlinkEvents => {
             "Proposes unlinking unrelated events from a workstream (for example when the \
              categorizer linked them by mistake), for the person to review and accept. Nothing is \
@@ -1443,6 +1475,7 @@ pub fn input_schema(tool: McpTool) -> Value {
         McpTool::ProposePromise => schema::<ProposePromise>(),
         McpTool::ProposeGitPush => schema::<ProposeGitPush>(),
         McpTool::ProposeArchiveWorkstream => schema::<ProposeArchiveWorkstream>(),
+        McpTool::ProposeRenameWorkstream => schema::<ProposeRenameWorkstream>(),
         McpTool::ProposeUnlinkEvents => schema::<ProposeUnlinkEvents>(),
         McpTool::ProposeRouting => schema::<ProposeRouting>(),
         McpTool::UpdateWorkstreamProposal => schema::<UpdateWorkstreamProposal>(),

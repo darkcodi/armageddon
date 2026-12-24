@@ -10,6 +10,7 @@ pub(crate) mod failures;
 mod first_run;
 mod imports;
 mod markdown;
+mod names;
 pub(crate) mod notices;
 mod resize;
 mod shape;

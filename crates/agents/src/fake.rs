@@ -923,6 +923,30 @@ impl crate::mcp::ToolHost for FakeHost {
         })
     }
 
+    fn propose_rename_workstream(
+        &self,
+        _run: &crate::mcp::RunRef,
+        key: crate::mcp::CallKey,
+        a: crate::mcp::catalogue::ProposeRenameWorkstream,
+    ) -> BoxFuture<'_, crate::mcp::host::ToolResult<crate::mcp::Done>> {
+        Box::pin(async move {
+            self.arrive(
+                McpTool::ProposeRenameWorkstream,
+                serde_json::to_value(&a).unwrap_or(Value::Null),
+            )
+            .await;
+            let (id, repeated) = self.keyed(McpTool::ProposeRenameWorkstream, key);
+            Self::done(
+                crate::mcp::DoneWords::WorkstreamRenameProposed,
+                serde_json::json!({
+                    "proposal": id,
+                    "title": a.title,
+                    "repeated": repeated
+                }),
+            )
+        })
+    }
+
     fn propose_unlink_events(
         &self,
         _run: &crate::mcp::RunRef,

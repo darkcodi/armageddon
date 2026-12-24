@@ -77,8 +77,9 @@ supersede them (`withdraw_proposal`), track promises the person makes (`propose_
 suggest new or refined guidelines (`propose_guideline`, choosing `general` or `categorizer` scope) \
 when useful, call `propose_unlink_events` \
 when events linked to this workstream are unrelated (for example, if the categorizer linked them \
-by mistake), and call `propose_archive_workstream` with a concise summary once everything in the \
-workstream is genuinely complete (all linked threads, tickets, or changes resolved, no open \
+by mistake), call `propose_rename_workstream` when the person asks for another name or the \
+present one has become misleading, and call `propose_archive_workstream` with a concise summary \
+once everything in the workstream is genuinely complete (all linked threads, tickets, or changes resolved, no open \
 promises, no unresolved proposals, and no active subagents).\n\
 6. **Earlier history.** When the person asks for earlier work that belongs here, call \
 `find_related_events` with their clue. The result shows up as a card in this chat for them to \
@@ -693,6 +694,7 @@ mod tests {
         assert!(SYSTEM_PROMPT.contains("delegate"));
         assert!(SYSTEM_PROMPT.contains("propose_guideline"));
         assert!(SYSTEM_PROMPT.contains("propose_archive_workstream"));
+        assert!(SYSTEM_PROMPT.contains("propose_rename_workstream"));
         assert!(SYSTEM_PROMPT.contains("propose_unlink_events"));
         assert!(!SYSTEM_PROMPT.to_lowercase().contains("playbook"));
         assert!(!SYSTEM_PROMPT.contains("<<<DATA 0"));

@@ -172,6 +172,17 @@ pub struct Live {
     wizard: setup::Wizard,
     /// The review that was closed from here last.
     left: Option<Id>,
+    naming: Option<Naming>,
+}
+
+/// The name of a workstream while its title is a field.
+struct Naming {
+    stream: Id,
+    text: String,
+    /// Whether the field has had the focus.
+    begun: bool,
+    /// Whether this text was sent. If it is refused, the field stays open.
+    sent: bool,
 }
 
 struct Desktop<'a> {
@@ -236,6 +247,7 @@ impl Live {
             shape: Default::default(),
             wizard: Default::default(),
             left: None,
+            naming: None,
         }
     }
 
@@ -287,6 +299,17 @@ impl Live {
         self.bulk = None;
     }
 
+    /// The title is a title again once its name is saved.
+    fn sync_name(&mut self, s: &State) {
+        let Some(naming) = &self.naming else {
+            return;
+        };
+        let w = s.stream(naming.stream).filter(|w| !w.archived);
+        if w.is_none_or(|w| naming.sent && w.name == naming.text.trim()) {
+            self.naming = None;
+        }
+    }
+
     fn sync(&mut self, s: &State) {
         if !self.opened {
             self.opened = true;
@@ -322,6 +345,7 @@ impl Live {
         self.sync_bulk(s);
         self.sync_finding(s);
         self.sync_setup(s);
+        self.sync_name(s);
         let Some(pending) = self.pending.take() else {
             return;
         };
@@ -801,8 +825,95 @@ impl Desktop<'_> {
             }
             end = r.left();
         }
+        self.save_left_name(stream);
+        let named = stream.and_then(|id| self.s.stream(id));
+        if let Some(w) = named.filter(|w| !w.archived) {
+            self.name(ui, t, w, x, end - 10.);
+            return;
+        }
         let p = ui.painter();
         fit(p, x, 34., title, end - x - 10., 19., "B", t.text);
+    }
+
+    /// The name of a workstream, which a click turns into a field.
+    fn name(&mut self, ui: &mut Ui, t: &Theme, w: &domain::Workspace, x: f32, end: f32) {
+        if self.v.naming.is_some() {
+            self.name_field(ui, t, rect(x - 9., 16., end - x + 9., 36.));
+            return;
+        }
+        let p = ui.painter();
+        let width = measure(p, &w.name, 19., "B").min(end - x - 30.);
+        let r = rect(x - 6., 19., width + 36., 30.);
+        let hit = ui
+            .interact(r, ui.scope_id().with(("name", w.id)), Sense::click())
+            .on_hover_cursor(CursorIcon::Text)
+            .on_hover_text("Rename");
+        if hit.has_focus() {
+            p.rect_stroke(r, RADIUS_SM, (1.5, t.orange), StrokeKind::Inside);
+        }
+        fit(p, x, 34., &w.name, width + 1., 19., "B", t.text);
+        if hit.hovered() || hit.has_focus() {
+            icon(p, Icon::Edit, pos2(r.right() - 14., 34.), 15., t.subtle);
+        }
+        if hit.clicked() {
+            self.v.naming = Some(Naming {
+                stream: w.id,
+                text: w.name.clone(),
+                begun: false,
+                sent: false,
+            });
+            ui.ctx().request_repaint();
+        }
+    }
+
+    /// Enter and a click elsewhere save the name, Escape doesn't.
+    fn name_field(&mut self, ui: &mut Ui, t: &Theme, r: Rect) {
+        let Some(naming) = &mut self.v.naming else {
+            return;
+        };
+        let p = ui.painter().clone();
+        p.rect_filled(r, RADIUS_MD, t.bg);
+        let inside = rect(r.left() + 9., r.top() + 9., r.width() - 18., 20.);
+        let key = format!("name-{}", naming.stream);
+        let field = t.editor(ui, inside, &key, &mut naming.text, "Name", false);
+        if !naming.begun {
+            naming.begun = true;
+            field.request_focus();
+        }
+        p.rect_stroke(r, RADIUS_MD, (1.5, t.orange), StrokeKind::Inside);
+        if field.changed() || field.gained_focus() {
+            naming.sent = false;
+        }
+        if ui.input(|i| i.key_pressed(Key::Escape)) {
+            self.v.naming = None;
+        } else if field.lost_focus() {
+            self.save_name();
+        }
+    }
+
+    /// A click in the sidebar opens another page before the field has noticed that it lost the
+    /// focus.
+    fn save_left_name(&mut self, shown: Option<Id>) {
+        let naming = self.v.naming.as_ref();
+        if naming.is_some_and(|naming| Some(naming.stream) != shown) {
+            self.save_name();
+            self.v.naming = None;
+        }
+    }
+
+    fn save_name(&mut self) {
+        let Some(naming) = self.v.naming.as_mut().filter(|n| !n.sent) else {
+            return;
+        };
+        let name = naming.text.trim();
+        let same = self.s.stream(naming.stream).is_none_or(|w| w.name == name);
+        if name.is_empty() || same {
+            self.v.naming = None;
+            return;
+        }
+        let command = Command::Rename(naming.stream, name.into());
+        naming.sent = true;
+        (self.send)(command);
     }
 
     fn sidebar(&mut self, ui: &mut Ui, t: &Theme, w: f32, h: f32) {

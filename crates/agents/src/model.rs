@@ -154,6 +154,7 @@ pub enum McpTool {
     ProposePromise,
     ProposeGitPush,
     ProposeArchiveWorkstream,
+    ProposeRenameWorkstream,
     ProposeUnlinkEvents,
     ProposeRouting,
     UpdateWorkstreamProposal,
@@ -166,7 +167,7 @@ pub enum McpTool {
 }
 
 impl McpTool {
-    pub const ALL: [McpTool; 25] = [
+    pub const ALL: [McpTool; 26] = [
         McpTool::EventsSearch,
         McpTool::EventsGet,
         McpTool::WorkstreamGet,
@@ -183,6 +184,7 @@ impl McpTool {
         McpTool::ProposePromise,
         McpTool::ProposeGitPush,
         McpTool::ProposeArchiveWorkstream,
+        McpTool::ProposeRenameWorkstream,
         McpTool::ProposeUnlinkEvents,
         McpTool::ProposeRouting,
         McpTool::UpdateWorkstreamProposal,
@@ -213,6 +215,7 @@ impl McpTool {
             McpTool::ProposePromise => "propose_promise",
             McpTool::ProposeGitPush => "propose_git_push",
             McpTool::ProposeArchiveWorkstream => "propose_archive_workstream",
+            McpTool::ProposeRenameWorkstream => "propose_rename_workstream",
             McpTool::ProposeUnlinkEvents => "propose_unlink_events",
             McpTool::ProposeRouting => "propose_routing",
             McpTool::UpdateWorkstreamProposal => "update_workstream_proposal",

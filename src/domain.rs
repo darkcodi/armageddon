@@ -622,6 +622,8 @@ pub enum Change {
     #[default]
     Create,
     Archive,
+    /// Another name for this workstream. The Sorting Hat may suggest one for any of them.
+    Rename(Id),
     Guideline(Id),
     Action(String),
     Read(String),
@@ -718,9 +720,11 @@ impl Proposal {
             && self.stream == stream
             && matches!(self.status, Status::Pending | Status::Countdown(_))
             && match &self.change {
-                Change::Action(_) | Change::Read(_) | Change::Archive | Change::Guideline(_) => {
-                    true
-                }
+                Change::Action(_)
+                | Change::Read(_)
+                | Change::Archive
+                | Change::Rename(_)
+                | Change::Guideline(_) => true,
                 Change::Tool(k) => !matches!(k.as_str(), "Edit" | "Read"),
                 _ => false,
             }
@@ -1219,6 +1223,7 @@ pub enum Command {
         first: String,
     },
     Archive(Id),
+    Rename(Id, String),
     Grant(Id, String, bool),
     Override(Id, String, Option<Policy>),
     Files(Id, Vec<String>),

@@ -221,6 +221,7 @@ fn approvals_spell_out_characters_that_do_not_show() {
         Change::AddFolder,
         Change::Guideline(3),
         Change::Create,
+        Change::Rename(5),
         Change::Delegate,
         Change::Promise,
     ] {

@@ -278,9 +278,10 @@ async fn once(
              workstream proposals into one; propose_routing to propose linking or moving events \
              on existing workstreams or creating a new workstream proposal (including splitting \
              events out of an existing proposal); propose_unlink_events to propose unlinking \
-             events from an existing workstream; and propose_guideline to propose sorting \
-             guideline updates. Never claim a workstream was created or an active workstream's \
-             links or guidelines were changed—all proposals require the person's review.\n\n\
+             events from an existing workstream; propose_rename_workstream to propose another name \
+             for an existing workstream; and propose_guideline to propose sorting guideline updates. \
+             Never claim a workstream was created or an active workstream's name, links or \
+             guidelines were changed—all proposals require the person's review.\n\n\
              {}\n\n{BRIDGE_TOOLS}",
             crate::event::ABOUT,
             agent::discovery::CHAT

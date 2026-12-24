@@ -666,6 +666,16 @@ impl ToolHost for Host {
         }
     );
     write_tool!(
+        propose_rename_workstream,
+        ProposeRenameWorkstream,
+        WorkstreamRenameProposed,
+        |s, t, a| {
+            let of = a.workstream.map(Id::from);
+            let id = s.propose_rename(t.stream, of, &a.title, &a.reason)?;
+            Ok(json!({"proposal_id": proposal_id(id)}))
+        }
+    );
+    write_tool!(
         propose_unlink_events,
         ProposeUnlinkEvents,
         WorkstreamUnlinkEventsProposed,

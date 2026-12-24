@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 mod edit;
 #[cfg(test)]
 pub(crate) mod tests;
-pub use edit::{By, REQUEST, TALK, same_text};
+pub use edit::{By, REQUEST, TALK, same_text, title};
 
 /// One run, with its drafts, the talk about them and what can be undone.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

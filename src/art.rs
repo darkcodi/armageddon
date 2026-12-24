@@ -484,8 +484,7 @@ fn gitlab(p: &Painter, at: Pos2, size: f32) {
 pub fn sorting_hat(p: &Painter, at: Pos2, unit: f32, dark: bool) {
     let purple = rgb(if dark { 0xc1a5ff } else { 0x7950c0 });
     let shadow = rgb(if dark { 0x9068dd } else { 0x50368e });
-    let mut mesh = Mesh::default();
-    for (y, row) in [
+    let rows = [
         "        ppp    ",
         "      pppp     ",
         "     pppd    * ",
@@ -499,19 +498,24 @@ pub fn sorting_hat(p: &Painter, at: Pos2, unit: f32, dark: bool) {
         "ddddddddddddddd",
         "   ddpdpdpdd   ",
         "    dpppppd    ",
-    ]
-    .iter()
-    .enumerate()
-    {
+    ];
+    pixels(p, &rows, at, unit, |pixel| match pixel {
+        b'p' => Some(purple),
+        b'd' => Some(shadow),
+        b'*' => Some(rgb(0xffac39)),
+        _ => None,
+    });
+}
+
+fn pixels(p: &Painter, rows: &[&str], at: Pos2, unit: f32, color: impl Fn(u8) -> Option<Color32>) {
+    let corner = at - vec2(rows[0].len() as f32, rows.len() as f32) * unit / 2.;
+    let mut mesh = Mesh::default();
+    for (y, row) in rows.iter().enumerate() {
         for (x, pixel) in row.bytes().enumerate() {
-            let color = match pixel {
-                b'p' => purple,
-                b'd' => shadow,
-                b'*' => rgb(0xffac39),
-                _ => continue,
-            };
-            let pt = at + vec2(x as f32 - 7.5, y as f32 - 6.5) * unit;
-            mesh.add_colored_rect(Rect::from_min_size(pt, Vec2::splat(unit)), color);
+            if let Some(color) = color(pixel) {
+                let pt = corner + vec2(x as f32, y as f32) * unit;
+                mesh.add_colored_rect(Rect::from_min_size(pt, Vec2::splat(unit)), color);
+            }
         }
     }
     p.add(Shape::mesh(mesh));
@@ -520,11 +524,11 @@ pub fn sorting_hat(p: &Painter, at: Pos2, unit: f32, dark: bool) {
 pub fn sprite(p: &Painter, index: usize, at: Pos2, unit: f32, dark: bool) {
     let colors = if dark {
         [
-            0xff8553, 0xb09afa, 0x54c6a6, 0x72abfa, 0xe59bd0, 0xeeb85e, 0x86b9be,
+            0xa9c74f, 0xcbb094, 0x54c6a6, 0x72abfa, 0xe59bd0, 0xeeb85e, 0x86b9be,
         ]
     } else {
         [
-            0xef5727, 0x8867d6, 0x269c80, 0x4681db, 0xc96194, 0xd99624, 0x5b8898,
+            0x6f8a1c, 0x8f7355, 0x269c80, 0x4681db, 0xc96194, 0xd99624, 0x5b8898,
         ]
     };
     let (shape, color) = (index % sprites::COUNT, rgb(colors[index % colors.len()]));
@@ -609,21 +613,38 @@ pub fn landscape(dark: bool) -> ColorImage {
             img[(i, y)] = rgb(sky);
         }
     }
-    for (x, y) in [
-        (26, 11),
-        (105, 9),
-        (117, 19),
-        (49, 24),
-        (83, 5),
-        (8, 26),
-        (48, 7),
-    ] {
+    for (x, y) in [(26, 11), (105, 9), (117, 19), (49, 24), (83, 5), (8, 26)] {
         for (dx, dy) in [(0, 0), (1, 0), (0, 1), (2, 1), (1, 2)] {
             if dx + dy != 0 {
                 img[(x + dx, y + dy)] = rgb(palette[1]);
             }
         }
         img[(x + 1, y + 1)] = rgb(0xff7946);
+    }
+    // The comet of the logo, far away.
+    for (y, row) in [
+        "         t",
+        "        t ",
+        "       t  ",
+        "     tt   ",
+        "    ot t  ",
+        "   oot    ",
+        " oooo     ",
+        "oyyo      ",
+        "oyyo      ",
+        " oo       ",
+    ]
+    .iter()
+    .enumerate()
+    {
+        for (x, pixel) in row.bytes().enumerate() {
+            img[(32 + x, 9 + y)] = rgb(match pixel {
+                b't' => palette[1],
+                b'o' => 0xff8243,
+                b'y' => 0xffc27a,
+                _ => continue,
+            });
+        }
     }
     for (k, heights) in layers.iter().enumerate() {
         for x in 0..132 {
@@ -659,33 +680,45 @@ pub fn landscape(dark: bool) -> ColorImage {
     img
 }
 
-pub fn logo(ctx: &Context, p: &Painter, at: Pos2, size: f32) {
-    let id = Id::NULL.with("armageddon::logo");
-    let texture = ctx.data(|d| d.get_temp::<TextureHandle>(id)).or_else(|| {
-        let image = app_icon()?;
-        let texture = ctx.load_texture("armageddon-logo", image, TextureOptions::LINEAR);
-        ctx.data_mut(|d| d.insert_temp(id, texture.clone()));
-        Some(texture)
-    });
-    let Some(texture) = texture else {
-        return;
+/// The comet of the app icon in the pixels of the Hat and the Leads.
+pub fn logo(p: &Painter, at: Pos2, unit: f32, dark: bool) {
+    // On the dark sidebar the rock is lighter, or it would look like a hole.
+    let [rock, light, crater] = if dark {
+        [0x57483f, 0x85705f, 0x3a2f29]
+    } else {
+        [0x43362f, 0x75604f, 0x2a211c]
     };
-    // The 1024px app icon canvas holds an 824px rounded tile centered on it.
-    let rect = Rect::from_center_size(at, Vec2::splat(size * (1024. / 824.)));
-    p.image(
-        texture.id(),
-        rect,
-        Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)),
-        Color32::WHITE,
-    );
-}
-
-fn app_icon() -> Option<ColorImage> {
-    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon/256.png")).ok()?;
-    Some(ColorImage::from_rgba_unmultiplied(
-        [icon.width as usize, icon.height as usize],
-        &icon.rgba,
-    ))
+    let rows = [
+        "                r",
+        "           r  rr ",
+        "         rr  rr  ",
+        "        ro orr   ",
+        "      rooooor    ",
+        "     rooyooo   r ",
+        "    ooyyoooo rr  ",
+        "   ooyyyyooorr   ",
+        "  ooyyyyyyoor    ",
+        " ooywwwyyyoo     ",
+        " oywkkkwyyo      ",
+        "oowkklkkwyo      ",
+        "oywklkkkwyo      ",
+        "oywkkkdkwo       ",
+        "ooywkkkwyo       ",
+        " ooywwwyo        ",
+        "   ooooo         ",
+    ];
+    pixels(p, &rows, at, unit, |pixel| {
+        Some(rgb(match pixel {
+            b'r' => 0xd2361c,
+            b'o' => 0xf56a1e,
+            b'y' => 0xffac39,
+            b'w' => 0xffe08a,
+            b'k' => rock,
+            b'l' => light,
+            b'd' => crater,
+            _ => return None,
+        }))
+    });
 }
 
 #[test]
@@ -739,24 +772,68 @@ fn question_icon_and_scaled_frames_stay_consistent() {
     assert!(radius_for(40.) > radius_for(16.));
 }
 
-#[test]
-fn app_logo_uses_the_comet_icon_texture() {
-    let ctx = Context::default();
-    let mut out = ctx.run_ui(RawInput::default(), |ui| {
-        logo(ui.ctx(), ui.painter(), pos2(50., 50.), 32.);
-    });
-    assert!(out.shapes.iter().any(
-        |shape| matches!(&shape.shape, Shape::Mesh(mesh) if mesh.texture_id != TextureId::default())
-    ));
-    let image = app_icon().unwrap();
-    assert_eq!(image.resolution(), [256, 256]);
-    // Dark rounded tile near top-left inside the 100..924 tile area.
-    let tile = image[(64, 64)];
-    assert!(tile.a() == 255 && tile.r() < 60 && tile.g() < 60 && tile.b() < 60);
-    // Bright orange/gold flame plume near the center of the comet.
-    let flame = image[(132, 118)];
-    assert!(flame.a() == 255 && flame.r() > 200 && flame.g() > 90 && flame.b() < 100);
+#[cfg(test)]
+fn drawn(add: impl Fn(&Painter)) -> Vec<Mesh> {
+    let mut out = Context::default().run_ui(RawInput::default(), |ui| add(ui.painter()));
     out.textures_delta.clear();
+    let meshes = out.shapes.into_iter().filter_map(|s| match s.shape {
+        Shape::Mesh(mesh) => Some((*mesh).clone()),
+        _ => None,
+    });
+    meshes.collect()
+}
+
+#[test]
+fn the_logo_is_a_comet_in_pixels_without_a_tile() {
+    for dark in [false, true] {
+        let meshes = drawn(|p| logo(p, pos2(50., 50.), 2., dark));
+        let [mesh] = &meshes[..] else {
+            panic!("the logo is one mesh");
+        };
+        assert_eq!(mesh.texture_id, TextureId::default());
+        assert_eq!(mesh.calc_bounds(), rect(33., 33., 34., 34.));
+        let color_at = |x: f32, y: f32| {
+            let mut pixels = mesh.vertices.chunks(4);
+            pixels
+                .find(|v| v[0].pos == pos2(33. + x * 2., 33. + y * 2.))
+                .map(|v| v[0].color)
+        };
+        // It falls to the lower left, as on the app icon, and nothing is behind it.
+        assert_eq!(color_at(16., 0.), Some(rgb(0xd2361c)));
+        assert_eq!(color_at(0., 0.), None);
+        assert_eq!(color_at(16., 16.), None);
+        assert!(color_at(5., 12.).is_some_and(|c| c.r() < 100));
+    }
+}
+
+#[test]
+fn no_lead_has_the_color_of_an_alert_or_of_the_hat() {
+    let apart = |a: Color32, b: Color32| {
+        let square = |a: u8, b: u8| (i32::from(a) - i32::from(b)).pow(2);
+        square(a.r(), b.r()) + square(a.g(), b.g()) + square(a.b(), b.b()) > 50 * 50
+    };
+    for dark in [false, true] {
+        let t = crate::ui::Theme::new(dark);
+        let hat = drawn(|p| sorting_hat(p, pos2(50., 50.), 2., dark));
+        let gold = rgb(0xffac39);
+        let mut taken: Vec<_> = hat[0].vertices.iter().map(|v| v.color).collect();
+        taken.retain(|&c| c != gold);
+        taken.extend([t.orange, t.danger]);
+        let every = 0..sprites::COUNT;
+        let leads = drawn(|p| {
+            every
+                .clone()
+                .for_each(|i| sprite(p, i, pos2(50., 50.), 2., dark))
+        });
+        let leads: std::collections::HashSet<_> =
+            leads.iter().map(|m| m.vertices[0].color).collect();
+        assert_eq!(leads.len(), 7);
+        for lead in leads {
+            for &other in &taken {
+                assert!(apart(lead, other), "dark={dark}: {lead:?} {other:?}");
+            }
+        }
+    }
 }
 
 #[test]

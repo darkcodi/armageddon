@@ -1070,7 +1070,7 @@ impl Desktop<'_> {
         let full = w > 100.;
         p.rect_filled(rect(0., 0., w, h), 0, t.side);
         if full {
-            logo(ui.ctx(), p, pos2(34., 34.), 29.);
+            logo(p, pos2(34., 34.), 1.7, t.dark);
             let title = label(
                 p,
                 56.,

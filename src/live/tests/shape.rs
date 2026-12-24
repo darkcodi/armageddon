@@ -525,6 +525,16 @@ fn a_guideline_is_shown_whole_and_chosen_on_its_own() {
     ] {
         assert!(all.iter().any(|t| t == text), "{text}: {all:?}");
     }
+    // Another name shows beside the present one, and a text that stays shows once.
+    h.state.guidelines.push(domain::Guideline {
+        name: "Titles".into(),
+        ..crate::discovery::tests::hat_rule(3, "", "The text of Naming")
+    });
+    review(&mut h).rules[0].before = "The text of Naming".into();
+    let all = texts(&mut h);
+    let renames = "Renames “Titles”  ·  Applies to The Sorting Hat";
+    assert!(all.iter().any(|t| t == renames), "{all:?}");
+    assert_eq!(all.iter().filter(|t| *t == "The text of Naming").count(), 1);
     tick(&mut h, "Naming", 23.);
     assert_eq!(told(&h), ["Edit 20@3 [SelectRule { rule: 41, on: true }]"]);
     answer(&mut h);

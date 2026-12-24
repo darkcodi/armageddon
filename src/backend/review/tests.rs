@@ -912,6 +912,30 @@ fn turns_of_a_review_end_with_it_and_a_restart_offers_another_try() {
 }
 
 /// A profile with a review that has something to save, and the review's ID.
+#[test]
+fn a_confirmation_can_save_just_another_name_for_a_guideline() {
+    let mut s = state();
+    s.guidelines.push(hat_rule(6, "Pipelines", "Fold them"));
+    let rename = Edit::Suggest {
+        rule: Box::new(discovery::Rule {
+            name: "CI noise".into(),
+            guideline: Some((6, 1)),
+            ..Default::default()
+        }),
+    };
+    let id = review(&mut s, Purpose::Work, vec![rename]);
+    let rule = s.reviews[0].rules[0].id;
+    edit(&mut s, id, vec![Edit::SelectRule { rule, on: true }]);
+    confirm(&mut s, id).unwrap();
+    assert_eq!(done(&s, id).guidelines, 1);
+    let g = &s.guidelines[0];
+    assert_eq!(
+        (g.name.as_str(), g.text.as_str(), g.revision),
+        ("CI noise", "Fold them", 2)
+    );
+    assert_eq!(s.guidelines.len(), 1);
+}
+
 fn profile(dir: &std::path::Path) -> (State, Id) {
     let (mut store, old) = Store::open(dir).unwrap();
     let mut s = state();

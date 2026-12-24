@@ -387,6 +387,33 @@ fn a_guideline_rests_on_what_the_person_wrote_and_never_on_an_event() {
         (rules[1].guideline, rules[1].before.as_str()),
         (Some((6, 1)), "Fold them into their project")
     );
+    // Another name keeps the text that was offered, and so does another text with the name.
+    let named = |more: Value| {
+        let mut op = offer(more);
+        op[0]
+            .as_object_mut()
+            .unwrap()
+            .retain(|_, value| !value.is_null());
+        op
+    };
+    edit(
+        &mut s,
+        id,
+        named(json!({"name":"CI noise","text":null,"guideline_id":guideline_id(6)})),
+    )
+    .unwrap();
+    edit(
+        &mut s,
+        id,
+        named(json!({"name":null,"text":"Leave them out","rule":rules[1].id})),
+    )
+    .unwrap();
+    let r = &review(&s, id).rules[1];
+    assert_eq!(
+        (r.name.as_str(), r.text.as_str(), r.id),
+        ("CI noise", "Leave them out", rules[1].id)
+    );
+    assert!(edit(&mut s, id, named(json!({"text":null}))).is_err());
     let said = edit(
         &mut s,
         id,
@@ -407,24 +434,18 @@ fn a_guideline_rests_on_what_the_person_wrote_and_never_on_an_event() {
     assert!(said.contains("Don't offer it again"), "{said}");
 }
 
-/// Has the Sorting Hat offer a guideline in its chat, for #6 if it names a saved one.
+/// Has the Sorting Hat offer a guideline in its chat. What is null is left out.
 fn offer(s: &mut State, more: Value) -> Result<Id, String> {
     let mut a = json!({"scope":"categorizer","name":"Titles","text":"Use short titles","reason":"They said so"});
     for (key, value) in more.as_object().unwrap() {
         a[key] = value.clone();
     }
-    let a: ProposeGuideline = serde_json::from_value(a).unwrap();
-    if let Some(why) = s.guideline_from_hat(&a)? {
-        return Err(why);
+    a.as_object_mut().unwrap().retain(|_, v| !v.is_null());
+    let said = s.propose_guideline(0, armageddon_agents::mcp::catalogue::parse(&a)?)?;
+    match said["refused"].as_str() {
+        Some(why) => Err(why.into()),
+        None => Ok(s.proposals.last().unwrap().id),
     }
-    let id = a.guideline_id.map_or(0, |_| 6);
-    Ok(s.propose(Proposal {
-        change: Change::Guideline(id),
-        base: 1,
-        body: a.text,
-        payload: json!({"scope": a.scope, "name": a.name}),
-        ..Default::default()
-    }))
 }
 
 #[test]
@@ -488,6 +509,110 @@ fn the_chat_offers_guidelines_for_the_sorting_hat_alone_and_each_once() {
         ("Ignore them", GuidelineScope::sorting_hat())
     );
     assert_eq!(s.guidelines.len(), 2);
+}
+
+/// Its name and its text change separately or together, and only once the person agrees.
+#[test]
+fn the_chat_offers_another_name_for_a_saved_guideline_with_or_without_another_text() {
+    let mut s = state();
+    s.guidelines.push(hat_rule(6, "Pipelines", "Fold them"));
+    s.guidelines.push(hat_rule(7, "Tone", "Be brief"));
+    let six = |more: Value| {
+        let mut a = json!({"name":null,"text":null,"guideline_id":guideline_id(6)});
+        for (key, value) in more.as_object().unwrap() {
+            a[key] = value.clone();
+        }
+        a
+    };
+    let card = |s: &State, id| {
+        let p = s.proposal(id).unwrap();
+        (p.target.clone(), p.original.clone(), p.body.clone())
+    };
+    let of = |target: &str, original: &str, body: &str| {
+        (target.to_owned(), original.to_owned(), body.to_owned())
+    };
+    for (more, why) in [
+        (json!({}), "give a name, a text or both"),
+        (json!({"name":"Pipelines"}), "goes by this already"),
+        (json!({"name":"tone"}), "is called “Tone” already"),
+        (json!({"name":"CI\nnoise"}), "on one line"),
+        (json!({"guideline_id":null,"name":"CI noise"}), "text"),
+        (
+            json!({"guideline_id":null,"name":"CI noise","text":"Fold them"}),
+            "with its guideline_id, gl_00000000000000000000000006",
+        ),
+    ] {
+        let said = offer(&mut s, six(more.clone())).unwrap_err();
+        assert!(said.contains(why), "{more}: {said}");
+    }
+    // Just the name. Declined, it isn't offered again, but another one can be.
+    let first = offer(&mut s, six(json!({"name":"CI noise"}))).unwrap();
+    assert_eq!(
+        card(&s, first),
+        of(
+            "categorizer · Pipelines → CI noise",
+            "Fold them",
+            "Fold them"
+        )
+    );
+    s.decide(first, 1, false).unwrap();
+    let said = offer(&mut s, six(json!({"name":"CI noise"}))).unwrap_err();
+    assert!(said.contains("declined"), "{said}");
+    let second = offer(&mut s, six(json!({"name":"Builds"}))).unwrap();
+    assert_eq!(s.guidelines[0].name, "Pipelines");
+    // What waits already goes on in the card that takes its place.
+    let third = offer(&mut s, six(json!({"text":"Ignore them"}))).unwrap();
+    let last = offer(&mut s, six(json!({"name":"Failed builds"}))).unwrap();
+    for id in [second, third] {
+        assert_eq!(s.proposal(id).unwrap().status, Status::Superseded);
+    }
+    assert_eq!(
+        card(&s, last),
+        of(
+            "categorizer · Pipelines → Failed builds",
+            "Fold them",
+            "Ignore them"
+        )
+    );
+    s.decide(last, 1, true).unwrap();
+    let saved = |s: &State| {
+        let g = &s.guidelines[0];
+        assert_eq!(g.scope, GuidelineScope::sorting_hat());
+        (g.name.clone(), g.text.clone(), g.revision)
+    };
+    assert_eq!(saved(&s), ("Failed builds".into(), "Ignore them".into(), 2));
+    let name = offer(&mut s, six(json!({"name":"Builds"}))).unwrap();
+    s.decide(name, 1, true).unwrap();
+    assert_eq!(saved(&s), ("Builds".into(), "Ignore them".into(), 3));
+}
+
+/// Both also hold for a Lead and the guidelines that it goes by.
+#[test]
+fn a_lead_offers_another_name_or_text_for_a_guideline() {
+    let mut s = state();
+    s.guidelines.push(Guideline {
+        scope: GuidelineScope::lead_only(),
+        ..hat_rule(6, "Tone", "Be brief")
+    });
+    for (more, name, text) in [
+        (json!({"name":"Replies"}), "Replies", "Be brief"),
+        (json!({"text":"Be kind"}), "Replies", "Be kind"),
+        (json!({"name":"Tone","text":"Be both"}), "Tone", "Be both"),
+    ] {
+        let mut a = json!({"scope":"general","reason":"x","guideline_id":guideline_id(6)});
+        for (key, value) in more.as_object().unwrap() {
+            a[key] = value.clone();
+        }
+        let a = armageddon_agents::mcp::catalogue::parse(&a).unwrap();
+        s.propose_guideline(1, a).unwrap();
+        let p = s.proposals.last().unwrap();
+        let (id, revision) = (p.id, p.revision);
+        assert_eq!(p.stream, 1);
+        s.decide(id, revision, true).unwrap();
+        let g = &s.guidelines[0];
+        assert_eq!((g.name.as_str(), g.text.as_str()), (name, text));
+        assert_eq!(g.scope, GuidelineScope::lead_only());
+    }
 }
 
 /// The Sorting Hat doesn't know the wording of the person before it is told, so it can't have

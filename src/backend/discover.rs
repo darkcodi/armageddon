@@ -1520,8 +1520,8 @@ impl State {
                 changes.push(Edit::Suggest {
                     rule: Box::new(Rule {
                         id: rule.unwrap_or(0),
-                        name,
-                        text,
+                        name: name.unwrap_or_default(),
+                        text: text.unwrap_or_default(),
                         example: example.unwrap_or_default(),
                         guideline,
                         conflict: conflict.unwrap_or_default(),
@@ -1567,14 +1567,75 @@ impl State {
         Ok(json!({"review": d.id}))
     }
 
+    /// Offers a new guideline, or another name, another text or both for a saved one, for the person
+    /// to decide on. What an agent leaves out stays as it is.
+    pub(super) fn propose_guideline(
+        &mut self,
+        chat: Id,
+        a: ProposeGuideline,
+    ) -> Result<Value, String> {
+        let saved = match &a.guideline_id {
+            Some(id) => {
+                let mut all = self.guidelines.iter();
+                let g = all.find(|g| guideline_id(g.id) == id.as_str());
+                Some(g.ok_or("Unknown guideline")?.clone())
+            }
+            None => None,
+        };
+        let change = Change::Guideline(saved.as_ref().map_or(0, |g| g.id));
+        // The Sorting Hat goes on from its card that waits, because the new one takes its place.
+        let waiting = self.proposals.iter().rev().find(|p| {
+            chat == 0
+                && saved.is_some()
+                && p.stream == 0
+                && p.status == Status::Pending
+                && p.change == change
+        });
+        let kept = match (waiting, &saved) {
+            (Some(p), _) => (named(p).to_owned(), p.body.clone()),
+            (None, Some(g)) => (g.display_name().into_owned(), g.text.clone()),
+            (None, None) => Default::default(),
+        };
+        let name = a.name.map_or(kept.0, |name| name.trim().to_owned());
+        let text = a.text.unwrap_or(kept.1);
+        if name.chars().any(char::is_control) {
+            return Err("Keep the name of the guideline on one line.".into());
+        }
+        if chat == 0
+            && let Some(why) = self.guideline_from_hat(a.scope, saved.as_ref(), &name, &text)?
+        {
+            return Ok(json!({"refused": why}));
+        }
+        let old = saved.as_ref().map(Guideline::display_name);
+        let title = match old.filter(|old| *old != name) {
+            Some(old) => format!("{old} → {name}"),
+            None => name.clone(),
+        };
+        let id = self.propose(Proposal {
+            stream: chat,
+            change,
+            target: format!("{} · {title}", a.scope.as_str()),
+            base: saved.as_ref().map_or(0, |g| g.revision),
+            original: saved.map(|g| g.text).unwrap_or_default(),
+            body: text,
+            note: a.reason,
+            payload: json!({"scope": a.scope, "name": name}),
+            ..Default::default()
+        });
+        Ok(json!({"proposal_id": claude::proposal_id(id)}))
+    }
+
     /// Whether the Sorting Hat may offer this guideline in its chat. One that is refined takes the
     /// place of the card that waits, so that the person never has two for the same thing.
     ///
     /// If they have edited that card, their wording stays and is returned as the refusal. Only what
     /// the Sorting Hat offers after it was told can be a refinement of theirs.
-    pub(super) fn guideline_from_hat(
+    fn guideline_from_hat(
         &mut self,
-        a: &ProposeGuideline,
+        scope: Audience,
+        saved: Option<&Guideline>,
+        name: &str,
+        text: &str,
     ) -> Result<Option<String>, String> {
         let shared = |g: &Guideline| {
             format!(
@@ -1582,52 +1643,65 @@ impl State {
                 g.display_name()
             )
         };
-        if a.scope != Audience::Categorizer {
+        if scope != Audience::Categorizer {
             return Err(
                 "From here a guideline can only be for the Sorting Hat. Use the scope categorizer."
                     .into(),
             );
         }
         let own = GuidelineScope::sorting_hat();
+        if let Some(g) = saved.filter(|g| g.scope != own) {
+            return Err(shared(g));
+        }
+        let target = saved.map_or(0, |g| g.id);
+        let renamed = saved.is_some_and(|g| g.display_name() != name);
         let its = || self.guidelines.iter().filter(|g| g.scope.sorting_hat);
-        if let Some(g) = its().find(|g| discovery::same_text(&g.text, &a.text)) {
-            return Err(format!(
+        let mut same = its().filter(|g| discovery::same_text(&g.text, text));
+        if let Some(g) = same.find(|g| g.id != target || !renamed) {
+            let mut said = format!(
                 "The Sorting Hat goes by this already: “{}”.",
                 g.display_name()
-            ));
+            );
+            if target == 0 && g.scope == own {
+                said += &format!(
+                    " If the person wants another name for it, offer that with its guideline_id, {}.",
+                    guideline_id(g.id)
+                );
+            }
+            return Err(said);
         }
-        let target = match &a.guideline_id {
-            Some(id) => {
-                let mut all = self.guidelines.iter();
-                let g = all.find(|g| guideline_id(g.id) == id.as_str());
-                let g = g.ok_or("Unknown guideline")?;
-                if g.scope != own {
-                    return Err(shared(g));
-                }
-                g.id
-            }
-            None => {
-                if let Some(g) =
-                    its().find(|g| discovery::same_text(&g.display_name(), a.name.trim()))
-                {
-                    return Err(if g.scope == own {
-                        format!(
-                            "“{}” is saved already. Offer a new version of it with its guideline_id, {}.",
-                            g.display_name(),
-                            guideline_id(g.id)
-                        )
-                    } else {
-                        shared(g)
-                    });
-                }
-                0
-            }
-        };
+        let mut others = its().filter(|g| g.id != target && (target == 0 || renamed));
+        if let Some(g) = others.find(|g| discovery::same_text(&g.display_name(), name)) {
+            return Err(if target != 0 {
+                format!(
+                    "Another guideline is called “{}” already.",
+                    g.display_name()
+                )
+            } else if g.scope == own {
+                format!(
+                    "“{}” is saved already. Offer a new version of it with its guideline_id, {}.",
+                    g.display_name(),
+                    guideline_id(g.id)
+                )
+            } else {
+                shared(g)
+            });
+        }
+        let change = Change::Guideline(target);
         let offered = |p: &Proposal| p.stream == 0 && matches!(p.change, Change::Guideline(_));
-        let mut same = self.proposals.iter().filter(|p| offered(p));
-        let same = same.find(|p| {
-            matches!(p.status, Status::Pending | Status::Rejected)
-                && discovery::same_text(&p.body, &a.text)
+        // With the saved text, a card is about the name alone, and so is the answer to it.
+        let keeps_text = saved.is_some_and(|g| discovery::same_text(&g.text, text));
+        let same = self.proposals.iter().filter(|p| offered(p)).find(|p| {
+            let again = discovery::same_text(&p.body, text);
+            let called = p.change == change && named(p) == name;
+            match p.status {
+                Status::Pending => again && (called || p.change != change),
+                Status::Rejected if discovery::same_text(&p.body, &p.original) => {
+                    keeps_text && called
+                }
+                Status::Rejected => again && !keeps_text,
+                _ => false,
+            }
         });
         if let Some(p) = same {
             return Err(if p.status == Status::Pending {
@@ -1638,16 +1712,12 @@ impl State {
             });
         }
         let replaced = |p: &Proposal| {
-            let named = p.payload["name"].as_str().unwrap_or_default();
             p.status == Status::Pending
-                && offered(p)
-                && match p.change {
-                    Change::Guideline(0) => {
-                        target == 0 && discovery::same_text(named, a.name.trim())
-                    }
-                    Change::Guideline(id) => id == target,
-                    _ => false,
-                }
+                && p.stream == 0
+                && p.change == change
+                && (target != 0
+                    || discovery::same_text(named(p), name)
+                    || discovery::same_text(&p.body, text))
         };
         let mut waiting = self.proposals.iter_mut().filter(|p| replaced(p));
         if let Some(p) = waiting.find(|p| p.revision > 1 && p.payload["told"] != p.revision) {
@@ -1662,6 +1732,10 @@ impl State {
         }
         Ok(None)
     }
+}
+/// The name that an offered guideline would get.
+fn named(p: &Proposal) -> &str {
+    p.payload["name"].as_str().unwrap_or_default()
 }
 /// Which events an operation is about.
 struct Pick {

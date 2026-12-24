@@ -810,6 +810,65 @@ fn a_guideline_is_offered_once_and_never_checked_by_itself() {
 }
 
 #[test]
+fn a_saved_guideline_gets_another_name_without_another_text() {
+    let mut run = Run::two();
+    for (id, name, text) in [(5, "Pipelines", "Fold them"), (6, "Tone", "Be brief")] {
+        run.s.guidelines.push(hat_rule(id, name, text));
+    }
+    let change = |name: &str, text: &str| Change::Suggest {
+        rule: Box::new(Rule {
+            name: name.into(),
+            text: text.into(),
+            guideline: Some((5, 1)),
+            ..Default::default()
+        }),
+    };
+    let shown = |run: &Run| {
+        assert_eq!(run.d.rules.len(), 1);
+        let r = &run.d.rules[0];
+        (r.name.clone(), r.text.clone(), r.before.clone())
+    };
+    let is = |name: &str, text: &str| (name.to_owned(), text.to_owned(), "Fold them".to_owned());
+    // The same once more is no change, and two of them never have one name.
+    run.hat(change("Pipelines", "")).unwrap();
+    assert!(run.d.rules.is_empty());
+    run.refused(By::Hat, change("tone", ""), "called “tone” already");
+    run.hat(change("CI noise", "")).unwrap();
+    assert_eq!(shown(&run), is("CI noise", "Fold them"));
+
+    // What was offered before stays when only the other one changes.
+    run.hat(change("", "Ignore them")).unwrap();
+    assert_eq!(shown(&run), is("CI noise", "Ignore them"));
+    run.hat(change("Builds", "")).unwrap();
+    assert_eq!(shown(&run), is("Builds", "Ignore them"));
+    run.hat(change("CI noise", "Fold them")).unwrap();
+    assert_eq!(shown(&run), is("CI noise", "Fold them"));
+
+    // Dismissed, that name doesn't come back, but another one or another text may.
+    let drop = Change::DropRule {
+        rule: run.d.rules[0].id,
+    };
+    run.person(drop.clone()).unwrap();
+    run.refused(By::Hat, change("CI noise", ""), "Don't offer it again");
+    run.d.undo().unwrap();
+    assert!(run.d.declined.is_empty());
+    run.person(drop).unwrap();
+    run.hat(change("Failed builds", "")).unwrap();
+
+    // The person has other words for it meanwhile. The name alone doesn't take them back.
+    let g = run.s.guidelines.iter_mut().find(|g| g.id == 5).unwrap();
+    g.text = "Fold them quickly".into();
+    g.revision = 2;
+    assert!(!run.d.is_current(&run.s));
+    run.d.refresh(&run.s);
+    let r = &run.d.rules[0];
+    assert_eq!(
+        (r.name.as_str(), r.text.as_str(), r.guideline),
+        ("Failed builds", "Fold them quickly", Some((5, 2)))
+    );
+}
+
+#[test]
 fn a_draft_that_goes_on_from_a_suggestion_shows_all_its_events() {
     let mut run = Run::two();
     run.d.from = 13 * HOUR;

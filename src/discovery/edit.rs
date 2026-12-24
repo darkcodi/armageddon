@@ -220,7 +220,7 @@ impl Discovery {
         // A guideline that is back isn't dismissed any more.
         let rules = &self.rules;
         self.declined
-            .retain(|text| !rules.iter().any(|r| same_text(&r.text, text)));
+            .retain(|old| !rules.iter().any(|r| same_text(offers(r), old)));
         Ok(())
     }
 
@@ -286,6 +286,10 @@ impl Discovery {
                 continue;
             }
             r.guideline = saved.map(|g| (g.id, g.revision));
+            // Another name alone doesn't bring the old text back.
+            if let Some(g) = saved.filter(|_| same_text(&r.before, &r.text)) {
+                r.text.clone_from(&g.text);
+            }
             r.before = saved.map(|g| g.text.clone()).unwrap_or_default();
             if let Some(g) = s.guidelines.iter().find(|g| g.id == id)
                 && saved.is_none()
@@ -386,7 +390,7 @@ impl Discovery {
                 let at = self.rule(rule)?;
                 let rule = self.rules.remove(at);
                 if by == By::Person {
-                    self.declined.push(rule.text);
+                    self.declined.push(offers(&rule).to_owned());
                     let extra = self.declined.len().saturating_sub(DECLINED);
                     self.declined.drain(..extra);
                 }
@@ -706,7 +710,20 @@ impl Discovery {
 
     /// Offers a guideline, or changes one that was offered. One that says the same or has the same
     /// name is used again, saved or not, so that no two of them ever compete.
-    fn suggest(&mut self, rule: Rule, by: By, s: &State, next: &mut Id) -> Result<(), String> {
+    fn suggest(&mut self, mut rule: Rule, by: By, s: &State, next: &mut Id) -> Result<(), String> {
+        let mut at = match rule.id {
+            0 => None,
+            id => Some(self.rule(id)?),
+        };
+        // The saved one that it is for.
+        let of = |r: &Rule| r.guideline.map(|(id, _)| id);
+        let goal = of(&rule).or_else(|| at.and_then(|at| of(&self.rules[at])));
+        let changes = |r: &Rule| goal.is_some() && of(r) == goal;
+        let goal = s.guidelines.iter().find(|g| Some(g.id) == goal);
+        if by == By::Hat {
+            let offered = at.or_else(|| self.rules.iter().position(changes));
+            keep_the_rest(&mut rule, offered.map(|at| &self.rules[at]), goal);
+        }
         let name = required(&rule.name, "a name for the guideline", 4 * NAME)?;
         if name.chars().count() > NAME || name.chars().any(char::is_control) {
             return Err(format!(
@@ -716,27 +733,40 @@ impl Discovery {
         let text = required(&rule.text, "the guideline", RULE)?;
         let example = optional(&rule.example, "the example", REASON)?;
         let mut conflict = optional(&rule.conflict, "the conflict", REASON)?;
+        let renamed = goal.is_some_and(|g| g.display_name() != name);
+        let keeps_text = goal.is_some_and(|g| same_text(&g.text, &text));
+        let offer = if keeps_text { &name } else { &text };
+        let mut saved = s.guidelines.iter().filter(|g| g.scope.sorting_hat);
         if by == By::Person {
             // Their own words settle it.
             conflict.clear();
-        } else if self.declined.iter().any(|old| same_text(old, &text)) {
+        } else if self.declined.iter().any(|old| same_text(old, offer)) {
             return Err(
                 "The person has dismissed this guideline here. Don't offer it again.".into(),
             );
+        } else if renamed {
+            let mut others = self.rules.iter().enumerate();
+            let taken = others
+                .any(|(i, r)| Some(i) != at && !changes(r) && same_text(&r.name, &name))
+                || saved.clone().any(|g| {
+                    goal.is_some_and(|goal| goal.id != g.id) && same_text(&g.display_name(), &name)
+                });
+            if taken {
+                return Err(format!("Another guideline is called “{name}” already."));
+            }
         }
-        let mut at = match rule.id {
-            0 => None,
-            id => Some(self.rule(id)?),
+        let known = |g: &Guideline| {
+            same_text(&g.text, &text) && !(renamed && goal.is_some_and(|goal| goal.id == g.id))
         };
-        let mut saved = s.guidelines.iter().filter(|g| g.scope.sorting_hat);
-        if saved.clone().any(|g| same_text(&g.text, &text)) {
+        if saved.clone().any(known) {
             // The Sorting Hat goes by it already.
             if let Some(at) = at {
                 self.rules.remove(at);
             }
             return Ok(());
         }
-        if at.is_none() && self.rules.iter().any(|r| same_text(&r.text, &text)) {
+        let mut others = self.rules.iter().filter(|r| !changes(r));
+        if at.is_none() && others.any(|r| same_text(&r.text, &text)) {
             return Ok(());
         }
         let named = |r: &Rule| same_text(&r.name, &name);
@@ -890,6 +920,42 @@ impl Discovery {
             || self.undo.len() > 1 && self.undo.iter().map(size).sum::<usize>() > STEP_ROWS
         {
             self.undo.remove(0);
+        }
+    }
+}
+
+/// What the person says no to when they dismiss a guideline: its text, or its name if it only gives
+/// a saved one another name.
+fn offers(r: &Rule) -> &str {
+    if r.guideline.is_some() && same_text(&r.before, &r.text) {
+        &r.name
+    } else {
+        &r.text
+    }
+}
+
+/// What the Sorting Hat has left out stays as it is offered, or else as it is saved.
+fn keep_the_rest(new: &mut Rule, offered: Option<&Rule>, saved: Option<&Guideline>) {
+    let (name, text) = match (offered, saved) {
+        (Some(r), _) => (r.name.clone(), r.text.clone()),
+        (None, Some(g)) => (g.display_name().into_owned(), g.text.clone()),
+        (None, None) => return,
+    };
+    if new.name.is_empty() {
+        new.name = name;
+    }
+    if new.text.is_empty() {
+        new.text = text;
+        // These are about the text.
+        if let Some(r) = offered {
+            for (new, old) in [
+                (&mut new.example, &r.example),
+                (&mut new.conflict, &r.conflict),
+            ] {
+                if new.is_empty() {
+                    new.clone_from(old);
+                }
+            }
         }
     }
 }

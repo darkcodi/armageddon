@@ -476,14 +476,17 @@ impl State {
         Ok(())
     }
 
-    /// Saves a guideline that only the Sorting Hat goes by. False if it has the same one already.
+    /// Saves a guideline that only the Sorting Hat goes by. False if it has the same one already,
+    /// unless that one gets another name.
     fn save_rule(&mut self, r: &discovery::Rule) -> Result<bool, String> {
-        let mut saved = self.guidelines.iter().filter(|g| g.scope.sorting_hat);
-        if saved.any(|g| discovery::same_text(&g.text, &r.text)) {
-            return Ok(false);
-        }
         let hat = GuidelineScope::sorting_hat();
         let (id, revision) = r.guideline.unwrap_or_default();
+        let mut saved = self.guidelines.iter().filter(|g| g.scope.sorting_hat);
+        if saved.any(|g| {
+            discovery::same_text(&g.text, &r.text) && (g.id != id || g.display_name() == r.name)
+        }) {
+            return Ok(false);
+        }
         let old = self.guidelines.iter().find(|g| g.id == id);
         current(id == 0 || old.is_some_and(|g| g.scope == hat))?;
         self.guideline(id, revision, r.name.clone(), Some(r.text.clone()), hat)?;

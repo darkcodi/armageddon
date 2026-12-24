@@ -170,6 +170,7 @@ pub fn generate(only: &str) -> Result<(), Box<dyn std::error::Error>> {
             ("rename-proposal", Review(state.next + 1)),
             ("rename-queue", Queue),
             ("guideline-update", review(Change::Guideline(guideline))?),
+            ("guideline-rename", Review(state.next + 1)),
             ("reply-unlinked", Review(state.next + 1)),
             ("mr-comment", Review(state.next + 1)),
             ("slack-reply", Review(state.next + 1)),
@@ -575,6 +576,18 @@ pub fn generate(only: &str) -> Result<(), Box<dyn std::error::Error>> {
                     original: "Checkout timeouts".into(),
                     body: "Checkout retries".into(),
                     note: "The timeouts are fixed. What is left is how often it retries.".into(),
+                    ..Default::default()
+                });
+            }
+            if name == "guideline-rename" {
+                let text = "Fold failed pipelines into the workstream of their project.";
+                preview.proposals.push(Proposal {
+                    id: state.next + 1,
+                    change: Change::Guideline(guideline),
+                    target: "categorizer · Pipelines → CI noise".into(),
+                    original: text.into(),
+                    body: text.into(),
+                    note: "You asked for a shorter name.".into(),
                     ..Default::default()
                 });
             }

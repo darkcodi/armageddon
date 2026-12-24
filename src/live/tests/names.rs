@@ -163,3 +163,33 @@ fn a_suggested_name_shows_beside_the_present_one() {
         })
     ));
 }
+
+/// Its text stays, so there is nothing to compare.
+#[test]
+fn another_name_for_a_guideline_shows_its_text_once() {
+    let mut h = two();
+    h.state.proposals.push(Proposal {
+        id: 7,
+        stream: 0,
+        revision: 1,
+        change: Change::Guideline(3),
+        target: "categorizer · Pipelines → CI noise".into(),
+        original: "Fold them".into(),
+        body: "Fold them".into(),
+        ..Default::default()
+    });
+    h.live.go(Review(7));
+    let count = |h: &mut Harness, text: &str| {
+        let labels = h.frame(vec![]);
+        labels.iter().filter(|(t, _)| t == text).count()
+    };
+    assert_eq!(count(&mut h, "categorizer · Pipelines → CI noise"), 1);
+    assert_eq!(
+        (count(&mut h, "Fold them"), count(&mut h, "Original")),
+        (1, 0)
+    );
+    h.state.proposals[0].body = "Ignore them".into();
+    for text in ["Original", "Fold them", "Proposed", "Ignore them"] {
+        assert_eq!(count(&mut h, text), 1, "{text}");
+    }
+}

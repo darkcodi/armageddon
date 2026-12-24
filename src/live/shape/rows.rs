@@ -510,12 +510,22 @@ impl Desktop<'_> {
             let title = visible(&p, &rule.name, false);
             fit(&p, x, a.y + 13., &title, w, 16., "M", t.text);
             a.y += 28.;
-            let scope = match rule.guideline {
-                Some(_) => "Changes a saved guideline  ·  Applies to The Sorting Hat",
-                None => "Applies to The Sorting Hat",
+            let mut saved = self.s.guidelines.iter();
+            let saved = rule
+                .guideline
+                .and_then(|(id, _)| saved.find(|g| g.id == id));
+            let old = saved
+                .map(|g| g.display_name())
+                .filter(|old| *old != rule.name);
+            let scope = match (old, rule.guideline) {
+                (Some(old), _) => format!("Renames “{old}”  ·  Applies to The Sorting Hat"),
+                (None, Some(_)) => {
+                    "Changes a saved guideline  ·  Applies to The Sorting Hat".into()
+                }
+                (None, None) => "Applies to The Sorting Hat".into(),
             };
-            a.y = show(a.y, scope, t.muted) + 10.;
-            if !rule.before.is_empty() {
+            a.y = show(a.y, &scope, t.muted) + 10.;
+            if !rule.before.is_empty() && rule.before != rule.text {
                 let before = visible(&p, &rule.before, false);
                 let mut job = text::LayoutJob::simple(before.into(), font(14., "R"), t.muted, w);
                 for section in &mut job.sections {

@@ -291,23 +291,27 @@ pub struct ProposeAddFolder {
     pub reason: String,
 }
 
-/// Suggests creating or updating a plain-English guideline.
+/// Suggests a new plain-English guideline, or another name or text for a saved one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProposeGuideline {
-    /// Existing guideline id to update; omit to propose creating a new guideline.
+    /// Existing guideline id to update; omit to propose creating a new guideline, which needs
+    /// both a name and a text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guideline_id: Option<GuidelineId>,
     /// Which agents receive this guideline: `categorizer` (Categorizer only) or `general`
     /// (Workstream Lead and Subagents).
     #[schemars(schema_with = "guideline_scope_schema")]
     pub scope: GuidelineScope,
-    /// Guideline name (1 to 100 chars).
+    /// Guideline name (1 to 100 chars). Omit to keep the name of an existing guideline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1, max = 100))]
-    pub name: String,
-    /// Plain-English guideline text (1 to 16,000 chars).
+    pub name: Option<String>,
+    /// Plain-English guideline text (1 to 16,000 chars). Omit to keep the text of an existing
+    /// guideline, for example when only its name changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1, max = 16000))]
-    pub text: String,
+    pub text: Option<String>,
     /// Why this guideline should be created or updated.
     #[schemars(length(min = 1, max = 500))]
     pub reason: String,
@@ -670,12 +674,16 @@ pub enum ReviewOperation {
         /// The ID (`gl_...`) of a saved guideline that this would replace.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         guideline_id: Option<GuidelineId>,
-        /// A few words, such as `Merge request review naming`.
+        /// A few words, such as `Merge request review naming`. Omit to keep the name of the one
+        /// that `rule` or `guideline_id` stands for.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         #[schemars(length(min = 1, max = 100))]
-        name: String,
-        /// The whole instruction, for whoever sorts later events and hasn't seen this talk.
+        name: Option<String>,
+        /// The whole instruction, for whoever sorts later events and hasn't seen this talk. Omit
+        /// to keep the text of the one that `rule` or `guideline_id` stands for.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         #[schemars(length(min = 1, max = 2000))]
-        text: String,
+        text: Option<String>,
         /// The person's own words that express this preference, copied from one of their messages.
         #[schemars(length(min = 1, max = 500))]
         their_words: String,
@@ -999,10 +1007,19 @@ impl Check for ProposeAddFolder {
 
 impl Check for ProposeGuideline {
     fn check(&self) -> Result<(), String> {
-        chars("name", self.name.trim(), 1, 100)?;
-        chars("name", &self.name, 1, 100)?;
-        chars("text", self.text.trim(), 1, 16000)?;
-        chars("text", &self.text, 1, 16000)?;
+        match (&self.name, &self.text) {
+            (Some(_), Some(_)) => {}
+            (None, None) => return Err("give a name, a text or both".into()),
+            _ if self.guideline_id.is_some() => {}
+            (None, _) => return Err("name: a new guideline needs one".into()),
+            (_, None) => return Err("text: a new guideline needs one".into()),
+        }
+        for (field, value, max) in [("name", &self.name, 100), ("text", &self.text, 16000)] {
+            if let Some(value) = value {
+                chars(field, value.trim(), 1, max)?;
+                chars(field, value, 1, max)?;
+            }
+        }
         chars("reason", self.reason.trim(), 1, 500)?;
         chars("reason", &self.reason, 1, 500)
     }
@@ -1263,16 +1280,19 @@ impl Check for ReviewOperation {
             }
             Self::Select { .. } | Self::Remove { .. } | Self::DropGuideline { .. } => Ok(()),
             Self::SuggestGuideline {
-                rule: _,
-                guideline_id: _,
+                rule,
+                guideline_id,
                 name,
                 text: body,
                 their_words,
                 example,
                 conflict,
             } => {
-                text("name", name, 100)?;
-                text("text", body, 2000)?;
+                if rule.is_none() && guideline_id.is_none() && (name.is_none() || body.is_none()) {
+                    return Err("give a name and a text for a new guideline".into());
+                }
+                maybe("name", name, 100)?;
+                maybe("text", body, 2000)?;
                 text("their_words", their_words, 500)?;
                 maybe("example", example, 300)?;
                 maybe("conflict", conflict, 300)
@@ -1369,9 +1389,9 @@ pub fn description(tool: McpTool) -> &'static str {
              subagents. The person reviews and approves before access is granted."
         }
         McpTool::ProposeGuideline => {
-            "Proposes creating or updating a plain-English guideline (`general` or `categorizer` \
-             scope) for the person to review and approve. Nothing changes until the person \
-             accepts it."
+            "Proposes a new plain-English guideline (`general` or `categorizer` scope), or \
+             another name, another text or both for a saved one, for the person to review and \
+             approve. Nothing changes until the person accepts it."
         }
         McpTool::ProposePromise => {
             "Proposes adding a promise (commitment) to this workstream for the person to \

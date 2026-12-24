@@ -691,6 +691,24 @@ fn an_edit_of_a_review_is_read_exactly_or_refused_with_the_place() {
             edit(good.clone())
         );
     }
+    // A saved or offered one keeps what is left out. A new one needs both.
+    for (more, good) in [
+        (
+            json!({"guideline_id":"gl_00000000000000000000000006"}),
+            true,
+        ),
+        (json!({"rule":1}), true),
+        (json!({}), false),
+    ] {
+        for gone in ["name", "text"] {
+            let mut op = rule.clone();
+            op.as_object_mut().unwrap().remove(gone);
+            op.as_object_mut()
+                .unwrap()
+                .extend(more.as_object().unwrap().clone());
+            assert_eq!(edit(op.clone()).is_ok(), good, "{op}");
+        }
+    }
     let mut quiet = rule.clone();
     quiet.as_object_mut().unwrap().remove("their_words");
     let mut lead = rule;

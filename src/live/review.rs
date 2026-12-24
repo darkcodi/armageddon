@@ -595,7 +595,9 @@ impl Desktop<'_> {
             });
             b.y += 15.;
         }
-        if !q.original.is_empty() {
+        // Another name alone leaves the text of a guideline as it is, which shows once.
+        let renames = matches!(q.change, Change::Guideline(_)) && q.original == q.body;
+        if !q.original.is_empty() && !renames {
             b.note(if q.change == Change::Push {
                 "Changes"
             } else {

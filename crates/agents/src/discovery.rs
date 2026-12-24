@@ -25,7 +25,9 @@ or only leave it out here?\"\n\
             $refine,
             " Never offer a second one for the same thing. If a saved guideline says it already, \
 offer nothing. If a saved guideline of the Sorting Hat is about the same, offer a new version of \
-that one with its guideline_id. A guideline that other agents go by as well can't be changed from \
+that one with its guideline_id. Its name and its text change separately or together: leave out \
+what stays. If the person asks for another name for a saved guideline, offer just that, without a \
+new text. A guideline that other agents go by as well can't be changed from \
 here: tell the person.\n\
    - It is for the Sorting Hat alone, and about sorting later events. Write it so that it makes \
 sense without this talk, and give an example of what comes of it. If it is about a person, say \

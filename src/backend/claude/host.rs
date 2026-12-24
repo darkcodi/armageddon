@@ -570,32 +570,7 @@ impl ToolHost for Host {
         propose_guideline,
         ProposeGuideline,
         GuidelineProposed,
-        |s, t, a| {
-            if t.stream == 0
-                && let Some(why) = s.guideline_from_hat(&a)?
-            {
-                return Ok(json!({"refused": why}));
-            }
-            let mut p = Proposal {
-                change: Change::Guideline(0),
-                target: format!("{} · {}", a.scope.as_str(), a.name),
-                body: a.text,
-                note: a.reason,
-                payload: json!({"scope": a.scope, "name": a.name}),
-                ..Default::default()
-            };
-            if let Some(id) = a.guideline_id {
-                let g = s
-                    .guidelines
-                    .iter()
-                    .find(|g| discover::guideline_id(g.id) == id.as_str())
-                    .ok_or("Unknown guideline")?;
-                p.change = Change::Guideline(g.id);
-                p.base = g.revision;
-                p.original = g.text.clone();
-            }
-            propose(s, t, p)
-        }
+        |s, t, a| s.propose_guideline(t.stream, a)
     );
     write_tool!(
         propose_promise,

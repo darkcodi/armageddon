@@ -101,6 +101,9 @@ pub(super) fn launch(
     cmd.env_clear();
     for name in [
         "HOME",
+        // Claude Code finds its login in the macOS Keychain by these.
+        "USER",
+        "LOGNAME",
         "PATH",
         "LANG",
         "LC_ALL",

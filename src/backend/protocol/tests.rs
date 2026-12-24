@@ -456,6 +456,51 @@ fn command_mode_launches_with_a_private_state_directory_and_stops_on_pause() {
     );
 }
 
+/// Claude Code, which the Slack bridge runs, needs the user's name to find its login in the macOS
+/// Keychain.
+#[test]
+fn a_bridge_gets_the_user_name_but_no_credentials() {
+    // The environment changes in a process of its own.
+    const DIR: &str = "ARMAGEDDON_TEST_BRIDGE_ENVIRONMENT";
+    if let Some(dir) = std::env::var_os(DIR) {
+        let c = Connection {
+            credential: "bridge".into(),
+            address: "/bin/sh -c 'env > seen'".into(),
+            wire: Some(Box::default()),
+            ..Default::default()
+        };
+        let mut child = runner::launch(&c, dir.as_ref(), 1, "token")
+            .unwrap()
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .env_clear()
+        .env(DIR, dir.path())
+        .env("HOME", dir.path())
+        .env("PATH", "/usr/bin:/bin")
+        .env("USER", "dana")
+        .env("LOGNAME", "dana")
+        .env("ANTHROPIC_API_KEY", "synthetic")
+        .env("SSH_AUTH_SOCK", "private")
+        .args([
+            "--exact",
+            "backend::protocol::tests::a_bridge_gets_the_user_name_but_no_credentials",
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let seen = std::fs::read_to_string(dir.path().join("bridge/seen")).unwrap();
+    for given in ["USER=dana", "LOGNAME=dana"] {
+        assert!(seen.lines().any(|l| l == given), "{given} is missing");
+    }
+    for kept in ["ANTHROPIC_API_KEY", "SSH_AUTH_SOCK"] {
+        assert!(!seen.contains(kept), "{kept} was passed on");
+    }
+}
+
 #[test]
 fn edits_and_tombstones_invalidate_the_reviewed_target_and_replays_are_inert() {
     let dir = tempfile::tempdir().unwrap();

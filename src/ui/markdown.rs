@@ -47,8 +47,8 @@ enum Block {
 /// Renders Markdown into `p` starting at `(x, y)` within `w`, returning the
 /// bottom `y` coordinate.
 #[allow(clippy::too_many_arguments)]
-pub fn markdown(
-    p: &Painter,
+pub fn markdown<'a>(
+    ink: impl Into<Ink<'a>>,
     t: &Theme,
     x: f32,
     y: f32,
@@ -57,6 +57,8 @@ pub fn markdown(
     size: f32,
     c: Color32,
 ) -> f32 {
+    let ink = ink.into();
+    let p = ink.painter();
     if s.is_empty() {
         return y;
     }
@@ -78,7 +80,7 @@ pub fn markdown(
             cursor += spacing;
         }
         cursor = match b {
-            Block::Paragraph(text) => render_inline(p, t, x, cursor, w, text, size, c, false),
+            Block::Paragraph(text) => render_inline(ink, t, x, cursor, w, text, size, c, false),
             Block::Heading { level, text } => {
                 let h_size = match level {
                     1 => size + 5.,
@@ -86,22 +88,22 @@ pub fn markdown(
                     3 => size + 1.5,
                     _ => size,
                 };
-                render_inline(p, t, x, cursor, w, text, h_size, t.text, true)
+                render_inline(ink, t, x, cursor, w, text, h_size, t.text, true)
             }
-            Block::Code { lang, body } => render_code_block(p, t, x, cursor, w, lang, body, size),
+            Block::Code { lang, body } => render_code_block(ink, t, x, cursor, w, lang, body, size),
             Block::ListItem {
                 indent,
                 marker,
                 text,
-            } => render_list_item(p, t, x, cursor, w, *indent, marker, text, size, c),
-            Block::Quote(text) => render_quote(p, t, x, cursor, w, text, size),
+            } => render_list_item(ink, t, x, cursor, w, *indent, marker, text, size, c),
+            Block::Quote(text) => render_quote(ink, t, x, cursor, w, text, size),
             Block::Rule => {
                 let mid = cursor + 6.;
                 t.rule(p, x, mid, w);
                 cursor + 12.
             }
             Block::Table { headers, rows } => {
-                render_table(p, t, x, cursor, w, headers, rows, size, c)
+                render_table(ink, t, x, cursor, w, headers, rows, size, c)
             }
         };
     }
@@ -125,7 +127,7 @@ pub fn plain_text(s: &str) -> String {
 }
 
 fn render_inline(
-    p: &Painter,
+    ink: Ink,
     t: &Theme,
     x: f32,
     y: f32,
@@ -135,9 +137,10 @@ fn render_inline(
     c: Color32,
     force_bold: bool,
 ) -> f32 {
+    let p = ink.painter();
     let spans = parse_inline(text);
     let job = build_job(p, t, &spans, w, size, c, force_bold);
-    block(p, x, y, p.layout_job(job), c)
+    block(ink, x, y, p.layout_job(job), c)
 }
 
 fn build_job(
@@ -253,7 +256,7 @@ fn text_format(
 
 #[allow(clippy::too_many_arguments)]
 fn render_code_block(
-    p: &Painter,
+    ink: Ink,
     t: &Theme,
     x: f32,
     y: f32,
@@ -262,6 +265,7 @@ fn render_code_block(
     body: &str,
     size: f32,
 ) -> f32 {
+    let p = ink.painter();
     let pad_x = 12.;
     let pad_y = 10.;
     let code_size = (size - 1.5).max(12.);
@@ -284,13 +288,13 @@ fn render_code_block(
     if !lang.is_empty() {
         label(p, x + pad_x, y + pad_y + 5., lang, 11.5, "M", t.subtle);
     }
-    p.galley(pos2(x + pad_x, y + pad_y + header_h), galley, t.ink);
+    ink.galley(pos2(x + pad_x, y + pad_y + header_h), galley, t.ink);
     r.bottom()
 }
 
 #[allow(clippy::too_many_arguments)]
 fn render_list_item(
-    p: &Painter,
+    ink: Ink,
     t: &Theme,
     x: f32,
     y: f32,
@@ -301,6 +305,7 @@ fn render_list_item(
     size: f32,
     c: Color32,
 ) -> f32 {
+    let p = ink.painter();
     let level = indent.min(4) as f32;
     let base_indent = level * 16.;
     let marker_w = (measure(p, marker, size, "M") + 8.).max(18.);
@@ -308,16 +313,16 @@ fn render_list_item(
     let text_w = (w - base_indent - marker_w).max(40.);
     let marker_y = y + size * 0.76;
     label(p, x + base_indent, marker_y, marker, size, "M", t.muted);
-    render_inline(p, t, text_x, y, text_w, text, size, c, false)
+    render_inline(ink, t, text_x, y, text_w, text, size, c, false)
 }
 
-fn render_quote(p: &Painter, t: &Theme, x: f32, y: f32, w: f32, text: &str, size: f32) -> f32 {
+fn render_quote(ink: Ink, t: &Theme, x: f32, y: f32, w: f32, text: &str, size: f32) -> f32 {
     let bar_w = 3.;
     let pad_l = 14.;
     let text_x = x + pad_l;
     let text_w = (w - pad_l).max(40.);
-    let bottom = render_inline(p, t, text_x, y, text_w, text, size, t.muted, false);
-    p.rect_filled(
+    let bottom = render_inline(ink, t, text_x, y, text_w, text, size, t.muted, false);
+    ink.painter().rect_filled(
         rect(x, y + 2., bar_w, (bottom - y - 4.).max(12.)),
         2,
         t.line,
@@ -327,7 +332,7 @@ fn render_quote(p: &Painter, t: &Theme, x: f32, y: f32, w: f32, text: &str, size
 
 #[allow(clippy::too_many_arguments)]
 fn render_table(
-    p: &Painter,
+    ink: Ink,
     t: &Theme,
     x: f32,
     y: f32,
@@ -337,6 +342,7 @@ fn render_table(
     size: f32,
     c: Color32,
 ) -> f32 {
+    let p = ink.painter();
     let cols = headers
         .len()
         .max(rows.iter().map(Vec::len).max().unwrap_or(0));
@@ -362,7 +368,7 @@ fn render_table(
             galleys.push(g);
         }
         for (idx, g) in galleys.into_iter().enumerate() {
-            p.galley(pos2(x + idx as f32 * col_w + pad_x, top + pad_y), g, fg);
+            ink.galley(pos2(x + idx as f32 * col_w + pad_x, top + pad_y), g, fg);
         }
         top + row_h + pad_y * 2.
     };

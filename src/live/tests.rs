@@ -13,6 +13,7 @@ mod markdown;
 mod names;
 pub(crate) mod notices;
 mod resize;
+mod selection;
 mod shape;
 mod start;
 mod targets;

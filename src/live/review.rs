@@ -546,8 +546,12 @@ impl Desktop<'_> {
         let (left, width) = (b.x, b.w);
         // Nothing that is approved may stay unseen.
         let show = |y, text: &str, size, color| {
-            let draw = if exact { verbatim } else { para };
-            draw(&p, left, y, width, &visible(&p, text, exact), size, color)
+            let shown = visible(&p, text, exact);
+            if exact {
+                verbatim(&p, left, y, width, &shown, size, color)
+            } else {
+                para(&p, left, y, width, &shown, size, color)
+            }
         };
         let show_payload = |y, text: &str, size, color| {
             let shown = visible(&p, text, exact);

@@ -502,19 +502,87 @@ fn lines(s: &str, width: f32, size: f32, c: Color32) -> text::LayoutJob {
     job.sections[0].format.line_height = Some(size * 1.52);
     job
 }
-pub fn para(p: &Painter, x: f32, y: f32, w: f32, s: &str, size: f32, c: Color32) -> f32 {
-    block(p, x, y, paragraph(p, s, w, size, c), c)
+pub fn para<'a>(
+    ink: impl Into<Ink<'a>>,
+    x: f32,
+    y: f32,
+    w: f32,
+    s: &str,
+    size: f32,
+    c: Color32,
+) -> f32 {
+    let ink = ink.into();
+    block(ink, x, y, paragraph(ink.painter(), s, w, size, c), c)
 }
 /// A command, query or path. Its words stay in the order they were written in.
 pub fn verbatim(p: &Painter, x: f32, y: f32, w: f32, s: &str, size: f32, c: Color32) -> f32 {
     let mut job = lines(s, w, size, c);
     characters::separate(&mut job);
-    block(p, x, y, p.layout_job(job), c)
+    block(p.into(), x, y, p.layout_job(job), c)
 }
-fn block(p: &Painter, x: f32, y: f32, g: Arc<Galley>, c: Color32) -> f32 {
+fn block(ink: Ink, x: f32, y: f32, g: Arc<Galley>, c: Color32) -> f32 {
     let h = g.size().y;
-    p.galley(pos2(x, y), g, c);
+    ink.galley(pos2(x, y), g, c);
     y + h
+}
+
+/// Where text goes. Text painted through a `Ui` can be selected and copied, like a label.
+#[derive(Clone, Copy)]
+pub enum Ink<'a> {
+    Paint(&'a Painter),
+    Select(&'a Ui),
+}
+
+impl<'a> From<&'a Painter> for Ink<'a> {
+    fn from(p: &'a Painter) -> Self {
+        Ink::Paint(p)
+    }
+}
+
+impl<'a> From<&'a Ui> for Ink<'a> {
+    fn from(ui: &'a Ui) -> Self {
+        Ink::Select(ui)
+    }
+}
+
+impl<'a> Ink<'a> {
+    pub fn painter(self) -> &'a Painter {
+        match self {
+            Ink::Paint(p) => p,
+            Ink::Select(ui) => ui.painter(),
+        }
+    }
+
+    pub fn galley(self, pos: Pos2, g: Arc<Galley>, c: Color32) {
+        match self {
+            Ink::Paint(p) => p.galley(pos, g, c),
+            Ink::Select(ui) => selectable(ui, pos, g, c),
+        }
+    }
+}
+
+/// Paints a galley that people can select with the pointer and copy, as in a label.
+pub fn selectable(ui: &Ui, pos: Pos2, g: Arc<Galley>, c: Color32) {
+    let r = Rect::from_min_size(pos, g.size());
+    if !ui.is_rect_visible(r) {
+        return;
+    }
+    // Where it sits in the content, so the selection holds while the page scrolls.
+    let at = pos - ui.max_rect().min;
+    let id = ui
+        .scope_id()
+        .with(("text", at.x.round() as i32, at.y.round() as i32));
+    let mut sense = Sense::click_and_drag();
+    sense -= Sense::FOCUSABLE;
+    let response = ui.interact(r, id, sense);
+    text_selection::LabelSelectionState::label_text_selection(
+        ui,
+        &response,
+        pos,
+        g,
+        c,
+        Stroke::NONE,
+    );
 }
 
 #[cfg(test)]

@@ -528,7 +528,7 @@ impl Desktop<'_> {
                 g.size().y + 20.,
             );
             p.rect_filled(r, RADIUS_XL, t.side);
-            p.galley(r.min + vec2(17., 10.), g, t.text);
+            selectable(a.ui, r.min + vec2(17., 10.), g, t.text);
             a.y = r.bottom() + 5.;
             self.evidence(a, &m.events);
         } else {
@@ -576,9 +576,9 @@ impl Desktop<'_> {
             fit(&p, x + 45., y + 14., name, w - 218., 16., "B", t.text);
             right(&p, end, y + 14., &timestamp(m.at), 13., t.subtle);
             a.y = if matches!(m.author.as_str(), "Hat" | "Lead" | "Question" | "Subagent") {
-                markdown(&p, t, x + 45., y + 37., w - 45., text, 16., t.text)
+                markdown(&*a.ui, t, x + 45., y + 37., w - 45., text, 16., t.text)
             } else {
-                para(&p, x + 45., y + 37., w - 45., text, 16., t.text)
+                para(&*a.ui, x + 45., y + 37., w - 45., text, 16., t.text)
             };
             self.evidence(a, &m.events);
         }
@@ -766,7 +766,16 @@ impl Desktop<'_> {
             );
         }
         if !r.reason.is_empty() {
-            a.y = markdown(&p, t, x + 33., a.y + 5., a.w - 43., &r.reason, 15., t.ink);
+            a.y = markdown(
+                &*a.ui,
+                t,
+                x + 33.,
+                a.y + 5.,
+                a.w - 43.,
+                &r.reason,
+                15.,
+                t.ink,
+            );
         }
         // Each place it went, when there is more than the row has room for.
         for &(screen, name) in went.iter().filter(|_| went.len() > 1) {
@@ -933,7 +942,7 @@ impl Desktop<'_> {
                 let top = a.y;
                 if let Some(q) = &task.question {
                     a.y += 10.;
-                    a.y = markdown(&p, t, a.x, a.y, a.w, q, 15., t.muted);
+                    a.y = markdown(&*a.ui, t, a.x, a.y, a.w, q, 15., t.muted);
                 }
                 a.y += 12.;
                 let body = self.v.followups.entry(task.id).or_default();
@@ -964,9 +973,18 @@ impl Desktop<'_> {
         if !task.result.is_empty() && (open || !done) {
             self.reasons.insert(task.id, a.y + 18.);
             a.y = if task.status == "Failed" {
-                para(&p, x + 41., a.y + 7., w - 51., &task.result, 15., t.ink)
+                para(&*a.ui, x + 41., a.y + 7., w - 51., &task.result, 15., t.ink)
             } else {
-                markdown(&p, t, x + 41., a.y + 7., w - 51., &task.result, 15., t.ink)
+                markdown(
+                    &*a.ui,
+                    t,
+                    x + 41.,
+                    a.y + 7.,
+                    w - 51.,
+                    &task.result,
+                    15.,
+                    t.ink,
+                )
             } + 8.;
         }
         a.y += 13.;

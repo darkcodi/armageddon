@@ -4,7 +4,7 @@ use super::*;
 impl Desktop<'_> {
     /// How much room the talk and the composer take.
     pub(super) fn foot_height(&self, a: &Page, d: &Discovery) -> f32 {
-        let talk = self.talk(&unseen(a.ui.painter()), a, d, 0.);
+        let talk = self.talk((&unseen(a.ui.painter())).into(), a, d, 0.);
         let most = self.talk_room(a);
         COMPOSER + 14. + if talk > 0. { talk.min(most) + 12. } else { 0. }
     }
@@ -44,7 +44,7 @@ impl Desktop<'_> {
                         w,
                         y: top,
                     };
-                    let end = self.talk(b.ui.painter(), &b, d, top);
+                    let end = self.talk((&*b.ui).into(), &b, d, top);
                     b.ui.set_min_height((end - top).max(1.));
                 });
             let more = out.content_size.y - out.inner_rect.height();
@@ -100,8 +100,8 @@ impl Desktop<'_> {
 
     /// The last answer, or all of the talk. It leaves a line at the end for a turn that runs, or
     /// for one that failed. Returns where it ends.
-    pub(super) fn talk(&self, p: &Painter, a: &Page, d: &Discovery, top: f32) -> f32 {
-        let t = a.t;
+    pub(super) fn talk(&self, ink: Ink, a: &Page, d: &Discovery, top: f32) -> f32 {
+        let (t, p) = (a.t, ink.painter());
         let (x, w) = (a.x + 32., a.w - 32. - 36.);
         let waits = self.step(d).is_some() || matches!(d.stage, Stage::Failed(_));
         // What they have just sent shows at once.
@@ -135,11 +135,11 @@ impl Desktop<'_> {
                 let size = g.size() + vec2(28., 14.);
                 let r = rect(a.end() - 36. - size.x, y, size.x, size.y);
                 p.rect_filled(r, RADIUS_LG, t.side);
-                p.galley(r.min + vec2(14., 7.), g, t.text);
+                ink.galley(r.min + vec2(14., 7.), g, t.text);
                 y = r.bottom() + 10.;
             } else {
                 sorting_hat(p, pos2(a.x + 12., y + 11.), 1.6, t.dark);
-                y = markdown(p, t, x, y, w, &text, 15., t.ink) + 10.;
+                y = markdown(ink, t, x, y, w, &text, 15., t.ink) + 10.;
             }
         }
         if waits {

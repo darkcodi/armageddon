@@ -304,6 +304,7 @@ fn expected_tools(kind: AgentKind, cap: SubagentCapability) -> Vec<&'static str>
             "events_search",
             "events_get",
             "propose_rename_workstream",
+            "propose_workstream_group",
             "propose_unlink_events",
             "propose_routing",
             "update_workstream_proposal",
@@ -336,6 +337,7 @@ fn expected_tools(kind: AgentKind, cap: SubagentCapability) -> Vec<&'static str>
             "propose_git_push",
             "propose_archive_workstream",
             "propose_rename_workstream",
+            "propose_workstream_group",
             "propose_unlink_events",
             "find_related_events",
         ],
@@ -1960,6 +1962,51 @@ async fn only_leads_and_the_sorting_hat_propose_names() {
 
     host.set_kind(AgentKind::Hat, SubagentCapability::ReadOnly);
     let args = json!({ "workstream": 7, "title": "Retries", "reason": "Clearer" });
+    assert!(!result_text(&c.call(13, TOOL, args.clone()).await).1);
+    for (id, kind, capability) in [
+        (14, AgentKind::Subagent, SubagentCapability::ReadOnly),
+        (15, AgentKind::Subagent, SubagentCapability::WriteFolders),
+        (16, AgentKind::Discovery, SubagentCapability::ReadOnly),
+        (17, AgentKind::Categorizer, SubagentCapability::ReadOnly),
+    ] {
+        host.set_kind(kind, capability);
+        let denied = c.call(id, TOOL, args.clone()).await;
+        assert_eq!(error_code(&denied), -32602, "{kind:?}");
+    }
+    c.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn only_leads_and_the_sorting_hat_propose_groups() {
+    use armageddon_agents::mcp::DoneWords;
+
+    const TOOL: &str = "propose_workstream_group";
+    let host = FakeHost::new(AgentKind::Lead, SubagentCapability::ReadOnly);
+    let mut c = Client::start(&host, Bounds::default());
+    c.init().await;
+    for (id, bad) in (1..).zip([
+        json!({ "group": "  ", "reason": "Goes with billing" }),
+        json!({ "group": "x".repeat(101), "reason": "Goes with billing" }),
+        json!({ "group": "Payments", "reason": " " }),
+        json!({ "group": "Payments" }),
+        json!({ "workstream": 0, "group": "Payments", "reason": "Goes with billing" }),
+        json!({ "group": "Payments", "reason": "Goes with billing", "title": "Other" }),
+    ]) {
+        assert!(result_text(&c.call(id, TOOL, bad.clone()).await).1, "{bad}");
+    }
+    assert!(host.calls().is_empty());
+
+    // The same call twice is one suggestion.
+    let args = json!({ "group": "💳 Payments", "reason": "Goes with billing" });
+    for id in [11, 12] {
+        let (text, is_err) = result_text(&c.call(id, TOOL, args.clone()).await);
+        assert!(!is_err, "{text}");
+        assert!(text.starts_with(DoneWords::WorkstreamGroupProposed.text()));
+    }
+    assert_eq!(host.effects(McpTool::ProposeWorkstreamGroup), 1);
+
+    host.set_kind(AgentKind::Hat, SubagentCapability::ReadOnly);
+    let args = json!({ "workstream": 7, "group": "Payments", "reason": "Goes with billing" });
     assert!(!result_text(&c.call(13, TOOL, args.clone()).await).1);
     for (id, kind, capability) in [
         (14, AgentKind::Subagent, SubagentCapability::ReadOnly),

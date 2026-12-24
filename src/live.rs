@@ -119,6 +119,12 @@ pub struct Live {
     pending: Option<Pending>,
     name: String,
     first: String,
+    /// The group of the workstream that the New page starts.
+    group: String,
+    /// The groups whose workstreams the sidebar hides.
+    folded: BTreeSet<String>,
+    /// The name of a new group, while the header's choice of groups is open.
+    new_group: String,
     folder: String,
 
     confirm: bool,
@@ -213,6 +219,9 @@ impl Live {
             pending: None,
             name: String::new(),
             first: String::new(),
+            group: String::new(),
+            folded: BTreeSet::new(),
+            new_group: String::new(),
             folder: String::new(),
 
             confirm: false,
@@ -363,6 +372,7 @@ impl Live {
                 {
                     self.name.clear();
                     self.first.clear();
+                    self.group.clear();
                     if self.screen == New {
                         self.go(Chat(w.id));
                     }
@@ -860,7 +870,8 @@ impl Desktop<'_> {
             return;
         }
         let p = ui.painter();
-        let width = measure(p, &w.name, 19., "B").min(end - x - 30.);
+        let chip = group_width(p, &w.group);
+        let width = measure(p, &w.name, 19., "B").min(end - x - 30. - chip);
         let r = rect(x - 6., 19., width + 36., 30.);
         let hit = ui
             .interact(r, ui.scope_id().with(("name", w.id)), Sense::click())
@@ -881,6 +892,120 @@ impl Desktop<'_> {
                 sent: false,
             });
             ui.ctx().request_repaint();
+        }
+        self.group_picker(ui, t, w, r.right() + 4., end);
+    }
+
+    /// The group of a workstream, which a click lets the person choose: one that others are in, a
+    /// new one or none.
+    fn group_picker(&mut self, ui: &mut Ui, t: &Theme, w: &domain::Workspace, x: f32, end: f32) {
+        let p = ui.painter().clone();
+        let width = group_width(&p, &w.group);
+        if x + width > end {
+            return;
+        }
+        let grouped = !w.group.is_empty();
+        let r = rect(x, 20., width, 28.);
+        let tip = if grouped {
+            "Move to another group"
+        } else {
+            "Move to a group"
+        };
+        let response = ui
+            .interact(r, ui.scope_id().with(("group", w.id)), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(tip);
+        let popup = Popup::from_toggle_button_response(&response).align(RectAlign::BOTTOM_START);
+        if response.hovered() || response.has_focus() || popup.is_open() {
+            p.rect_filled(r, RADIUS_MD, t.hover);
+        }
+        if response.has_focus() {
+            p.rect_stroke(r, RADIUS_MD, (1.5, t.orange), StrokeKind::Inside);
+        } else if grouped {
+            p.rect_stroke(r, RADIUS_MD, (1., t.line), StrokeKind::Inside);
+        }
+        if grouped {
+            let cy = r.center().y;
+            icon(&p, Icon::Folder, pos2(r.left() + 15., cy), 14., t.muted);
+            fit(
+                &p,
+                r.left() + 28.,
+                cy,
+                &w.group,
+                width - 38.,
+                13.,
+                "M",
+                t.muted,
+            );
+        } else {
+            icon(&p, Icon::Folder, r.center(), 16., t.subtle);
+        }
+        let frame = Frame::popup(ui.style())
+            .inner_margin(6)
+            .fill(t.pop)
+            .stroke((1., t.line))
+            .corner_radius(RADIUS_LG);
+        let mut chosen = None;
+        let groups = self.s.groups();
+        let new_group = &mut self.v.new_group;
+        let popup = popup.close_behavior(PopupCloseBehavior::CloseOnClickOutside);
+        popup.width(264.).frame(frame).show(|ui| {
+            ui.set_width(252.);
+            ui.spacing_mut().item_spacing.y = 0.;
+            ScrollArea::vertical().max_height(240.).show(ui, |ui| {
+                let rows = groups.iter().map(|g| (*g, Icon::Folder));
+                let none = grouped.then_some(("No group", Icon::Unlink));
+                for (i, (name, glyph)) in rows.chain(none).enumerate() {
+                    let (_, r) = ui.allocate_space(vec2(252., BTN_MD));
+                    if t.hit(ui, r, &format!("group-{}-{i}", w.id)) {
+                        let ungroup = grouped && i == groups.len();
+                        chosen = Some(if ungroup { "" } else { name }.to_owned());
+                    }
+                    let cy = r.center().y;
+                    icon(ui.painter(), glyph, pos2(r.left() + 18., cy), 15., t.muted);
+                    fit(
+                        ui.painter(),
+                        r.left() + 36.,
+                        cy,
+                        name,
+                        180.,
+                        14.,
+                        "M",
+                        t.ink,
+                    );
+                    if name == w.group && i < groups.len() {
+                        icon(
+                            ui.painter(),
+                            Icon::Check,
+                            pos2(r.right() - 18., cy),
+                            15.,
+                            t.orange,
+                        );
+                    }
+                }
+            });
+            let (_, r) = ui.allocate_space(vec2(252., 46.));
+            let r = r.shrink2(vec2(0., 4.));
+            ui.painter()
+                .rect(r, RADIUS_MD, t.bg, (1., t.line), StrokeKind::Inside);
+            let inside = rect(r.left() + 12., r.top() + 9., r.width() - 24., 20.);
+            let key = format!("new-group-{}", w.id);
+            let field = t.editor(ui, inside, &key, new_group, "New group", false);
+            if field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                let name = new_group.trim();
+                if !name.is_empty() {
+                    chosen = Some(name.to_owned());
+                }
+            }
+            if chosen.is_some() {
+                ui.close();
+            }
+        });
+        if let Some(group) = chosen {
+            self.v.new_group.clear();
+            if group != w.group {
+                (self.send)(Command::Group(w.id, group));
+            }
         }
     }
 
@@ -1073,6 +1198,7 @@ impl Desktop<'_> {
             self.v.go(New);
         }
         let archive = self.s.streams.iter().any(|s| s.archived);
+        let listed = listed(state, &self.v.folded, &waiting, thread);
         let sections = [
             (Bridges, "Bridges", Icon::Plug, !troubles.is_empty()),
             (Tools, "MCP & Tools", Icon::Code, self.v.tools.is_some()),
@@ -1084,12 +1210,15 @@ impl Desktop<'_> {
             ),
             (Guidelines, "Guidelines", Icon::Guideline, false),
         ];
-        let rows = if section.is_some() {
-            sections.len()
+        let height = if section.is_some() {
+            sections.len() as f32 * 42.
         } else {
-            self.s.streams.iter().filter(|s| !s.archived).count() + usize::from(archive)
+            let rows = listed.iter().map(|row| match row {
+                Listed::Stream(_) => 42.,
+                Listed::Group(..) => GROUP_ROW,
+            });
+            rows.sum::<f32>() + if archive { 42. } else { 0. }
         };
-        let height = rows as f32 * 42.;
         let lines = if !full || section.is_some() {
             0
         } else if troubles.len() > 2 {
@@ -1134,7 +1263,26 @@ impl Desktop<'_> {
                 }
                 return;
             }
-            for stream in self.s.streams.iter().filter(|s| !s.archived) {
+            for row in &listed {
+                let stream = match *row {
+                    Listed::Stream(stream) => stream,
+                    Listed::Group(name, folded, waits) => {
+                        let at = cy - 4.;
+                        if group_heading(ui, t, w, at, name, folded) {
+                            if folded {
+                                self.v.folded.remove(name);
+                            } else {
+                                self.v.folded.insert(name.to_owned());
+                            }
+                        }
+                        if folded && waits {
+                            let (dot, r) = if full { (w - 25., 3.5) } else { (47., 3.) };
+                            ui.painter().circle_filled(pos2(dot, at), r, t.orange);
+                        }
+                        cy += GROUP_ROW;
+                        continue;
+                    }
+                };
                 let id = stream.id;
                 let stream_waiting = waiting.iter().any(|item| item.stream() == id);
                 let stream_running = running.contains(&id);
@@ -1341,6 +1489,13 @@ impl Desktop<'_> {
             "What should Lead work on?",
             118.,
         );
+        a.field(
+            "Group  ·  Optional",
+            &mut self.v.group,
+            "e.g. Payments",
+            46.,
+        );
+        self.group_choices(a);
         if a.action(
             "Create workstream",
             Some(Icon::Plus),
@@ -1350,9 +1505,37 @@ impl Desktop<'_> {
             (self.send)(Command::Create {
                 name: self.v.name.trim().into(),
                 first: self.v.first.trim().into(),
+                group: self.v.group.trim().into(),
             });
         }
         a.y += 55.;
+    }
+
+    /// The groups that there are, for the New page. A click puts one in the field.
+    fn group_choices(&mut self, a: &mut Page) {
+        let (t, p) = (a.t, a.ui.painter().clone());
+        let mut x = a.x;
+        let y = a.y - 12.;
+        for g in self.s.groups() {
+            let width = measure(&p, g, 13., "M").min(160.) + 38.;
+            if x + width > a.end() {
+                break;
+            }
+            let r = rect(x, y, width, 28.);
+            if t.hit(a.ui, r, &format!("pick-group-{g}")) {
+                self.v.group = g.to_owned();
+            }
+            let chosen = self.v.group.trim() == g;
+            let edge = if chosen { t.orange } else { t.line };
+            p.rect_stroke(r, RADIUS_MD, (1., edge), StrokeKind::Inside);
+            icon(&p, Icon::Folder, pos2(x + 15., r.center().y), 14., t.muted);
+            let color = if chosen { t.text } else { t.muted };
+            fit(&p, x + 28., r.center().y, g, width - 36., 13., "M", color);
+            x += width + 8.;
+        }
+        if x > a.x {
+            a.y += 34.;
+        }
     }
 
     fn archive(&mut self, a: &mut Page) {
@@ -1399,6 +1582,79 @@ fn main_agent(t: &domain::Task) -> bool {
 /// The turn that answers in this chat right now. Its dots stand above the composer, not in a row.
 fn answering(t: &domain::Task, stream: Id) -> bool {
     t.stream == stream && t.review.is_none() && t.status == "Running" && main_agent(t)
+}
+
+/// How wide the group of a workstream is beside its name in the header.
+fn group_width(p: &Painter, group: &str) -> f32 {
+    if group.is_empty() {
+        30.
+    } else {
+        measure(p, group, 13., "M").min(160.) + 40.
+    }
+}
+
+/// A row of the sidebar's list of workstreams.
+enum Listed<'a> {
+    Stream(&'a domain::Workspace),
+    /// A group's name, whether its workstreams are hidden and whether one of them waits.
+    Group(&'a str, bool, bool),
+}
+
+const GROUP_ROW: f32 = 34.;
+
+/// The active workstreams for the sidebar: those in no group, and then each group with its own. A
+/// hidden group shows only the workstream that is open.
+fn listed<'a>(
+    s: &'a State,
+    folded: &BTreeSet<String>,
+    waiting: &[Waiting],
+    open: Option<Id>,
+) -> Vec<Listed<'a>> {
+    let active: Vec<&domain::Workspace> = s.streams.iter().filter(|w| !w.archived).collect();
+    let loose = active.iter().filter(|w| w.group.is_empty());
+    let mut rows: Vec<_> = loose.map(|w| Listed::Stream(w)).collect();
+    for group in s.groups() {
+        let hidden = folded.contains(group);
+        let streams: Vec<_> = active.iter().filter(|w| w.group == group).collect();
+        let waits = streams
+            .iter()
+            .any(|w| waiting.iter().any(|item| item.stream() == w.id));
+        rows.push(Listed::Group(group, hidden, waits));
+        let shown = streams
+            .into_iter()
+            .filter(|w| !hidden || open == Some(w.id));
+        rows.extend(shown.map(|w| Listed::Stream(w)));
+    }
+    rows
+}
+
+/// The heading of a group in the sidebar. A click hides its workstreams or shows them again.
+fn group_heading(ui: &Ui, t: &Theme, w: f32, cy: f32, name: &str, folded: bool) -> bool {
+    let p = ui.painter();
+    let full = w > 100.;
+    let r = rect(13., cy - 14., w - 26., 28.);
+    let row = ui
+        .interact(r, ui.scope_id().with(("group", name)), Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
+    if row.hovered() || row.has_focus() {
+        p.rect_filled(r, RADIUS_MD, t.hover);
+    }
+    if row.has_focus() {
+        p.rect_stroke(r, RADIUS_MD, (1.5, t.orange), StrokeKind::Inside);
+    }
+    if full {
+        let glyph = if folded { Icon::Arrow } else { Icon::Down };
+        icon(p, glyph, pos2(r.left() + 13., cy), 13., t.subtle);
+        fit(p, r.left() + 28., cy, name, w - 98., 13., "M", t.subtle);
+    } else {
+        p.hline(r.left() + 8.0..=r.right() - 8., cy, (1., t.line));
+    }
+    let tip = if folded {
+        format!("{name} · Show workstreams")
+    } else {
+        format!("{name} · Hide workstreams")
+    };
+    row.on_hover_text(tip).clicked()
 }
 
 fn thinking_dots(

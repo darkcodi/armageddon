@@ -287,6 +287,10 @@ pub struct Workspace {
     pub id: Id,
     pub name: String,
     pub archived: bool,
+    /// The group that the sidebar shows it in. Empty for none. A group is there while one of
+    /// its workstreams is active.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub group: String,
     /// Legacy repository selection, never a grant to edit the working tree.
     pub folder: String,
     #[serde(default)]
@@ -332,6 +336,9 @@ pub struct Routing {
     pub event: Id,
     pub links: Vec<Id>,
     pub propose: String,
+    /// The group of the new workstream that `propose` names. Empty for none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub group: String,
     pub reason: String,
     pub proposal: Option<Id>,
     // Transient model key and snapshot version. Batches retain the resolved
@@ -350,6 +357,8 @@ pub struct Routing {
 pub struct PendingStream {
     pub key: String,
     pub title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub group: String,
     pub snippets: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub events: Vec<Id>,
@@ -624,6 +633,9 @@ pub enum Change {
     Archive,
     /// Another name for this workstream. The Sorting Hat may suggest one for any of them.
     Rename(Id),
+    /// Another group for this workstream, named in the body. The Sorting Hat may suggest one for
+    /// any of them.
+    Group(Id),
     Guideline(Id),
     Action(String),
     Read(String),
@@ -724,6 +736,7 @@ impl Proposal {
                 | Change::Read(_)
                 | Change::Archive
                 | Change::Rename(_)
+                | Change::Group(_)
                 | Change::Guideline(_) => true,
                 Change::Tool(k) => !matches!(k.as_str(), "Edit" | "Read"),
                 _ => false,
@@ -734,6 +747,26 @@ impl Proposal {
         (self.change == Change::Create && self.status == Status::Pending)
             .then(|| format!("pending_{}_{}", self.id, self.revision))
     }
+
+    /// The group that a new workstream goes into. Empty for none.
+    pub fn group(&self) -> &str {
+        match self.change {
+            Change::Create => self.payload["group"].as_str().unwrap_or_default(),
+            _ => "",
+        }
+    }
+}
+
+/// The name of a group, or empty for none. Trimmed, on one line and at most 100 bytes.
+pub fn group_name(text: &str) -> Result<String, String> {
+    let group = text.trim();
+    if group.len() > 100 {
+        return Err("Keep a group name within 100 bytes.".into());
+    }
+    if group.chars().any(char::is_control) {
+        return Err("Keep the group name on one line.".into());
+    }
+    Ok(group.into())
 }
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Task {
@@ -997,6 +1030,15 @@ impl State {
     pub fn stream(&self, id: Id) -> Option<&Workspace> {
         self.streams.iter().find(|s| s.id == id)
     }
+    /// The groups of the active workstreams, each once, in alphabetical order.
+    pub fn groups(&self) -> Vec<&str> {
+        let active = self.streams.iter().filter(|w| !w.archived);
+        let mut groups: Vec<&str> = active.map(|w| w.group.as_str()).collect();
+        groups.retain(|g| !g.is_empty());
+        groups.sort_by_key(|g| (g.to_lowercase(), *g));
+        groups.dedup();
+        groups
+    }
     pub fn event(&self, id: Id) -> Option<&Event> {
         let at = self.events.binary_search_by_key(&id, |e| e.id).ok()?;
         self.events.get(at)
@@ -1221,9 +1263,13 @@ pub enum Command {
     Create {
         name: String,
         first: String,
+        /// Empty for none.
+        group: String,
     },
     Archive(Id),
     Rename(Id, String),
+    /// Moves a workstream to a group, or out of any with an empty name.
+    Group(Id, String),
     Grant(Id, String, bool),
     Override(Id, String, Option<Policy>),
     Files(Id, Vec<String>),

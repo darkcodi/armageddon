@@ -11,9 +11,9 @@ use crate::mcp::catalogue::{
     AskUser, BridgeRequest, EventsGet, EventsSearch, FindRelated, FindRelatedEvents,
     MergeWorkstreamProposals, PinSet, ProposeAction, ProposeAddFolder, ProposeArchiveWorkstream,
     ProposeGitPush, ProposeGuideline, ProposePromise, ProposeRenameWorkstream, ProposeRouting,
-    ProposeSubagent, ProposeUnlinkEvents, ReviewEdit, ReviewGet, SpawnSubagent,
-    UpdateWorkstreamProposal, WithdrawProposal, WithdrawWorkstreamProposal, WorkstreamGet,
-    WorkstreamNote,
+    ProposeSubagent, ProposeUnlinkEvents, ProposeWorkstreamGroup, ReviewEdit, ReviewGet,
+    SpawnSubagent, UpdateWorkstreamProposal, WithdrawProposal, WithdrawWorkstreamProposal,
+    WorkstreamGet, WorkstreamNote,
 };
 use crate::mcp::host::ToolResult;
 use crate::mcp::{CallKey, Data, Done, RunRecord, RunRef, ToolError, ToolHost};
@@ -180,6 +180,18 @@ pub trait DaemonTools: Send + Sync {
         Box::pin(async move {
             Err(ToolError::Refused(Data::from(serde_json::json!(
                 "propose_rename_workstream is not supported by this host."
+            ))))
+        })
+    }
+    fn propose_workstream_group(
+        &self,
+        _run: &HostRun,
+        _key: CallKey,
+        _a: ProposeWorkstreamGroup,
+    ) -> BoxFuture<'_, ToolResult<Done>> {
+        Box::pin(async move {
+            Err(ToolError::Refused(Data::from(serde_json::json!(
+                "propose_workstream_group is not supported by this host."
             ))))
         })
     }
@@ -523,6 +535,16 @@ impl ToolHost for HostTools {
     ) -> BoxFuture<'_, ToolResult<Done>> {
         let run = self.get(run);
         Box::pin(async move { self.daemon.propose_rename_workstream(&run?, key, a).await })
+    }
+
+    fn propose_workstream_group(
+        &self,
+        run: &RunRef,
+        key: CallKey,
+        a: ProposeWorkstreamGroup,
+    ) -> BoxFuture<'_, ToolResult<Done>> {
+        let run = self.get(run);
+        Box::pin(async move { self.daemon.propose_workstream_group(&run?, key, a).await })
     }
 
     fn propose_unlink_events(

@@ -689,6 +689,9 @@ async fn dispatch<H: ToolHost + ?Sized>(
             catalogue::ProposeRenameWorkstream,
             propose_rename_workstream
         ),
+        McpTool::ProposeWorkstreamGroup => {
+            writing!(catalogue::ProposeWorkstreamGroup, propose_workstream_group)
+        }
         McpTool::ProposeUnlinkEvents => {
             writing!(catalogue::ProposeUnlinkEvents, propose_unlink_events)
         }
@@ -750,6 +753,7 @@ pub fn sentences() -> Vec<&'static str> {
             W::GitPushProposed,
             W::WorkstreamArchiveProposed,
             W::WorkstreamRenameProposed,
+            W::WorkstreamGroupProposed,
             W::WorkstreamUnlinkEventsProposed,
             W::RoutingProposed,
             W::WorkstreamProposalUpdated,

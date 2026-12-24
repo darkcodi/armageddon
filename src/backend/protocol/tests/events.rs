@@ -446,7 +446,12 @@ fn the_sorting_hat_knows_the_items_of_each_workstream() {
     let mut s = received("mine", &scan(Source::GitLab, "mine"));
     for name in ["Empty", "Old"] {
         let (name, first) = (name.into(), String::new());
-        s.command(Command::Create { name, first }).unwrap();
+        s.command(Command::Create {
+            name,
+            first,
+            group: String::new(),
+        })
+        .unwrap();
     }
     let archived = s.streams.last_mut().unwrap();
     archived.archived = true;
@@ -580,7 +585,12 @@ fn the_sorting_hat_knows_what_a_workstream_was_started_for() {
         ("Long", &"Budget ".repeat(1000)),
     ] {
         let (name, first) = (name.into(), first.into());
-        s.command(Command::Create { name, first }).unwrap();
+        s.command(Command::Create {
+            name,
+            first,
+            group: String::new(),
+        })
+        .unwrap();
     }
     let [first, refunds, quiet, _] = [0, 1, 2, 3].map(|n| s.streams[n].id);
     // Neither a later message nor one that the person didn't write.
@@ -617,7 +627,12 @@ fn every_workstream_shows_its_latest_item_before_others_show_more() {
     let mut s = received("room", &events);
     for n in 1..250 {
         let (name, first) = (format!("Stream {n}"), String::new());
-        s.command(Command::Create { name, first }).unwrap();
+        s.command(Command::Create {
+            name,
+            first,
+            group: String::new(),
+        })
+        .unwrap();
     }
     let ids: Vec<_> = s.streams.iter().map(|w| w.id).collect();
     for (n, e) in s.events.iter_mut().enumerate() {

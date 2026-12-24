@@ -26,7 +26,7 @@ if "--input-format" not in args:
     ids = [e["id"] for e in data["events"]]
     note("sorted", dict(ids=ids, rules=[g["text"] for g in data["guidelines"]]))
     slow("Sort")
-    rows = [dict(event=i, links=[], reason="No match", proposal_key="", propose="") for i in ids]
+    rows = [dict(event=i, links=[], reason="No match", proposal_key="", propose="", group="") for i in ids]
     if (home / "sort.py").exists(): exec((home / "sort.py").read_text())
     sys.exit(send(type="result", subtype="success", is_error=False, structured_output=dict(text="", routing=rows)))
 sid = arg("--resume" if "--resume" in args else "--session-id")

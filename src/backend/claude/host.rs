@@ -429,7 +429,7 @@ impl ToolHost for Host {
         self.read(move|s,t|{
             current(a.workstream==ws(t.stream))?;
             let w=s.stream(t.stream).ok_or("Missing workstream")?;
-            Ok(json!({"id":a.workstream,"title":w.name,"folders":w.folders,"pins":w.pins,"promises":w.promises,
+            Ok(json!({"id":a.workstream,"title":w.name,"group":w.group,"folders":w.folders,"pins":w.pins,"promises":w.promises,
              "notes":s.messages.iter().rev().filter(|m|m.stream==t.stream&&m.author=="Note").take(50).map(|m|&m.text).collect::<Vec<_>>()}))
         })
     }
@@ -651,6 +651,16 @@ impl ToolHost for Host {
         }
     );
     write_tool!(
+        propose_workstream_group,
+        ProposeWorkstreamGroup,
+        WorkstreamGroupProposed,
+        |s, t, a| {
+            let of = a.workstream.map(Id::from);
+            let id = s.propose_group(t.stream, of, &a.group, &a.reason)?;
+            Ok(json!({"proposal_id": proposal_id(id)}))
+        }
+    );
+    write_tool!(
         propose_unlink_events,
         ProposeUnlinkEvents,
         WorkstreamUnlinkEventsProposed,
@@ -735,6 +745,7 @@ impl ToolHost for Host {
                 &links,
                 &remove_links,
                 &a.propose,
+                &a.group,
                 &a.proposal_key,
                 &a.reason,
             )?;
@@ -762,6 +773,7 @@ impl ToolHost for Host {
             let (id, proposal_key, withdrawn) = s.update_workstream_proposal(
                 &a.proposal_key,
                 a.title.as_deref(),
+                a.group.as_deref(),
                 &add_ids,
                 &remove_ids,
                 &a.reason,

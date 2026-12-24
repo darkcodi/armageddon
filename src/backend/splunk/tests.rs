@@ -7,6 +7,7 @@ fn workspace() -> State {
         s.command(Command::Create {
             name: name.into(),
             first: String::new(),
+            group: String::new(),
         })
         .unwrap();
     }
@@ -318,7 +319,7 @@ assert group["occurrences"]==1000 and len(group["sample_hosts"])==5
 assert group["samples"]==[e["id"] for e in data["events"]]
 if data["role"]=="Sort":
     assert len(data["events"])==1
-    out=dict(text="",routing=[dict(event=group["samples"][0],links=[1],reason="Database",proposal_key="",propose="")])
+    out=dict(text="",routing=[dict(event=group["samples"][0],links=[1],reason="Database",proposal_key="",propose="",group="")])
 else:
     assert data["role"]=="Lead" and len(data["events"])==3 and group["omitted_count"]==997
     out=dict(text="Saw a thousand logs",actions=[],reads=[],updates=[],guidelines=[],tasks=[],withdrawals=[],archive=False)

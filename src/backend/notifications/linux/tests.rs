@@ -105,6 +105,7 @@ fn a_new_proposal_reaches_the_desktop_while_the_window_is_in_the_background() {
         Command::Create {
             name: "Checkout".into(),
             first: String::new(),
+            group: String::new(),
         },
         Command::Files(1, vec!["src/lib.rs".into()]),
         ask(),

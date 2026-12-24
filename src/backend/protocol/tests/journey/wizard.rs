@@ -654,6 +654,7 @@ fn the_setup_from_settings_leaves_sorting_on_and_adds_to_what_is_there() {
     home.send(Command::Create {
         name: "Payments".into(),
         first: String::new(),
+        group: String::new(),
     });
     let stream = home.state().streams[0].id;
     let e = home.event(&told.talk);

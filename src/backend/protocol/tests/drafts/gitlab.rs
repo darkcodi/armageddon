@@ -406,6 +406,7 @@ fn linking_and_sorting_the_target_do_not_stop_an_approval() {
     rig.command(Command::Create {
         name: "Other".into(),
         first: String::new(),
+        group: String::new(),
     });
     let other = rig.app.state.streams.last().unwrap().id;
     let relink = |rig: &mut Rig, add, remove| {

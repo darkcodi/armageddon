@@ -16,7 +16,7 @@ if "--version" in sys.argv:
 data = json.loads(sys.stdin.read())
 assert data["role"] == "Sort"
 ids = [e["id"] for e in data["events"]]
-rows = [dict(event=i, links=[], reason="No match", proposal_key="", propose="") for i in ids]
+rows = [dict(event=i, links=[], reason="No match", proposal_key="", propose="", group="") for i in ids]
 with open(pathlib.Path.home() / "sorted", "a") as f:
     f.write(json.dumps(dict(ids=ids, rules=[g["text"] for g in data["guidelines"]])) + "\n")
 print(json.dumps(dict(type="result", subtype="success", is_error=False, structured_output=dict(text="", routing=rows))))

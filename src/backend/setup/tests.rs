@@ -581,6 +581,7 @@ fn confirm(s: &mut State) {
     s.command(Command::Create {
         name: "Payment retries".into(),
         first: String::new(),
+        group: String::new(),
     })
     .unwrap();
     let stream = s.streams.last().unwrap().id;
@@ -747,6 +748,7 @@ fn what_the_person_sends_back_or_a_learned_pattern_waits_too() {
     s.command(Command::Create {
         name: "Database".into(),
         first: String::new(),
+        group: String::new(),
     })
     .unwrap();
     let stream = s.streams.last().unwrap().id;

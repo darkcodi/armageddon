@@ -104,6 +104,7 @@ fn app() {
         let work = Command::Create {
             name: "Work".into(),
             first: "Look at it".into(),
+            group: String::new(),
         };
         assert!(backend.submit(work).is_ok());
         let home = PathBuf::from(std::env::var_os("HOME").unwrap());
@@ -118,6 +119,7 @@ fn app() {
     let last = Command::Create {
         name: "Written last".into(),
         first: String::new(),
+        group: String::new(),
     };
     assert!(backend.submit(last).is_ok());
     println!("ready");

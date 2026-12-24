@@ -78,7 +78,9 @@ suggest new guidelines, or another name or text for a saved one (`propose_guidel
 `general` or `categorizer` scope) when useful, call `propose_unlink_events` \
 when events linked to this workstream are unrelated (for example, if the categorizer linked them \
 by mistake), call `propose_rename_workstream` when the person asks for another name or the \
-present one has become misleading, and call `propose_archive_workstream` with a concise summary \
+present one has become misleading, call `propose_workstream_group` when the person asks to \
+group it or it plainly belongs with the other workstreams of a group (see `group` in `streams`), \
+and call `propose_archive_workstream` with a concise summary \
 once everything in the workstream is genuinely complete (all linked threads, tickets, or changes resolved, no open \
 promises, no unresolved proposals, and no active subagents).\n\
 6. **Earlier history.** When the person asks for earlier work that belongs here, call \
@@ -695,6 +697,7 @@ mod tests {
         assert!(SYSTEM_PROMPT.contains("propose_guideline"));
         assert!(SYSTEM_PROMPT.contains("propose_archive_workstream"));
         assert!(SYSTEM_PROMPT.contains("propose_rename_workstream"));
+        assert!(SYSTEM_PROMPT.contains("propose_workstream_group"));
         assert!(SYSTEM_PROMPT.contains("propose_unlink_events"));
         assert!(!SYSTEM_PROMPT.to_lowercase().contains("playbook"));
         assert!(!SYSTEM_PROMPT.contains("<<<DATA 0"));

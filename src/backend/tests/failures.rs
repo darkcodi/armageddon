@@ -155,6 +155,7 @@ fn a_failed_turn_says_what_claude_code_said() {
             Command::Create {
                 name: name.into(),
                 first: String::new(),
+                group: String::new(),
             },
         );
     }
@@ -200,6 +201,7 @@ fn a_reason_shows_no_keys_or_control_characters_and_is_short() {
         Command::Create {
             name: "Release".into(),
             first: String::new(),
+            group: String::new(),
         },
     );
     let stream = wait_for(&backend, |s| !s.streams.is_empty()).streams[0].id;
@@ -260,6 +262,7 @@ fn retried_subagent_uses_the_current_model_setting() {
         Command::Create {
             name: "Release".into(),
             first: "Check release".into(),
+            group: String::new(),
         },
     );
     let s = wait_for(&backend, |s| {
@@ -311,6 +314,7 @@ fn a_lead_learns_why_its_subagent_failed() {
         Command::Create {
             name: "Release".into(),
             first: "Is it ready?".into(),
+            group: String::new(),
         },
     );
     let s = wait_for(&backend, |s| {
@@ -359,7 +363,7 @@ fn a_failed_sort_says_why_and_its_events_wait() {
     }
     claude_will(
         &json!({"exit":0,"result":{"is_error":false,"structured_output":{"text":"",
-        "routing":[{"event":event,"links":[1],"propose":"","proposal_key":"","reason":"The release"}]}}}),
+        "routing":[{"event":event,"links":[1],"propose":"","group":"","proposal_key":"","reason":"The release"}]}}}),
     );
     submit(&backend, Command::Sort);
     let s = wait_for(&backend, |s| !s.batches.is_empty());
@@ -443,6 +447,7 @@ fn a_lead_that_fails_after_its_drafts_says_why_below_them() {
         Command::Create {
             name: "Release".into(),
             first: String::new(),
+            group: String::new(),
         },
     );
     let stream = wait_for(&backend, |s| !s.streams.is_empty()).streams[0].id;

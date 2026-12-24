@@ -858,6 +858,7 @@ else: note("answered", len(answers()))
         let work = Command::Create {
             name: format!("Work {n}"),
             first: "Look at it".into(),
+            group: String::new(),
         };
         command(&mut lab, work);
     }

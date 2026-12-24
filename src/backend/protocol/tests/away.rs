@@ -400,6 +400,7 @@ fn a_draft_outlasts_a_start_after_its_event_was_linked_elsewhere_too() {
     s.command(Command::Create {
         name: "Another".into(),
         first: String::new(),
+        group: String::new(),
     })
     .unwrap();
     s.command(Command::Link {

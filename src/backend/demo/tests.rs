@@ -241,6 +241,7 @@ fn failed_edits_are_atomic_and_stale_reviews_cannot_overwrite_changes() {
     demo.submit(Command::Create {
         name: "Invalid first message".into(),
         first: "\0".into(),
+        group: String::new(),
     });
     assert_eq!(demo.state.next, next);
     assert_eq!(demo.state.streams.len(), 7);

@@ -200,6 +200,7 @@ fn the_lead_reads_your_answer_and_the_report_with_the_real_tools() {
     submit(Command::Create {
         name: "Release".into(),
         first: String::new(),
+        group: String::new(),
     });
     let ask = calls(serde_json::json!([
         {"tool":"ask_user","arguments":{"question":"Which branch?","choices":[{"title":"main"},{"title":"release"}]}}

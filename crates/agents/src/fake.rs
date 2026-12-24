@@ -947,6 +947,30 @@ impl crate::mcp::ToolHost for FakeHost {
         })
     }
 
+    fn propose_workstream_group(
+        &self,
+        _run: &crate::mcp::RunRef,
+        key: crate::mcp::CallKey,
+        a: crate::mcp::catalogue::ProposeWorkstreamGroup,
+    ) -> BoxFuture<'_, crate::mcp::host::ToolResult<crate::mcp::Done>> {
+        Box::pin(async move {
+            self.arrive(
+                McpTool::ProposeWorkstreamGroup,
+                serde_json::to_value(&a).unwrap_or(Value::Null),
+            )
+            .await;
+            let (id, repeated) = self.keyed(McpTool::ProposeWorkstreamGroup, key);
+            Self::done(
+                crate::mcp::DoneWords::WorkstreamGroupProposed,
+                serde_json::json!({
+                    "proposal": id,
+                    "group": a.group,
+                    "repeated": repeated
+                }),
+            )
+        })
+    }
+
     fn propose_unlink_events(
         &self,
         _run: &crate::mcp::RunRef,

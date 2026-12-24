@@ -31,6 +31,7 @@ impl State {
                 Some(PendingStream {
                     key,
                     title: p.body.chars().take(200).collect(),
+                    group: p.group().into(),
                     snippets,
                     events: event_ids,
                     total_events,
@@ -215,16 +216,18 @@ impl State {
         &mut self,
         key: &str,
         title: Option<&str>,
+        group: Option<&str>,
         add_events: &[Id],
         remove_events: &[Id],
         reason: &str,
     ) -> Result<(Id, Option<String>, bool), String> {
         let reason = text(reason, 500)?;
-        if title.is_none() && add_events.is_empty() && remove_events.is_empty() {
-            return Err("Specify a new title, events to add, or events to remove.".into());
+        if title.is_none() && group.is_none() && add_events.is_empty() && remove_events.is_empty() {
+            return Err("Specify a new title, a group, events to add, or events to remove.".into());
         }
         let i = self.find_pending_create(key)?;
         let new_title = title.map(|t| text(t.trim(), 200)).transpose()?;
+        let new_group = group.map(crate::domain::group_name).transpose()?;
         let remove_set: BTreeSet<Id> = remove_events.iter().copied().collect();
         for &id in add_events {
             if remove_set.contains(&id) {
@@ -276,6 +279,9 @@ impl State {
         }
         if let Some(name) = new_title {
             self.proposals[i].body = name;
+        }
+        if let Some(group) = new_group {
+            set_group(&mut self.proposals[i], group);
         }
         if updated != self.proposals[i].events {
             self.update_evidence(i, updated);
@@ -342,16 +348,19 @@ impl State {
         Ok((p.id, new_key))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn hat_propose_routing(
         &mut self,
         events: &[Id],
         links: &[Id],
         remove_links: &[Id],
         propose: &str,
+        group: &str,
         proposal_key: &str,
         reason: &str,
     ) -> Result<(Id, Option<String>), String> {
         let reason = text(reason, 500)?;
+        let group = crate::domain::group_name(group)?;
         if events.is_empty() {
             return Err("Provide at least one event to route.".into());
         }
@@ -369,9 +378,9 @@ impl State {
         remove.dedup();
 
         if !add.is_empty() || !remove.is_empty() {
-            if !propose.trim().is_empty() || !proposal_key.trim().is_empty() {
+            if !propose.trim().is_empty() || !proposal_key.trim().is_empty() || !group.is_empty() {
                 return Err(
-                    "Choose either existing workstreams (links/remove_links) or a workstream proposal (propose/proposal_key), not both."
+                    "Choose either existing workstreams (links/remove_links) or a workstream proposal (propose/proposal_key/group), not both."
                         .into(),
                 );
             }
@@ -431,8 +440,9 @@ impl State {
 
         let key = proposal_key.trim();
         if !key.is_empty() && !key.starts_with("new_") {
+            let group = (!group.is_empty()).then_some(group.as_str());
             let (id, new_key, _) =
-                self.update_workstream_proposal(key, None, &unique_events, &[], &reason)?;
+                self.update_workstream_proposal(key, None, group, &unique_events, &[], &reason)?;
             return Ok((id, new_key));
         }
 
@@ -462,6 +472,7 @@ impl State {
             target,
             body: name,
             change: Change::Create,
+            payload: group_payload(group),
             ..Default::default()
         });
         let new_key = self.proposal(id).and_then(|p| p.pending_stream_key());
@@ -540,6 +551,7 @@ impl State {
                     target,
                     body: name.clone(),
                     change: Change::Create,
+                    payload: group_payload(crate::domain::group_name(&rows[first].group)?),
                     ..Default::default()
                 });
                 (id, name)
@@ -556,6 +568,11 @@ impl State {
                 let mut all = self.proposals[i].events.clone();
                 all.extend(ids);
                 self.update_evidence(i, all);
+                let group = indices.iter().map(|&n| rows[n].group.as_str());
+                if let Some(group) = group.into_iter().find(|g| !g.trim().is_empty()) {
+                    let group = crate::domain::group_name(group)?;
+                    set_group(&mut self.proposals[i], group);
+                }
                 let p = &self.proposals[i];
                 (p.id, p.body.clone())
             };
@@ -690,5 +707,27 @@ impl State {
             });
         }
         Ok(())
+    }
+}
+
+/// What a proposal for a new workstream keeps of its group.
+fn group_payload(group: String) -> serde_json::Value {
+    if group.is_empty() {
+        serde_json::Value::Null
+    } else {
+        serde_json::json!({ "group": group })
+    }
+}
+
+/// The group that a new workstream will go into, or none for an empty name.
+fn set_group(p: &mut Proposal, group: String) {
+    if group.is_empty() {
+        if let Some(payload) = p.payload.as_object_mut() {
+            payload.remove("group");
+        }
+    } else if p.payload.is_object() {
+        p.payload["group"] = group.into();
+    } else {
+        p.payload = group_payload(group);
     }
 }

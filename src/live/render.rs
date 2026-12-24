@@ -14,6 +14,8 @@ const SCALE: usize = 2;
 /// What somebody does on a page before its picture is taken.
 enum Act {
     Click(&'static str),
+    /// The last of the texts that read so, such as the one in the header and not in the sidebar.
+    ClickLast(&'static str),
     Write(String),
     /// To the end of the page.
     Scroll,
@@ -24,8 +26,12 @@ impl Act {
     fn events(&self, frame: usize, shapes: &[(String, Pos2)]) -> Vec<Event> {
         let middle = pos2(740., 500.);
         match (self, frame) {
-            (Self::Click(name), 0 | 1) => {
-                let shown = shapes.iter().find(|(text, _)| text == name);
+            (Self::Click(name) | Self::ClickLast(name), 0 | 1) => {
+                let mut all = shapes.iter().filter(|(text, _)| text == name);
+                let shown = match self {
+                    Self::ClickLast(_) => all.next_back(),
+                    _ => all.next(),
+                };
                 let Some((_, pos)) = shown else {
                     return vec![];
                 };
@@ -39,7 +45,7 @@ impl Act {
                     },
                 ]
             }
-            (Self::Click(_), 2) => vec![Event::PointerGone],
+            (Self::Click(_) | Self::ClickLast(_), 2) => vec![Event::PointerGone],
             (Self::Write(text), 0) => vec![Event::Text(text.clone())],
             (Self::Scroll, 0) => vec![Event::PointerMoved(middle)],
             (Self::Scroll, 1) => vec![Event::MouseWheel {
@@ -170,6 +176,11 @@ pub fn generate(only: &str) -> Result<(), Box<dyn std::error::Error>> {
             ("rename", Chat(checkout)),
             ("rename-proposal", Review(state.next + 1)),
             ("rename-queue", Queue),
+            ("groups", Chat(checkout)),
+            ("groups-narrow", Chat(checkout)),
+            ("group-picker", Chat(checkout)),
+            ("group-proposal", Review(state.next + 1)),
+            ("group-new", New),
             ("guideline-update", review(Change::Guideline(guideline))?),
             ("guideline-rename", Review(state.next + 1)),
             ("reply-unlinked", Review(state.next + 1)),
@@ -249,9 +260,10 @@ pub fn generate(only: &str) -> Result<(), Box<dyn std::error::Error>> {
                 _ if name.starts_with("history") => vec![Act::Scroll],
                 "setup-tools" => ["GitLab", "Slack", "Jira"].map(Act::Click).into(),
                 "setup-connect" => vec![Act::Click("From now on"), Act::Click("Last 30 days")],
+                "group-picker" => vec![Act::ClickLast("Payments")],
                 _ => vec![],
             };
-            app.small = name == "waiting-narrow";
+            app.small = name == "waiting-narrow" || name == "groups-narrow";
             app.side = match name {
                 "sidebar-wide" => SIDE_MAX,
                 "sidebar-min" => SIDE_MIN,
@@ -586,6 +598,33 @@ pub fn generate(only: &str) -> Result<(), Box<dyn std::error::Error>> {
                     original: "Checkout timeouts".into(),
                     body: "Checkout retries".into(),
                     note: "The timeouts are fixed. What is left is how often it retries.".into(),
+                    ..Default::default()
+                });
+            }
+            if name.starts_with("group") {
+                for w in preview.streams.iter_mut() {
+                    w.group = match w.name.as_str() {
+                        "Checkout timeouts" | "Webhook retries" | "Billing exports" => "Payments",
+                        "SDK release 2.4" | "CI cache misses" => "Platform",
+                        _ => "",
+                    }
+                    .into();
+                }
+            }
+            app.folded = match name {
+                "groups" | "groups-narrow" => ["Platform".to_owned()].into(),
+                _ => Default::default(),
+            };
+            if name == "group-proposal" {
+                let auth = preview.streams.iter().find(|w| w.name == "Auth migration");
+                let auth = auth.ok_or("Missing preview workstream Auth migration")?.id;
+                preview.proposals.push(Proposal {
+                    id: state.next + 1,
+                    change: Change::Group(auth),
+                    target: "Auth migration".into(),
+                    body: "Platform".into(),
+                    note: "It moves the SDK and CI onto the new tokens, like the rest of Platform."
+                        .into(),
                     ..Default::default()
                 });
             }

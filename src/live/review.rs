@@ -28,6 +28,7 @@ pub(super) fn title(q: &Proposal) -> &str {
         Change::Create => "Create workstream",
         Change::Archive => "Archive workstream",
         Change::Rename(_) => "Rename workstream",
+        Change::Group(_) => "Move to group",
         Change::Guideline(0) => "Add guideline",
         Change::Guideline(_) => "Update guideline",
         Change::Action(k) | Change::Read(k) => q
@@ -55,7 +56,7 @@ pub(super) fn title(q: &Proposal) -> &str {
 /// What a row says beside the title: the new name, or what the proposal is for.
 fn gist(q: &Proposal) -> &str {
     let text = match q.change {
-        Change::Rename(_) => &q.body,
+        Change::Rename(_) | Change::Group(_) => &q.body,
         _ => &q.target,
     };
     text.lines().next().unwrap_or_default().trim()
@@ -87,7 +88,11 @@ fn section(q: &Proposal) -> &'static str {
         _ => {}
     }
     match q.change {
-        Change::Archive | Change::Create | Change::Rename(_) | Change::Route(_) => "Workstreams",
+        Change::Archive
+        | Change::Create
+        | Change::Rename(_)
+        | Change::Group(_)
+        | Change::Route(_) => "Workstreams",
         Change::Guideline(_) => "Guidelines",
         _ => "Actions",
     }
@@ -125,6 +130,7 @@ impl Desktop<'_> {
         match q.change {
             Change::Archive => Icon::Archive,
             Change::Rename(_) => Icon::Edit,
+            Change::Group(_) => Icon::Folder,
             Change::Guideline(_) => Icon::Guideline,
             Change::Tool(_) | Change::Push => Icon::Code,
             _ if let Some(to) = &q.item => {
@@ -185,6 +191,7 @@ impl Desktop<'_> {
                 let (status, color) = status(q, a.t);
                 let detail = match q.change {
                     Change::Rename(_) => &q.original,
+                    Change::Group(_) => &q.target,
                     _ => self.s.stream(q.stream).map_or(&q.body, |s| &s.name),
                 };
                 let count;
@@ -561,6 +568,12 @@ impl Desktop<'_> {
                 para(&p, left, y, width, &shown, size, color)
             }
         };
+        if !q.group().is_empty() {
+            let (cy, group) = (b.y + 11., visible(&p, q.group(), false));
+            icon(&p, Icon::Folder, pos2(left + 8., cy), 15., t.muted);
+            fit(&p, left + 24., cy, &group, width - 24., 14., "M", t.muted);
+            b.y += 32.;
+        }
         if q.change == Change::Create && q.events.len() > 1 {
             b.note(&format!("{} related events", q.events.len()));
             b.y += 15.;
@@ -648,6 +661,7 @@ impl Desktop<'_> {
             }
             let (name, height) = match q.change {
                 Change::Rename(_) => ("Name", 46.),
+                Change::Group(_) => ("Group", 46.),
                 _ => ("Draft", 120.),
             };
             b.field(name, &mut edit.body, name, height);
@@ -763,6 +777,7 @@ impl Desktop<'_> {
                         Change::Action(_)
                             | Change::Create
                             | Change::Rename(_)
+                            | Change::Group(_)
                             | Change::Guideline(_)
                     ) && b
                         .action_at(left - 10., "Edit", Some(Icon::Edit), ButtonStyle::Secondary)

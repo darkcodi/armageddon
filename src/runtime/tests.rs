@@ -28,7 +28,7 @@ fn parse(input: &AgentInput, answer: Value) -> Result<AgentOutput, String> {
 #[test]
 fn scope_and_shape_are_enforced_for_each_role() {
     let mut input = fixture("Sort");
-    let route = json!({"event":1,"links":[2],"propose":"","proposal_key":"","reason":"Same issue"});
+    let route = json!({"event":1,"links":[2],"propose":"","group":"","proposal_key":"","reason":"Same issue"});
     let answer = |routing: Value| json!({"routing":routing,"text":"Done"});
     assert!(parse(&input, answer(json!([route]))).is_ok());
     assert!(parse(&input, answer(json!([]))).is_err());
@@ -362,7 +362,7 @@ fn sorting_validates_group_keys_titles_and_visible_pending_revisions() {
         snippets: vec!["Sample".into()],
         ..Default::default()
     });
-    let decision = |id: u64, key: &str, name: &str| json!({"event":id,"links":[],"proposal_key":key,"propose":name,"reason":"Timed out"});
+    let decision = |id: u64, key: &str, name: &str| json!({"event":id,"links":[],"proposal_key":key,"propose":name,"group":"","reason":"Timed out"});
     let run = |a: Value, b: Value| parse(&input, json!({"text":"","routing":[a,b]}));
     let first = decision(1, "new_1", "");
     let second = decision(3, "new_1", "Checkout");
@@ -394,6 +394,39 @@ fn sorting_validates_group_keys_titles_and_visible_pending_revisions() {
             && other.get("corrections").is_none()
             && other["events"][0].get("removed_links").is_none()
     );
+}
+
+#[test]
+fn a_new_workstream_has_one_group_for_all_its_events() {
+    let mut input = fixture("Sort");
+    input.events.push(Event {
+        id: 3,
+        ..Default::default()
+    });
+    input.streams[0].group = "Payments".into();
+    let decision = |id: u64, key: &str, name: &str, group: &str| json!({"event":id,"links":[],"proposal_key":key,"propose":name,"group":group,"reason":"Timed out"});
+    let run = |a: Value, b: Value| parse(&input, json!({"text":"","routing":[a,b]}));
+
+    // Given once, it counts for each event of the new workstream.
+    let named = decision(3, "new_1", "Checkout", " Payments ");
+    let result = run(decision(1, "new_1", "", ""), named.clone()).unwrap();
+    let groups: Vec<_> = result.routing.iter().map(|r| r.group.as_str()).collect();
+    assert_eq!(groups, ["Payments", "Payments"]);
+    for bad in [
+        decision(1, "new_1", "", "Billing"),
+        decision(1, "", "", "Payments"),
+        decision(1, "new_2", "Other", "Two\nlines"),
+    ] {
+        assert!(run(bad.clone(), named.clone()).is_err(), "{bad}");
+    }
+    // A decision without a group isn't one.
+    let mut missing = decision(1, "new_1", "", "");
+    missing.as_object_mut().unwrap().remove("group");
+    assert!(run(missing, named).is_err());
+
+    // The sorter sees the groups that there are.
+    let data: Value = serde_json::from_slice(&context(&input, None, None).unwrap()).unwrap();
+    assert_eq!(data["streams"][0]["group"], "Payments");
 }
 
 #[test]

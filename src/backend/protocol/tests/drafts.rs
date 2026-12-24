@@ -10,6 +10,7 @@ use std::sync::Mutex;
 mod again;
 mod detour;
 mod gitlab;
+mod groups;
 mod jira;
 mod names;
 mod policy;

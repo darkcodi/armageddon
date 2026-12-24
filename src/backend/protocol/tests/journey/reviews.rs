@@ -341,6 +341,7 @@ fn what_arrives_meanwhile_joins_a_review_when_the_person_asks() {
     home.send(Command::Create {
         name: "Incidents".into(),
         first: String::new(),
+        group: String::new(),
     });
     let incidents = home.state().streams[0].id;
     let id = drafts(&mut home);

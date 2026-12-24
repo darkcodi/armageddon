@@ -19,6 +19,7 @@ fn a_lead_renames_only_its_own_workstream_and_the_sorting_hat_any() {
     rig.command(Command::Create {
         name: "Billing".into(),
         first: String::new(),
+        group: String::new(),
     });
     let (own, other) = (rig.stream, rig.app.state.streams[1].id);
     let before = rig.app.state.stream(own).unwrap().name.clone();

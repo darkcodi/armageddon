@@ -4,6 +4,7 @@ use std::time::Instant;
 mod answers;
 mod failures;
 mod folders;
+mod groups;
 mod names;
 mod notices;
 mod notifications;
@@ -81,6 +82,7 @@ fn seeded() -> State {
         s.command(Command::Create {
             name: name.into(),
             first: String::new(),
+            group: String::new(),
         })
         .unwrap();
     }
@@ -625,7 +627,8 @@ print(json.dumps(dict(type="result",subtype="success",is_error=False,session_id=
         backend
             .submit(Command::Create {
                 name: "Release".into(),
-                first: "Verify the build".into()
+                first: "Verify the build".into(),
+                group: String::new(),
             })
             .is_ok()
     );
@@ -676,6 +679,7 @@ fn reopen_slack(dir: &std::path::Path, stream: &str) -> Backend {
     s.command(Command::Create {
         name: stream.into(),
         first: String::new(),
+        group: String::new(),
     })
     .unwrap();
     s.connect_builtin(
@@ -863,6 +867,7 @@ print(json.dumps(dict(type="result",subtype="success",is_error=False,session_id=
                 .submit(Command::Create {
                     name: first.into(),
                     first: first.into(),
+                    group: String::new(),
                 })
                 .is_ok()
         );
@@ -1032,7 +1037,7 @@ case "$input" in
   *) test -z "$sid" && test "$stateless" = true || exit 1 ;;
 esac
 case "$input" in
-  *'"role":"Sort"'*) result='{"text":"","routing":[{"event":3,"links":[1],"propose":"","proposal_key":"","reason":"Release candidate"}]}' ;;
+  *'"role":"Sort"'*) result='{"text":"","routing":[{"event":3,"links":[1],"propose":"","group":"","proposal_key":"","reason":"Release candidate"}]}' ;;
   *'Summarize the delegated findings'*) echo "$input" | grep -q 'Artifact verified.'; result='{"text":"Review complete.","updates":[],"actions":[],"reads":[],"guidelines":[],"withdrawals":[],"archive":false,"tasks":[{"label":"Repeat","task":"Loop.","capability":"read_only"}]}' ;;
   *'The person acted on this workstream'*) result='{"text":"Noted.","updates":[],"actions":[],"reads":[],"guidelines":[],"withdrawals":[],"archive":false,"tasks":[]}' ;;
   *'"role":"Lead"'*) result='{"text":"Reviewed build.","updates":[],"actions":[],"reads":[],"guidelines":["Verify artifacts."],"withdrawals":[],"archive":false,"tasks":[{"label":"Check build","task":"Check artifacts.","capability":"read_only"}]}' ;;
@@ -1589,7 +1594,7 @@ if pending:
     key = pending[0]["key"]
 else:
     key = "new_incident"
-rows = [dict(event=e["id"], links=[], proposal_key=key, propose="", reason="Timeout")
+rows = [dict(event=e["id"], links=[], proposal_key=key, propose="", group="", reason="Timeout")
         for e in data["events"]]
 if not pending:
     rows[0]["propose"]="Checkout"
@@ -2008,6 +2013,7 @@ relay.wait()
     submit(Command::Create {
         name: "Live".into(),
         first: String::new(),
+        group: String::new(),
     });
     let mut settings = Settings::default();
     settings.tools.insert("Edit".into(), Policy::Ask);

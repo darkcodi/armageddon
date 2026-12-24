@@ -38,6 +38,8 @@ pub enum Icon {
     Question,
     Archive,
     Guideline,
+    /// A group of workstreams.
+    Folder,
     Slack,
     Sentry,
     Splunk,
@@ -88,6 +90,7 @@ impl Icon {
             Self::Question => "question",
             Self::Archive => "Archive",
             Self::Guideline => "Guideline",
+            Self::Folder => "folder",
             Self::Slack => "Slack",
             Self::Sentry => "Sentry",
             Self::Splunk => "Splunk",
@@ -304,6 +307,18 @@ pub fn icon(p: &Painter, glyph: Icon, at: Pos2, size: f32, c: Color32) {
             frame(2., 4., 22., 8., 1.5);
             path(&[(4., 8.), (4., 20.), (20., 20.), (20., 8.)]);
             path(&[(9., 12.), (15., 12.)]);
+        }
+        Icon::Folder => {
+            path(&[
+                (3., 6.),
+                (3., 19.),
+                (21., 19.),
+                (21., 8.),
+                (12., 8.),
+                (10., 5.),
+                (3., 5.),
+                (3., 6.),
+            ]);
         }
         Icon::Guideline => {
             frame(4., 3., 20., 21., 2.5);

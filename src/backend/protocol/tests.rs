@@ -95,6 +95,7 @@ fn engine(dir: &std::path::Path) -> (Engine, Receiver<Update>, Env) {
         .command(Command::Create {
             name: "Mock".into(),
             first: String::new(),
+            group: String::new(),
         })
         .unwrap();
     protocol.server = Some(srv);

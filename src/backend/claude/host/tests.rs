@@ -244,7 +244,14 @@ fn hat_can_rename_remove_add_move_and_withdraw_workstream_proposals() {
 
     // Rename p1.
     let (id, new_key, withdrawn) = s
-        .update_workstream_proposal(&k1, Some("Better name"), &[], &[], "User requested rename")
+        .update_workstream_proposal(
+            &k1,
+            Some("Better name"),
+            None,
+            &[],
+            &[],
+            "User requested rename",
+        )
         .unwrap();
     assert_eq!(id, p1);
     assert!(!withdrawn);
@@ -256,7 +263,7 @@ fn hat_can_rename_remove_add_move_and_withdraw_workstream_proposals() {
 
     // Stale key is rejected, and approving old revision is rejected.
     assert!(
-        s.update_workstream_proposal(&k1, Some("Stale"), &[], &[], "Stale")
+        s.update_workstream_proposal(&k1, Some("Stale"), None, &[], &[], "Stale")
             .is_err()
     );
     assert!(s.decide(p1, 1, true).is_err());
@@ -264,7 +271,7 @@ fn hat_can_rename_remove_add_move_and_withdraw_workstream_proposals() {
     // Move event 3 from p2 into p1 and remove event 2 from p1.
     // Moving event 3 out of p2 leaves p2 empty, so p2 is marked stale.
     let (_, k1_v3, withdrawn) = s
-        .update_workstream_proposal(&k1_v2, None, &[3], &[2], "Fix grouping")
+        .update_workstream_proposal(&k1_v2, None, None, &[3], &[2], "Fix grouping")
         .unwrap();
     assert!(!withdrawn);
     let k1_v3 = k1_v3.unwrap();
@@ -274,13 +281,13 @@ fn hat_can_rename_remove_add_move_and_withdraw_workstream_proposals() {
     // Linked event cannot be added to a workstream creation proposal.
     s.events[3].links.push(1);
     assert!(
-        s.update_workstream_proposal(&k1_v3, None, &[4], &[], "Already linked")
+        s.update_workstream_proposal(&k1_v3, None, None, &[4], &[], "Already linked")
             .is_err()
     );
 
     // Removing all remaining events withdraws the proposal.
     let (_, none_key, withdrawn) = s
-        .update_workstream_proposal(&k1_v3, None, &[], &[1, 3], "Empty now")
+        .update_workstream_proposal(&k1_v3, None, None, &[], &[1, 3], "Empty now")
         .unwrap();
     assert!(withdrawn);
     assert!(none_key.is_none());
@@ -317,7 +324,7 @@ fn hat_can_split_and_merge_workstream_proposals() {
 
     // Split events 3 and 4 into a new workstream proposal.
     let (split_id, split_key) = s
-        .hat_propose_routing(&[3, 4], &[], &[], "Sub-incident B", "", "Split out B")
+        .hat_propose_routing(&[3, 4], &[], &[], "Sub-incident B", "", "", "Split out B")
         .unwrap();
     assert!(split_key.is_some());
     assert_eq!(s.proposal(big).unwrap().events, vec![1, 2]);
@@ -370,7 +377,7 @@ fn hat_can_propose_atomic_move_and_unlink_on_existing_workstreams() {
 
     // Atomic move of event 1 from workstream 1 to workstream 2 ("Checkout").
     let (move_id, move_key) = s
-        .hat_propose_routing(&[1], &[2], &[1], "", "", "Belongs to Checkout")
+        .hat_propose_routing(&[1], &[2], &[1], "", "", "", "Belongs to Checkout")
         .unwrap();
     assert!(move_key.is_none());
     // Still pending until approved — active workstreams are untouched!

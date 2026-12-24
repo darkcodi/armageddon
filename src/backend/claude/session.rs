@@ -279,9 +279,12 @@ async fn once(
              on existing workstreams or creating a new workstream proposal (including splitting \
              events out of an existing proposal); propose_unlink_events to propose unlinking \
              events from an existing workstream; propose_rename_workstream to propose another name \
-             for an existing workstream; and propose_guideline to propose a new sorting guideline, or \
+             for an existing workstream; propose_workstream_group to propose moving an existing \
+             workstream to a group (groups only arrange the person's list; reuse the spelling of \
+             a group in streams, and set group in propose_routing or update_workstream_proposal \
+             for a new one); and propose_guideline to propose a new sorting guideline, or \
              another name, another text or both for a saved one. \
-             Never claim a workstream was created or an active workstream's name, links or \
+             Never claim a workstream was created or an active workstream's name, group, links or \
              guidelines were changed—all proposals require the person's review.\n\n\
              {}\n\n{BRIDGE_TOOLS}",
             crate::event::ABOUT,

@@ -30,6 +30,7 @@ fn profile(dir: &std::path::Path) {
         Command::Create {
             name: "Checkout".into(),
             first: String::new(),
+            group: String::new(),
         },
         Command::Files(1, vec!["src/lib.rs".into()]),
     ] {
@@ -231,6 +232,7 @@ sys.stdin.read()
         Command::Create {
             name: "Zebra".into(),
             first: String::new(),
+            group: String::new(),
         },
         Command::ConfigureTools([("Edit".into(), Policy::Ask)].into()),
         Command::Grant(1, folder.display().to_string(), true),

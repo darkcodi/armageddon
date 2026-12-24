@@ -565,6 +565,7 @@ fn questions_asked_with_the_real_tool_show_until_they_are_answered() {
     submit(Command::Create {
         name: "Release".into(),
         first: String::new(),
+        group: String::new(),
     });
     tell(call(
         "ask_user",

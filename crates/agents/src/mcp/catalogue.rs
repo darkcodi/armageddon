@@ -357,6 +357,21 @@ pub struct ProposeRenameWorkstream {
     pub reason: String,
 }
 
+/// Suggests moving an existing workstream to a group.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProposeWorkstreamGroup {
+    /// Existing workstream ID to move. Required when called by The Sorting Hat; omit when called by a workstream Lead.
+    #[serde(default)]
+    pub workstream: Option<u32>,
+    /// The group to move it to: short, on one line, at most 100 bytes. Prefer a group that other workstreams already have, spelled the same way; a new name starts a new group.
+    #[schemars(length(min = 1, max = 100))]
+    pub group: String,
+    /// Plain-English explanation of why it belongs in this group (1 to 500 chars).
+    #[schemars(length(min = 1, max = 500))]
+    pub reason: String,
+}
+
 /// Suggests unlinking unrelated events from a workstream (for example when the categorizer
 /// linked them by mistake).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -400,6 +415,10 @@ pub struct ProposeRouting {
     #[serde(default)]
     #[schemars(length(max = 128))]
     pub proposal_key: String,
+    /// Optional group for the new workstream (at most 100 bytes, one line). Prefer a group that existing workstreams already have. Leave empty for none, and when linking to existing workstreams.
+    #[serde(default)]
+    #[schemars(length(max = 100))]
+    pub group: String,
     /// Plain-English reason for this routing suggestion (1 to 500 chars).
     #[schemars(length(min = 1, max = 500))]
     pub reason: String,
@@ -416,6 +435,10 @@ pub struct UpdateWorkstreamProposal {
     #[serde(default)]
     #[schemars(length(min = 1, max = 200))]
     pub title: Option<String>,
+    /// Group for the new workstream (at most 100 bytes, one line), or an empty string for none. Omit to keep the current group.
+    #[serde(default)]
+    #[schemars(length(max = 100))]
+    pub group: Option<String>,
     /// Events to add to this proposal (unassigned events, or events moved from another open workstream proposal): up to 50.
     #[serde(default)]
     #[schemars(length(max = 50))]
@@ -1059,6 +1082,18 @@ impl Check for ProposeRenameWorkstream {
     }
 }
 
+impl Check for ProposeWorkstreamGroup {
+    fn check(&self) -> Result<(), String> {
+        if self.workstream == Some(0) {
+            return Err("workstream: workstream id must be positive".into());
+        }
+        chars("group", self.group.trim(), 1, 100)?;
+        chars("group", &self.group, 1, 100)?;
+        chars("reason", self.reason.trim(), 1, 500)?;
+        chars("reason", &self.reason, 1, 500)
+    }
+}
+
 impl Check for ProposeUnlinkEvents {
     fn check(&self) -> Result<(), String> {
         if self.workstream == Some(0) {
@@ -1092,6 +1127,7 @@ impl Check for ProposeRouting {
         }
         chars("propose", &self.propose, 0, 200)?;
         chars("proposal_key", &self.proposal_key, 0, 128)?;
+        chars("group", &self.group, 0, 100)?;
         let has_links = !self.links.is_empty() || !self.remove_links.is_empty();
         let has_proposal = !self.propose.trim().is_empty() || !self.proposal_key.trim().is_empty();
         if has_links == has_proposal {
@@ -1113,10 +1149,19 @@ impl Check for UpdateWorkstreamProposal {
             chars("title", title.trim(), 1, 200)?;
             chars("title", title, 1, 200)?;
         }
+        if let Some(group) = &self.group {
+            chars("group", group, 0, 100)?;
+        }
         count("add_events", self.add_events.len(), 0, 50)?;
         count("remove_events", self.remove_events.len(), 0, 50)?;
-        if self.title.is_none() && self.add_events.is_empty() && self.remove_events.is_empty() {
-            return Err("provide at least one of title, add_events, or remove_events".into());
+        if self.title.is_none()
+            && self.group.is_none()
+            && self.add_events.is_empty()
+            && self.remove_events.is_empty()
+        {
+            return Err(
+                "provide at least one of title, group, add_events, or remove_events".into(),
+            );
         }
         chars("reason", self.reason.trim(), 1, 500)?;
         chars("reason", &self.reason, 1, 500)
@@ -1411,6 +1456,12 @@ pub fn description(tool: McpTool) -> &'static str {
              Use it when they ask for one, or when the name has become misleading. The workstream \
              keeps its name until the person accepts it."
         }
+        McpTool::ProposeWorkstreamGroup => {
+            "Proposes moving an existing workstream to a group, for the person to review and \
+             accept. Groups only arrange the person's list of workstreams. Use it when they ask \
+             for one, or when the workstream clearly belongs with others in a group. It stays where \
+             it is until the person accepts it."
+        }
         McpTool::ProposeUnlinkEvents => {
             "Proposes unlinking unrelated events from a workstream (for example when the \
              categorizer linked them by mistake), for the person to review and accept. Nothing is \
@@ -1422,8 +1473,8 @@ pub fn description(tool: McpTool) -> &'static str {
              person to review and accept. Nothing is routed until the person accepts it."
         }
         McpTool::UpdateWorkstreamProposal => {
-            "Updates an open workstream creation proposal: rename it, add or move events into it, \
-             or remove events from it. The proposal remains pending for the person to review."
+            "Updates an open workstream creation proposal: rename it, set its group, add or move \
+             events into it, or remove events from it. The proposal remains pending for the person to review."
         }
         McpTool::WithdrawWorkstreamProposal => {
             "Withdraws an open workstream creation proposal so it no longer awaits approval."
@@ -1496,6 +1547,7 @@ pub fn input_schema(tool: McpTool) -> Value {
         McpTool::ProposeGitPush => schema::<ProposeGitPush>(),
         McpTool::ProposeArchiveWorkstream => schema::<ProposeArchiveWorkstream>(),
         McpTool::ProposeRenameWorkstream => schema::<ProposeRenameWorkstream>(),
+        McpTool::ProposeWorkstreamGroup => schema::<ProposeWorkstreamGroup>(),
         McpTool::ProposeUnlinkEvents => schema::<ProposeUnlinkEvents>(),
         McpTool::ProposeRouting => schema::<ProposeRouting>(),
         McpTool::UpdateWorkstreamProposal => schema::<UpdateWorkstreamProposal>(),

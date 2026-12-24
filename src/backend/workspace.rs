@@ -17,6 +17,7 @@ pub(super) fn proposal_summary(p: &Proposal) -> String {
         Change::Create => "create workstream".into(),
         Change::Archive => "archive workstream".into(),
         Change::Rename(id) => format!("rename workstream #{id}"),
+        Change::Group(id) => format!("move workstream #{id} to a group"),
         Change::Guideline(0) => "new guideline".into(),
         Change::Guideline(id) => format!("update guideline #{id}"),
         Change::Action(k) => format!("action {k}"),
@@ -223,6 +224,62 @@ impl State {
             }
         }
     }
+    /// Moves a workstream to a group, or out of any with an empty name. A group that none of the
+    /// active workstreams is in is gone.
+    pub(super) fn set_group(&mut self, id: Id, group: &str) -> Result<(), String> {
+        let group = crate::domain::group_name(group)?;
+        let mut streams = self.streams.iter_mut();
+        let w = streams.find(|w| w.id == id && !w.archived);
+        let w = w.ok_or("No active workstream")?;
+        if w.group != group {
+            w.group = group;
+            self.outdate_groups(id, "The workstream is in another group now.");
+        }
+        Ok(())
+    }
+    /// Suggests a group for the person to decide on, in the chat of the agent that found it. The
+    /// Sorting Hat, whose chat is 0, may do so for any workstream, and a Lead only for its own.
+    pub(super) fn propose_group(
+        &mut self,
+        chat: Id,
+        id: Option<Id>,
+        group: &str,
+        reason: &str,
+    ) -> Result<Id, String> {
+        let own = (chat != 0).then_some(chat);
+        let id = id.or(own).ok_or("Specify the workstream ID to move.")?;
+        if own.is_some_and(|own| own != id) {
+            return Err("You can move only your own workstream.".into());
+        }
+        let group = crate::domain::group_name(group)?;
+        if group.is_empty() {
+            return Err("Name the group to move the workstream to.".into());
+        }
+        let w = self.stream(id).filter(|w| !w.archived);
+        let original = w.ok_or("No active workstream")?.group.clone();
+        if group == original {
+            return Err("The workstream is in this group already.".into());
+        }
+        self.outdate_groups(id, "A newer group was suggested.");
+        let target = self.stream(id).map(|w| w.name.clone()).unwrap_or_default();
+        Ok(self.propose(Proposal {
+            stream: chat,
+            change: Change::Group(id),
+            target,
+            original,
+            body: group,
+            note: text(reason.trim(), 2000)?,
+            ..Default::default()
+        }))
+    }
+    /// A group that was suggested before must not undo a newer move.
+    fn outdate_groups(&mut self, id: Id, reason: &str) {
+        for p in &mut self.proposals {
+            if p.change == Change::Group(id) {
+                stale(p, reason);
+            }
+        }
+    }
     pub(super) fn wake_user_action(&mut self, stream: Id, note: String, events: Vec<Id>) {
         if stream == 0 || !self.active(stream) {
             return;
@@ -344,7 +401,7 @@ impl State {
             }
         }
         for p in &mut self.proposals {
-            if p.stream == id || p.change == Change::Rename(id) {
+            if p.stream == id || p.change == Change::Rename(id) || p.change == Change::Group(id) {
                 p.undelivered = false;
                 stale(p, "Workstream archived")
             }
@@ -553,14 +610,17 @@ impl State {
             Grant(..) | Override(..) | Files(..) | ConfigureTools(..) | Stop(_)
         );
         match c {
-            Create { name, first } => {
+            Create { name, first, group } => {
+                let group = crate::domain::group_name(&group)?;
                 let id = self.create(&name)?;
+                self.set_group(id, &group)?;
                 if !first.trim().is_empty() {
                     self.send(id, first, vec![])?;
                 }
             }
             Archive(id) => self.archive(id)?,
             Rename(id, name) => self.rename(id, &name)?,
+            Group(id, group) => self.set_group(id, &group)?,
             Grant(id, path, add) => {
                 current(id != 0 && self.active(id))?;
                 let path = if add && !self.demo {
@@ -669,6 +729,12 @@ impl State {
                 )?;
                 let revised = match p.change {
                     Change::Rename(_) => crate::discovery::title(&body)?,
+                    Change::Group(_) => match crate::domain::group_name(&body)? {
+                        group if group.is_empty() => {
+                            return Err("Name the group to move the workstream to.".into());
+                        }
+                        group => group,
+                    },
                     _ => text(&body, 16_384)?,
                 };
                 let previous = p.body.clone();
@@ -1035,6 +1101,7 @@ impl State {
         match p.change {
             Change::Create => {
                 let new = self.create(&p.body)?;
+                self.set_group(new, p.group())?;
                 self.resolve_stream(i, new)?;
             }
             Change::Permission(task) => {
@@ -1127,6 +1194,7 @@ impl State {
             Change::Archive => self.archive(p.stream)?,
             // There is nothing for the Lead to do about it, so this doesn't wake it.
             Change::Rename(id) => self.rename(id, &p.body)?,
+            Change::Group(id) => self.set_group(id, &p.body)?,
             Change::Guideline(g) => {
                 let existing = self
                     .guidelines

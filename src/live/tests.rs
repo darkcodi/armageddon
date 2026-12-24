@@ -8,6 +8,7 @@ mod discover;
 mod events;
 pub(crate) mod failures;
 mod first_run;
+mod groups;
 mod imports;
 mod markdown;
 mod names;
@@ -137,7 +138,7 @@ fn first_run_create_waits_for_confirmation_and_preserves_errors() {
     h.live.first = "What happened?".into();
     h.label("Create workstream");
     assert!(
-        matches!(h.commands.last(),Some(Command::Create{name,first}) if name=="Investigate" && first=="What happened?")
+        matches!(h.commands.last(),Some(Command::Create{name,first,..}) if name=="Investigate" && first=="What happened?")
     );
     assert_eq!(h.live.screen, New);
     h.state.notice = "Disk full".into();

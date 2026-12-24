@@ -62,6 +62,7 @@ fn thirty_days_become_ninety_with_a_restart_midway() {
     home.send(Command::Create {
         name: "Payments".into(),
         first: String::new(),
+        group: String::new(),
     });
     let stream = home.state().streams[0].id;
     let revision = |home: &Home, key: &str| (home.event(key).id, home.event(key).revision);

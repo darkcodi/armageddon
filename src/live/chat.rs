@@ -116,7 +116,7 @@ impl Desktop<'_> {
                     y: origin + 10.,
                 };
                 for m in questions {
-                    self.question(&mut page, m, questions);
+                    self.question(&mut page, m);
                 }
                 for q in waiting {
                     let open = self.v.edits.contains_key(&q.id)
@@ -159,8 +159,7 @@ impl Desktop<'_> {
         // The row of buttons below the message.
         let buttons = y + h - 48.;
         t.box_at(&p, box_rect, RADIUS_XL);
-        let open = self.s.questions(id);
-        let picks = self.picks(&open);
+        let asked = !self.s.questions(id).is_empty();
         let d = draft(self.v, self.s, id);
         if d.sent.is_some() {
             let text = typed(&p, &d.text, inside.width(), t.muted);
@@ -183,7 +182,7 @@ impl Desktop<'_> {
             &mut d.text,
             if id == 0 {
                 "Message The Sorting Hat…"
-            } else if !open.is_empty() {
+            } else if asked {
                 "Answer Lead…"
             } else {
                 "Message Lead…"
@@ -211,23 +210,11 @@ impl Desktop<'_> {
         if ready && (send || enter) {
             d.sent = Some(self.s.next);
             let (stream, text, events) = (id, d.text.clone(), d.events.clone());
-            // The message answers the other questions. Compacting answers none.
-            (self.send)(
-                if picks.is_empty() || text == armageddon_agents::host::COMPACT_CMD {
-                    Command::Send {
-                        stream,
-                        text,
-                        events,
-                    }
-                } else {
-                    Command::Answer {
-                        stream,
-                        picks,
-                        text,
-                        events,
-                    }
-                },
-            );
+            (self.send)(Command::Send {
+                stream,
+                text,
+                events,
+            });
             field.request_focus();
         }
         let mut references = t.button(
@@ -640,6 +627,15 @@ impl Desktop<'_> {
                     t.text,
                 )
             };
+            // Why it has left the tray, unless the person answered it.
+            let gone = match m.ask.as_ref().map(|a| &a.state) {
+                Some(domain::Asked::Withdrawn(why)) => Some(format!("Withdrawn  ·  {why}")),
+                Some(domain::Asked::Replaced) => Some("Replaced".into()),
+                _ => None,
+            };
+            if let Some(gone) = gone {
+                a.y = para(&p, x + 45., a.y + 6., w - 45., &gone, 14., t.muted);
+            }
             self.evidence(a, &m.events);
         }
         a.y += 25.;

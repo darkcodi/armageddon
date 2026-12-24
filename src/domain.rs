@@ -325,13 +325,24 @@ pub struct Message {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ask: Option<Ask>,
 }
-/// What a Lead's question has besides its text.
+/// What a question has besides its text.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Ask {
-    /// The turn that asked. Its questions wait together.
-    pub turn: Id,
     /// The text lists them too, for the agents and the chat.
     pub choices: Vec<Choice>,
+    #[serde(default)]
+    pub state: Asked,
+}
+/// Where a question stands. It stays open until it is answered itself or its Lead closes it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub enum Asked {
+    Open,
+    /// Also every question that was stored without a state.
+    #[default]
+    Answered,
+    Replaced,
+    /// With the reason.
+    Withdrawn(String),
 }
 /// How the choices of a question read below it.
 pub fn choice_list(choices: &[Choice]) -> String {
@@ -1198,42 +1209,14 @@ impl State {
     /// Everything that waits for the person. The count beside Proposals, the dots and
     /// "All caught up" all come from here.
     pub fn waiting(&self) -> Vec<Waiting<'_>> {
-        // What you last told each Lead answers everything asked before it.
-        let mut told = BTreeMap::new();
-        let mut asked = vec![];
-        for m in self.messages.iter().rev() {
-            if m.author == "Question" {
-                asked.push(m);
-            } else if m.author == "You" && !told.contains_key(&m.stream) && self.tells_lead(m) {
-                told.insert(m.stream, m.id);
-            }
-        }
-        let open = |stream, id| {
-            self.stream(stream).is_some_and(|w| !w.archived)
-                && told.get(&stream).is_none_or(|last| *last < id)
-        };
-        // A Lead that asks again in a later turn has moved on from its earlier questions.
-        let mut last = BTreeMap::new();
-        let leads = asked.iter().filter(|m| {
-            if m.text.ends_with(FROM_SUBAGENT) {
-                return false;
-            }
-            let turn = m.ask.as_ref().map(|a| a.turn);
-            let (id, same) = *last.entry(m.stream).or_insert((m.id, turn));
-            (id == m.id || turn.is_some() && turn == same) && open(m.stream, m.id)
+        let leads = self.messages.iter().rev().filter(|m| {
+            m.ask.as_ref().is_some_and(|a| a.state == Asked::Open)
+                && self.stream(m.stream).is_some_and(|w| !w.archived)
         });
-        let children = self.tasks.iter().rev().filter(|t| {
-            t.question.as_ref().is_some_and(|q| {
-                let text = subagent_question(&t.label, q);
-                let at = asked
-                    .iter()
-                    .find(|m| m.stream == t.stream && m.text == text)
-                    .map_or(t.id, |m| m.id);
-                open(t.stream, at) && self.can_follow_up(t)
-            })
-        });
+        let children = self.tasks.iter().rev();
+        let children = children.filter(|t| t.question.is_some() && self.can_follow_up(t));
         leads
-            .map(|m| Waiting::Question(m))
+            .map(Waiting::Question)
             .chain(children.map(Waiting::Subagent))
             .chain(
                 self.proposals
@@ -1252,16 +1235,6 @@ impl State {
             _ => None,
         });
         asked.collect()
-    }
-
-    /// Following up with a subagent or compacting the session tells the Lead nothing.
-    fn tells_lead(&self, m: &Message) -> bool {
-        // A message of yours is stored right before the task that it starts.
-        self.tasks
-            .binary_search_by_key(&(m.id + 1), |t| t.id)
-            .ok()
-            .and_then(|i| self.tasks.get(i))
-            .is_none_or(|t| t.role != "Subagent" && !t.compact)
     }
 
     /// A subagent can only go on from the last turn of its session.
@@ -1399,13 +1372,11 @@ pub enum Command {
         text: String,
         events: Vec<Id>,
     },
-    /// Answer a Lead's questions with the choices picked for them, by question, and maybe with
-    /// a message. Without one, every question that waits needs a choice.
+    /// Answer one of a Lead's questions with one of its choices.
     Answer {
         stream: Id,
-        picks: BTreeMap<Id, usize>,
-        text: String,
-        events: Vec<Id>,
+        question: Id,
+        choice: usize,
     },
     Link {
         revision: u64,
@@ -1509,6 +1480,9 @@ pub struct AgentInput {
     pub older: usize,
     #[serde(skip)]
     pub proposals: Vec<Proposal>,
+    /// What its workstream still asks the person, for a Lead.
+    #[serde(skip)]
+    pub questions: Vec<serde_json::Value>,
     /// What this tells the agent about commits and statuses.
     #[serde(skip)]
     pub told: Vec<Told>,

@@ -1183,6 +1183,26 @@ impl crate::mcp::ToolHost for FakeHost {
         })
     }
 
+    fn withdraw_question(
+        &self,
+        _run: &crate::mcp::RunRef,
+        key: crate::mcp::CallKey,
+        a: crate::mcp::catalogue::WithdrawQuestion,
+    ) -> BoxFuture<'_, crate::mcp::host::ToolResult<crate::mcp::Done>> {
+        Box::pin(async move {
+            self.arrive(
+                McpTool::WithdrawQuestion,
+                serde_json::to_value(&a).unwrap_or(Value::Null),
+            )
+            .await;
+            let (_, repeated) = self.keyed(McpTool::WithdrawQuestion, key);
+            Self::done(
+                crate::mcp::DoneWords::QuestionWithdrawn,
+                serde_json::json!({"question_id": a.question_id, "repeated": repeated}),
+            )
+        })
+    }
+
     fn dropped(&self, _run: &crate::mcp::RunRef, tool: McpTool, key: Option<crate::mcp::CallKey>) {
         self.lock().dropped.push((tool, key));
     }

@@ -23,8 +23,8 @@ use super::catalogue::{
     MergeWorkstreamProposals, PinSet, ProposeAction, ProposeAddFolder, ProposeArchiveWorkstream,
     ProposeGitPush, ProposeGuideline, ProposePromise, ProposeRenameWorkstream, ProposeRouting,
     ProposeSubagent, ProposeUnlinkEvents, ProposeWorkstreamGroup, ReviewEdit, ReviewGet,
-    SpawnSubagent, UpdateWorkstreamProposal, WithdrawProposal, WithdrawWorkstreamProposal,
-    WorkstreamGet, WorkstreamNote,
+    SpawnSubagent, UpdateWorkstreamProposal, WithdrawProposal, WithdrawQuestion,
+    WithdrawWorkstreamProposal, WorkstreamGet, WorkstreamNote,
 };
 use crate::model::{AgentKind, McpTool, SubagentCapability};
 use crate::runtime::BoxFuture;
@@ -137,6 +137,7 @@ pub enum DoneWords {
     ProposalWithdrawn,
     Asked,
     AnswerCame,
+    QuestionWithdrawn,
     RequestSent,
     SubagentSpawned,
     SubagentProposed,
@@ -195,6 +196,7 @@ impl DoneWords {
                  end your turn now."
             }
             Self::AnswerCame => "The person has already answered this question.",
+            Self::QuestionWithdrawn => "The question no longer waits for the person.",
             Self::RequestSent => {
                 "Request sent. Its answer will come later as a new message in this \
                  conversation; end your turn unless you have other work."
@@ -331,6 +333,18 @@ pub trait ToolHost: Send + Sync {
         })
     }
     fn ask_user(&self, run: &RunRef, key: CallKey, a: AskUser) -> BoxFuture<'_, ToolResult<Done>>;
+    fn withdraw_question(
+        &self,
+        _run: &RunRef,
+        _key: CallKey,
+        _a: WithdrawQuestion,
+    ) -> BoxFuture<'_, ToolResult<Done>> {
+        Box::pin(async move {
+            Err(ToolError::Refused(Data::from(serde_json::json!(
+                "withdraw_question is not supported by this host."
+            ))))
+        })
+    }
 
     fn spawn_subagent(
         &self,

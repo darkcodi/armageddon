@@ -2,6 +2,12 @@ use super::{permission::*, *};
 use armageddon_proto::text::is_escaped;
 use std::sync::mpsc;
 
+/// The Lead of this workstream asks something.
+fn lead_asks(s: &mut State, stream: Id) -> Id {
+    let t = s.queue(stream, "Lead", SECRET.into(), vec![]).clone();
+    s.ask(&t, SECRET.into(), vec![], None).unwrap()
+}
+
 /// Nothing of this may leave the app.
 const SECRET: &str = "Zebra <b>\u{202e}";
 
@@ -34,6 +40,11 @@ impl Desk {
         self.state
             .message(stream, author, SECRET.into(), vec![], None);
         self.watch.update(&self.state, self.at(ms));
+    }
+    fn ask(&mut self, ms: u64, stream: Id) -> Id {
+        let id = lead_asks(&mut self.state, stream);
+        self.watch.update(&self.state, self.at(ms));
+        id
     }
     fn settle(&mut self, ms: u64, id: Id, status: Status) {
         let row = self.state.proposals.iter_mut().find(|p| p.id == id);
@@ -175,7 +186,7 @@ fn whatever_needs_the_person_is_told_in_the_apps_own_words() {
     }
     let question = told("An agent has a question", "Open Armageddon to answer", true);
     let mut desk = Desk::new(workspace());
-    desk.say(0, 1, "Question");
+    desk.ask(0, 1);
     assert_eq!(desk.look(1000), question);
     let mut desk = Desk::new(workspace());
     ask(&mut desk.state, 1);
@@ -219,7 +230,7 @@ fn what_needs_nobody_stays_quiet() {
     aside.undelivered = false;
     // Nobody can answer in a workstream that is archived.
     desk.state.streams[1].archived = true;
-    desk.say(0, 2, "Question");
+    desk.ask(0, 2);
     for author in ["Lead", "Subagent", "Bridge", "Proposal", "System", "Wake"] {
         desk.say(0, 1, author);
     }
@@ -233,7 +244,7 @@ fn what_waited_at_the_start_is_no_news_until_it_changes() {
     propose(&mut s, reply(), Status::Failed);
     let countdown = propose(&mut s, reply(), Status::Countdown(9));
     let unconfirmed = propose(&mut s, Change::Push, Status::Unknown);
-    s.message(1, "Question", SECRET.into(), vec![], None);
+    lead_asks(&mut s, 1);
     let mut desk = Desk::new(s);
     // Progress of an agent is published several times a second.
     desk.say(0, 1, "Lead");
@@ -278,7 +289,7 @@ fn a_burst_is_one_notification_and_the_urgent_waits_least() {
     desk.propose(42_000, Change::Push, Status::Unknown);
     desk.propose(42_000, reply(), Status::Failed);
     desk.propose(42_000, reply(), Status::Failed);
-    desk.say(42_000, 1, "Question");
+    desk.ask(42_000, 1);
     let body = "Also a countdown, an unconfirmed action and 2 failed actions";
     assert_eq!(
         desk.look(43_000),
@@ -308,12 +319,14 @@ fn what_is_settled_in_time_is_not_told() {
     let mut desk = Desk::new(workspace());
     let read = desk.propose(0, Change::Permission(7), Status::Pending);
     let timer = desk.propose(0, reply(), Status::Countdown(9));
-    desk.say(0, 1, "Question");
-    desk.say(0, 2, "Question");
+    let questions = [1, 2].map(|stream| desk.ask(0, stream));
     desk.settle(400, read, Status::Superseded);
     desk.settle(500, timer, Status::Pending);
-    desk.say(500, 1, "You");
-    desk.say(500, 2, "You");
+    for (id, stream) in questions.into_iter().zip([1, 2]) {
+        let closed = desk.state.close_question(stream, id, Asked::Answered);
+        closed.unwrap();
+    }
+    desk.watch.update(&desk.state, desk.at(500));
     // The timer was interrupted, so it waits for the person now.
     assert_eq!(desk.look(1000), None);
     assert_eq!(

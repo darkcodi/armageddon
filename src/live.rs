@@ -146,8 +146,6 @@ pub struct Live {
     batches: BTreeSet<Id>,
     latest_batch: Option<Id>,
     tasks: BTreeSet<Id>,
-    /// The choices picked for questions, until all that wait in their chat have one.
-    picks: BTreeMap<Id, usize>,
     /// Chats whose pinned tray is collapsed into a single header bar.
     tray_collapsed: BTreeSet<Id>,
     /// Explicit expand/collapse state for individual pinned approval cards.
@@ -244,7 +242,6 @@ impl Live {
             batches: BTreeSet::new(),
             latest_batch: None,
             tasks: BTreeSet::new(),
-            picks: BTreeMap::new(),
             tray_collapsed: BTreeSet::new(),
             pinned_cards: BTreeMap::new(),
             expanded_cards: BTreeSet::new(),

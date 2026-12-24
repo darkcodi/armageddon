@@ -66,6 +66,7 @@ const LEAD_MCP_TOOLS: &[McpTool] = &[
     McpTool::WorkstreamNote,
     McpTool::PinSet,
     McpTool::AskUser,
+    McpTool::WithdrawQuestion,
     McpTool::ProposeAction,
     McpTool::WithdrawProposal,
     McpTool::SpawnSubagent,
@@ -484,6 +485,10 @@ mod tests {
             assert!(!spec.mcp_allowed.contains(&McpTool::ProposeWorkstreamGroup));
         }
         assert!(LEAD.mcp_allowed.contains(&McpTool::WithdrawProposal));
+        assert!(LEAD.mcp_allowed.contains(&McpTool::WithdrawQuestion));
+        for spec in [SUBAGENT_READ_ONLY, SUBAGENT_WRITE_FOLDERS, HAT, DISCOVERY] {
+            assert!(!spec.mcp_allowed.contains(&McpTool::WithdrawQuestion));
+        }
 
         assert!(
             !SUBAGENT_READ_ONLY

@@ -50,16 +50,29 @@ fn task(s: &mut State, id: Id) -> &mut Task {
 }
 
 #[test]
-fn a_message_to_the_lead_answers_its_subagents_too() {
+fn a_lead_closes_the_question_of_a_subagent_that_you_answered_in_the_chat() {
     let (mut s, id) = group("Which branch?\n• main \n• release ");
     assert_eq!(proposals(&s).count(), 1);
-    // Compacting the session is no answer, nor is a message to another Lead.
-    tell(&mut s, "/compact");
-    say(&mut s, 2, "Start with the release");
-    s.report_children();
-    assert_eq!((proposals(&s).count(), reports(&s).len()), (1, 0));
-
     tell(&mut s, "The release branch");
+    assert_eq!((proposals(&s).count(), reports(&s).len()), (1, 0));
+    // The Lead reads the question and your answer, and which one it can close.
+    let input = s.input(s.tasks.last().unwrap());
+    let at = |text: &str| {
+        let mut rows = input.history.iter();
+        rows.position(|m| m.text.contains(text)).unwrap()
+    };
+    assert!(at("Which branch?") < at("The release branch"));
+    assert_eq!(input.questions.len(), 1);
+    let row = &input.questions[0];
+    assert_eq!(
+        (&row["question_id"], &row["subagent"]),
+        (&id.into(), &"Reviewer".into())
+    );
+
+    assert!(s.close_question(2, id, Asked::Answered).is_err());
+    s.close_question(1, id, Asked::Answered).unwrap();
+    assert!(s.close_question(1, id, Asked::Answered).is_err());
+    s.report_children();
     quiet(&s);
     let all = reports(&s);
     assert_eq!(all.len(), 1, "the Lead still waits for them");
@@ -67,10 +80,6 @@ fn a_message_to_the_lead_answers_its_subagents_too() {
         assert!(all[0].contains(part), "{part}: {}", all[0]);
     }
     assert_eq!(all[0].matches("asked the person").count(), 1);
-    // The Lead reads the question and your answer.
-    let history = s.input(s.tasks.last().unwrap()).history;
-    let at = |text: &str| history.iter().position(|m| m.text.contains(text)).unwrap();
-    assert!(at("Which branch?") < at("The release branch"));
 
     // You can still go on with the subagent, and the Lead hears of it.
     for t in &mut s.tasks {
@@ -84,11 +93,15 @@ fn a_message_to_the_lead_answers_its_subagents_too() {
 }
 
 #[test]
-fn your_message_counts_while_the_subagent_is_still_busy() {
+fn a_lead_can_close_the_question_of_a_subagent_that_is_still_busy() {
     let (mut s, id) = group("Which branch?");
     task(&mut s, id).status = "Running".into();
-    tell(&mut s, "The release branch");
+    let why = Asked::Withdrawn("The branch is gone".into());
+    s.close_question(1, id, why.clone()).unwrap();
+    s.report_children();
     assert!(reports(&s).is_empty());
+    let asked = s.messages.iter().find(|m| m.author == "Question").unwrap();
+    assert_eq!(asked.ask.as_ref().unwrap().state, why);
     task(&mut s, id).status = "Completed".into();
     s.report_children();
     quiet(&s);
@@ -138,32 +151,11 @@ fn a_question_that_nobody_can_answer_any_more_holds_nothing_back() {
     assert_eq!(reports(&s).len(), 1, "the Lead still waits for them");
 }
 
-#[test]
-fn an_old_question_that_you_passed_over_starts_nothing_by_itself() {
-    let (mut s, id) = group("Which branch?");
-    // The version before kept the question after a message to the Lead.
-    say(&mut s, 1, "How is it going?");
-    s.tasks.last_mut().unwrap().status = "Completed".into();
-    let row = task(&mut s, id);
-    row.question = Some("Which branch?".into());
-    let mut old = serde_json::to_value(&*row).unwrap();
-    old.as_object_mut().unwrap().remove("asked");
-    *row = serde_json::from_value(old).unwrap();
-    s.recover();
-    quiet(&s);
-    assert!(reports(&s).is_empty());
-    // The next message brings the report.
-    tell(&mut s, "And now?");
-    quiet(&s);
-    let all = reports(&s);
-    assert!(all.len() == 1 && all[0].contains("Which branch?"));
-}
-
 /// Like `CALLS`, but one turn can use several tools: "calls [{…},{…}]". Any other turn
 /// answers with what it was given to read.
 fn several() -> String {
     let many = "    for i,call in enumerate(json.loads(task[6:])):\n        answer=rpc(2+i,\"tools/call\",name=call[\"tool\"],arguments=call[\"arguments\"])\n        assert not answer.get(\"isError\"),answer\n";
-    let read = "json.dumps([task,data[\"history\"]])";
+    let read = "json.dumps([task,data[\"history\"],data.get(\"open_questions\")])";
     let script = CALLS
         .replace("startswith(\"call \")", "startswith(\"calls \")")
         .replace("    call=json.loads(task[5:])\n    answer=rpc(2,\"tools/call\",name=call[\"tool\"],arguments=call[\"arguments\"])\n    assert not answer.get(\"isError\"),answer\n", many)
@@ -215,10 +207,16 @@ fn the_lead_reads_your_answer_and_the_report_with_the_real_tools() {
     assert!(look.count() == 1 && look.group("Questions")[0].starts_with("Which branch?"));
 
     tell("The second one, please".into());
-    let view = wait_for(&backend, |s| ended(s, 5));
+    let view = wait_for(&backend, |s| ended(s, 4));
+    assert_eq!(proposals(&view).count(), 1);
+    let child = view.tasks[1].id;
+    tell(calls(serde_json::json!([
+        {"tool":"withdraw_question","arguments":{"question_id":child,"answered":true}}
+    ])));
+    let view = wait_for(&backend, |s| ended(s, 6));
     quiet(&view);
-    // The report of both follows your message.
-    let report = &view.tasks[4];
+    // The report of both follows once the Lead has closed the question.
+    let report = &view.tasks[5];
     assert!(report.role == "Lead" && report.prompt.starts_with(REPORT));
     for part in ["Reviewer", "Which branch?", "release", "Logs"] {
         assert!(report.prompt.contains(part), "{part}: {}", report.prompt);
@@ -227,4 +225,6 @@ fn the_lead_reads_your_answer_and_the_report_with_the_real_tools() {
     let read = &view.tasks[3].result;
     assert!(read.starts_with("[\"The second one, please\""), "{read}");
     assert!(read.contains("Reviewer asks\\nWhich branch?"), "{read}");
+    let listed = format!("\"question_id\": {child}, \"subagent\": \"Reviewer\"");
+    assert!(read.contains(&listed), "{read}");
 }

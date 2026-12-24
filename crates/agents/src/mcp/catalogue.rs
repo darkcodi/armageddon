@@ -235,6 +235,25 @@ pub struct AskUser {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1, max = 128))]
     pub workstream: Option<String>,
+    /// The `question_id` of a waiting question that this one takes the place of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaces: Option<u64>,
+}
+
+/// Closes a question that waits for the person.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WithdrawQuestion {
+    /// The `question_id` from `open_questions` or from the answer to `ask_user`.
+    pub question_id: u64,
+    /// True if the person has answered it in a message. Leave it out if it became obsolete.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered: Option<bool>,
+    /// Why nobody has to answer it any more, for the person: up to 300 characters. Needed
+    /// unless they answered it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(max = 300))]
+    pub reason: Option<String>,
 }
 
 /// Spawns a subagent inside the workstream.
@@ -980,6 +999,15 @@ impl Check for AskUser {
     }
 }
 
+impl Check for WithdrawQuestion {
+    fn check(&self) -> Result<(), String> {
+        let least = usize::from(self.answered != Some(true));
+        let reason = self.reason.as_deref().unwrap_or_default();
+        chars("reason", reason.trim(), least, 300)?;
+        chars("reason", reason, 0, 300)
+    }
+}
+
 impl Check for SpawnSubagent {
     fn check(&self) -> Result<(), String> {
         chars("label", self.label.trim(), 1, 100)?;
@@ -1435,7 +1463,14 @@ pub fn description(tool: McpTool) -> &'static str {
         }
         McpTool::AskUser => {
             "Asks the person a question. The answer arrives later as a new message in this \
-             conversation."
+             conversation. Every question waits until it is answered or withdrawn, so to \
+             change one that waits, name it in `replaces`."
+        }
+        McpTool::WithdrawQuestion => {
+            "Closes a question of yours or of your subagents that waits for the person \
+             (`open_questions`). Their messages close none by themselves. Call this with \
+             `answered` when a message of theirs answers it, or with a short `reason` when it \
+             has become obsolete."
         }
         McpTool::SpawnSubagent => {
             "Spawns a focused subagent inside this workstream (`read_only` or `write_folders`)."
@@ -1554,6 +1589,7 @@ pub fn input_schema(tool: McpTool) -> Value {
         McpTool::ProposeAction => schema::<ProposeAction>(),
         McpTool::WithdrawProposal => schema::<WithdrawProposal>(),
         McpTool::AskUser => schema::<AskUser>(),
+        McpTool::WithdrawQuestion => schema::<WithdrawQuestion>(),
         McpTool::SpawnSubagent => schema::<SpawnSubagent>(),
         McpTool::ProposeSubagent => schema::<ProposeSubagent>(),
         McpTool::ProposeAddFolder => schema::<ProposeAddFolder>(),

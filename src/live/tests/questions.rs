@@ -14,7 +14,6 @@ fn message<'a>(s: &'a mut State, author: &str, text: &str) -> &'a mut Message {
     s.messages.last_mut().unwrap()
 }
 
-/// A question of the same turn as the others.
 fn ask(s: &mut State, question: &str, choices: &[(&str, &str)]) -> Id {
     let choices = choices.iter().map(|(title, detail)| Choice {
         title: (*title).into(),
@@ -26,8 +25,16 @@ fn ask(s: &mut State, question: &str, choices: &[(&str, &str)]) -> Id {
         "Question",
         &(question.to_owned() + &domain::choice_list(&choices)),
     );
-    m.ask = Some(domain::Ask { turn: 1, choices });
+    m.ask = Some(domain::Ask {
+        choices,
+        state: domain::Asked::Open,
+    });
     m.id
+}
+
+fn close(s: &mut State, id: Id, state: domain::Asked) {
+    let m = s.messages.iter_mut().find(|m| m.id == id).unwrap();
+    m.ask.as_mut().unwrap().state = state;
 }
 
 fn height(labels: &[(String, Pos2)], name: &str) -> f32 {
@@ -70,13 +77,14 @@ fn a_question_stays_above_the_composer_and_one_click_answers_it() {
 
     h.label("Wait");
     assert!(
-        matches!(h.commands.as_slice(), [Command::Answer { stream: 5, picks, text, events }]
-            if *picks == [(id, 1)].into() && text.is_empty() && events.is_empty())
+        matches!(h.commands.as_slice(), [Command::Answer { stream: 5, question, choice: 1 }]
+            if *question == id)
     );
     assert_eq!(h.live.composers[&5].text, "Half a thought");
 
     // Once it is answered, it stands in the chat like any other message.
     message(&mut h.state, "You", "Wait");
+    close(&mut h.state, id, domain::Asked::Answered);
     h.state.messages.retain(|m| m.author != "Lead");
     h.frame(vec![]);
     let labels = h.frame(vec![]);
@@ -100,7 +108,7 @@ fn needs_answer_opens_the_question_even_if_the_tray_was_hidden() {
 }
 
 #[test]
-fn several_questions_go_together_with_the_last_choice_or_a_message() {
+fn several_questions_are_answered_one_by_one_and_a_message_answers_none() {
     let mut s = state();
     let first = ask(&mut s, "Which branch?", &[("main", ""), ("release", "")]);
     let second = ask(&mut s, "Slow tests too?", &[("Yes", ""), ("No", "")]);
@@ -120,38 +128,50 @@ fn several_questions_go_together_with_the_last_choice_or_a_message() {
     assert!(height(&labels, "Slow tests too?") < height(&labels, "Comment on a merge request"));
     assert!(!shows(&labels, "Approve"));
 
-    // Neither of them is sent alone, and the choice can still be changed.
-    h.label("main");
-    h.label("release");
-    assert!(h.commands.is_empty());
-
-    // Compacting the session answers nothing.
-    let field = pos2(500., 750.);
-    for (text, picks) in [("/compact", None), ("Skip them", Some([(first, 1)].into()))] {
+    for (label, id, pick) in [("release", first, 1), ("Yes", second, 0)] {
         h.commands.clear();
-        h.live.composers.remove(&5);
-        h.state.drafts.insert(5, text.into());
-        h.click(field);
-        h.frame(vec![key(Key::Enter)]);
-        match h.commands.last() {
-            Some(Command::Send { text: sent, .. }) => {
-                assert_eq!((sent.as_str(), picks), (text, None))
-            }
-            Some(Command::Answer {
-                text: sent,
-                picks: to,
-                ..
-            }) => assert_eq!((sent.as_str(), picks.as_ref()), (text, Some(to))),
-            _ => panic!("{text} wasn't sent"),
-        }
+        h.label(label);
+        assert!(
+            matches!(h.commands.as_slice(), [Command::Answer { question, choice, .. }]
+                if (*question, *choice) == (id, pick)),
+            "{label}"
+        );
     }
 
     h.commands.clear();
-    h.label("Yes");
-    let all = [(first, 1), (second, 0)].into();
-    assert!(
-        matches!(h.commands.as_slice(), [Command::Answer { picks, text, .. }] if *picks == all && text.is_empty())
-    );
+    h.live.composers.remove(&5);
+    h.state.drafts.insert(5, "By the way".into());
+    h.click(pos2(500., 750.));
+    h.frame(vec![key(Key::Enter)]);
+    assert!(matches!(h.commands.last(), Some(Command::Send { text, .. }) if text == "By the way"));
+    message(&mut h.state, "You", "By the way");
+    h.frame(vec![]);
+    let labels = h.frame(vec![]);
+    height(&labels, "2 questions and 1 approval waiting");
+}
+
+#[test]
+fn the_chat_says_why_a_question_is_gone() {
+    let mut s = state();
+    let [first, second, third] = ["Which branch?", "Reply now?", "Slow tests too?"]
+        .map(|question| ask(&mut s, question, &[]));
+    let why = domain::Asked::Withdrawn("The branch was merged".into());
+    close(&mut s, first, why);
+    close(&mut s, second, domain::Asked::Replaced);
+    close(&mut s, third, domain::Asked::Answered);
+    let mut h = Harness::new(s);
+    h.frame(vec![]);
+    let labels = h.frame(vec![]);
+    assert!(!shows(&labels, "waiting"));
+    let order = [
+        "Which branch?",
+        "Withdrawn  ·  The branch was merged",
+        "Reply now?",
+        "Replaced",
+        "Slow tests too?",
+    ];
+    let heights = order.map(|name| height(&labels, name));
+    assert!(heights.is_sorted(), "{heights:?}");
 }
 
 #[test]

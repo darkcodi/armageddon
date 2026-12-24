@@ -327,6 +327,7 @@ fn expected_tools(kind: AgentKind, cap: SubagentCapability) -> Vec<&'static str>
             "workstream_note",
             "pin_set",
             "ask_user",
+            "withdraw_question",
             "propose_action",
             "withdraw_proposal",
             "spawn_subagent",
@@ -1764,6 +1765,44 @@ fn hook_allows_dynamic_bridge_tools_for_permitted_roles_and_still_fails_closed()
             "expected deny for {bad}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_question_is_withdrawn_with_a_reason_unless_it_was_answered() {
+    let host = FakeHost::new(AgentKind::Lead, SubagentCapability::ReadOnly);
+    let mut c = Client::start(&host, Bounds::default());
+    c.init().await;
+    for (i, (args, fine)) in [
+        (json!({"question_id": 7, "answered": true}), true),
+        (
+            json!({"question_id": 8, "reason": "The build passed"}),
+            true,
+        ),
+        (json!({"question_id": 9}), false),
+        (json!({"question_id": 9, "reason": " "}), false),
+        (json!({"question_id": 9, "answered": false}), false),
+        (json!({"question_id": 9, "reason": "x".repeat(301)}), false),
+        (json!({"question_id": "9", "reason": "Obsolete"}), false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let v = c
+            .call(i64::try_from(i).unwrap(), "withdraw_question", args)
+            .await;
+        assert_eq!(!result_text(&v).1, fine, "{v}");
+    }
+    assert_eq!(host.effects(McpTool::WithdrawQuestion), 2);
+    host.set_kind(AgentKind::Subagent, SubagentCapability::ReadOnly);
+    let v = c
+        .call(
+            9,
+            "withdraw_question",
+            json!({"question_id": 7, "answered": true}),
+        )
+        .await;
+    assert_eq!(error_code(&v), -32602);
+    c.close().await.unwrap();
 }
 
 #[tokio::test]

@@ -11,6 +11,7 @@ mod mcp;
 mod native;
 mod notifications;
 pub(crate) mod protocol;
+mod questions;
 mod review;
 mod routing;
 mod setup;

@@ -362,11 +362,11 @@ fn session() -> Option<LeadSession> {
     })
 }
 
-fn lead_asks(s: &mut State, stream: Id, question: &str) {
+fn lead_asks(s: &mut State, stream: Id, question: &str) -> Id {
     let t = s
         .queue(stream, "Lead", "Look into it".into(), vec![])
         .clone();
-    s.ask(&t, question.into(), vec![]).unwrap();
+    s.ask(&t, question.into(), vec![], None).unwrap()
 }
 
 /// A subagent that asked and ended its turn.
@@ -375,7 +375,7 @@ fn subagent_asks(s: &mut State, stream: Id, question: &str) -> Id {
     t.label = "Reviewer".into();
     t.session = session();
     let t = t.clone();
-    s.ask(&t, question.into(), vec![]).unwrap();
+    s.ask(&t, question.into(), vec![], None).unwrap();
     let row = s.tasks.last_mut().unwrap();
     row.status = "Completed".into();
     row.id
@@ -391,9 +391,10 @@ fn say(s: &mut State, stream: Id, text: &str) {
 }
 
 #[test]
-fn a_question_waits_until_you_answer_in_its_workstream() {
+fn a_question_waits_through_messages_until_it_is_closed() {
     let mut s = seeded();
-    lead_asks(&mut s, 1, "Reply now or wait?\n• Reply now \n• Wait ");
+    s.streams[0].lead_session = session();
+    let first = lead_asks(&mut s, 1, "Reply now or wait?\n• Reply now \n• Wait ");
     let look = proposals(&s);
     assert_eq!(look.count(), 1);
     assert!(look.dot("Checkout") && !look.dot("Support"));
@@ -407,16 +408,23 @@ fn a_question_waits_until_you_answer_in_its_workstream() {
             .contains(&"Answer Lead…")
     );
 
-    // Neither the other workstream nor the Lead itself answers it.
+    // No message answers it, whoever it is from, nor does another question.
     say(&mut s, 2, "Start with the release");
     s.message(1, "Lead", "I'll wait for you.".into(), vec![], None);
-    assert_eq!(proposals(&s).count(), 1);
-    // Asked again, it is still one question.
-    lead_asks(&mut s, 1, "Shall I reply?");
+    say(&mut s, 1, "By the way, Priya is on holiday");
+    say(&mut s, 1, "/compact");
+    let second = lead_asks(&mut s, 1, "Which branch?");
+    let look = proposals(&s);
+    assert_eq!(look.count(), 2);
+    let rows = look.group("Questions");
+    assert!(rows.contains(&"Reply now or wait?") && rows.contains(&"Which branch?"));
+
+    s.close_question(1, first, Asked::Answered).unwrap();
     let look = proposals(&s);
     assert_eq!(look.count(), 1);
-    assert_eq!(look.group("Questions")[0], "Shall I reply?");
-    say(&mut s, 1, "Wait");
+    assert_eq!(look.group("Questions")[0], "Which branch?");
+    let why = Asked::Withdrawn("The release is out".into());
+    s.close_question(1, second, why).unwrap();
     quiet(&s);
 }
 
@@ -461,36 +469,29 @@ fn a_question_is_shown_once_it_can_be_answered() {
 }
 
 #[test]
-fn only_a_message_to_the_lead_answers_the_lead() {
+fn an_answer_to_a_subagent_closes_only_its_own_question() {
     let mut s = seeded();
     s.streams[0].lead_session = session();
     let one = subagent_asks(&mut s, 1, "Which branch?");
     subagent_asks(&mut s, 1, "Which folder?");
     lead_asks(&mut s, 1, "Reply now or wait?");
     assert_eq!(proposals(&s).count(), 3);
-    // An answer to one subagent is not an answer to the others or to the Lead.
     s.command(Command::Continue(one, "The release branch".into()))
         .unwrap();
     let look = proposals(&s);
     assert_eq!(look.count(), 2);
     assert!(look.page().contains(&"Which folder?"));
-    // Neither is compacting the session.
-    say(&mut s, 1, "/compact");
-    assert_eq!(proposals(&s).count(), 2);
     say(&mut s, 1, "Wait, and use the shared folder");
-    quiet(&s);
+    assert_eq!(proposals(&s).count(), 2);
 }
 
 #[test]
-fn old_and_archived_questions_stay_quiet() {
+fn closed_and_archived_questions_stay_quiet() {
     let mut s = seeded();
-    subagent_asks(&mut s, 1, "Which branch?");
-    lead_asks(&mut s, 1, "Reply now or wait?");
-    say(&mut s, 1, "Something else");
-    quiet(&s);
+    let id = lead_asks(&mut s, 1, "Reply now or wait?");
+    s.close_question(1, id, Asked::Answered).unwrap();
     lead_asks(&mut s, 1, "And now?");
     subagent_asks(&mut s, 1, "Which folder?");
-    assert_eq!(proposals(&s).count(), 2);
     let dir = tempfile::tempdir().unwrap();
     let (mut db, empty) = Store::open(dir.path()).unwrap();
     db.commit(&empty, &s).unwrap();
@@ -582,7 +583,25 @@ fn questions_asked_with_the_real_tool_show_until_they_are_answered() {
     let choices = view.questions(1)[0].choices();
     assert!(choices.len() == 2 && choices[1].title == "Wait");
 
-    // Its answer also has the Lead start a subagent, which asks something itself.
+    // The Lead changes it and then closes it, by the numbers that it was given.
+    let first = view.questions(1)[0].id;
+    let ended = |s: &State, n| s.tasks.len() == n && s.tasks.iter().all(|t| terminal(&t.status));
+    tell(call(
+        "ask_user",
+        serde_json::json!({"question":"Reply today?","replaces":first}),
+    ));
+    let view = wait_for(&backend, |s| ended(s, 2));
+    let look = proposals(&view);
+    assert_eq!(look.count(), 1);
+    assert_eq!(look.group("Questions")[0], "Reply today?");
+    tell(call(
+        "withdraw_question",
+        serde_json::json!({"question_id":view.questions(1)[0].id,"reason":"Priya found it"}),
+    ));
+    let view = wait_for(&backend, |s| ended(s, 3));
+    quiet(&view);
+
+    // It starts a subagent, which asks something itself.
     let question = call("ask_user", serde_json::json!({"question":"Which branch?"}));
     tell(call(
         "spawn_subagent",

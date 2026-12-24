@@ -147,6 +147,7 @@ pub enum McpTool {
     ProposeAction,
     WithdrawProposal,
     AskUser,
+    WithdrawQuestion,
     SpawnSubagent,
     ProposeSubagent,
     ProposeAddFolder,
@@ -168,7 +169,7 @@ pub enum McpTool {
 }
 
 impl McpTool {
-    pub const ALL: [McpTool; 27] = [
+    pub const ALL: [McpTool; 28] = [
         McpTool::EventsSearch,
         McpTool::EventsGet,
         McpTool::WorkstreamGet,
@@ -178,6 +179,7 @@ impl McpTool {
         McpTool::ProposeAction,
         McpTool::WithdrawProposal,
         McpTool::AskUser,
+        McpTool::WithdrawQuestion,
         McpTool::SpawnSubagent,
         McpTool::ProposeSubagent,
         McpTool::ProposeAddFolder,
@@ -210,6 +212,7 @@ impl McpTool {
             McpTool::ProposeAction => "propose_action",
             McpTool::WithdrawProposal => "withdraw_proposal",
             McpTool::AskUser => "ask_user",
+            McpTool::WithdrawQuestion => "withdraw_question",
             McpTool::SpawnSubagent => "spawn_subagent",
             McpTool::ProposeSubagent => "propose_subagent",
             McpTool::ProposeAddFolder => "propose_add_folder",

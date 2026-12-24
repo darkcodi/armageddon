@@ -227,6 +227,7 @@ impl State {
             ..Default::default()
         };
         if t.role == "Lead" {
+            input.questions = self.open_questions(t.stream);
             input.proposals = self
                 .proposals
                 .iter()

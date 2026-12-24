@@ -382,36 +382,6 @@ impl Host {
     }
 }
 
-impl State {
-    pub(in crate::backend) fn ask(
-        &mut self,
-        t: &Task,
-        question: String,
-        choices: Vec<Choice>,
-    ) -> Result<(), String> {
-        let mut body = question + &choice_list(&choices);
-        let mut ask = None;
-        if t.role == "Subagent" {
-            let row = self
-                .tasks
-                .iter_mut()
-                .find(|r| r.id == t.id)
-                .ok_or("Missing task")?;
-            row.question = Some(body.clone());
-            body = subagent_question(&t.label, &body);
-        } else {
-            ask = Some(Ask {
-                turn: t.id,
-                choices,
-            });
-        }
-        self.message(t.stream, "Question", body, vec![], None);
-        if let Some(m) = self.messages.last_mut() {
-            m.ask = ask;
-        }
-        Ok(())
-    }
-}
 fn propose(s: &mut State, t: &Task, p: Proposal) -> Result<Value, String> {
     let id = s.propose(Proposal {
         stream: t.stream,
@@ -533,9 +503,23 @@ impl ToolHost for Host {
         })
     }
     write_tool!(ask_user, AskUser, Asked, |s, t, a| {
-        s.ask(t, a.question, a.choices.unwrap_or_default())?;
-        Ok(Value::Null)
+        let choices = a.choices.unwrap_or_default();
+        let id = s.ask(t, a.question, choices, a.replaces)?;
+        Ok(json!({"question_id":id}))
     });
+    write_tool!(
+        withdraw_question,
+        WithdrawQuestion,
+        QuestionWithdrawn,
+        |s, t, a| {
+            let state = match a.reason {
+                _ if a.answered == Some(true) => Asked::Answered,
+                why => Asked::Withdrawn(why.unwrap_or_default().trim().to_owned()),
+            };
+            s.close_question(t.stream, a.question_id, state)?;
+            Ok(Value::Null)
+        }
+    );
     write_tool!(spawn_subagent, SpawnSubagent, SubagentSpawned, |s, t, a| {
         let child = s.delegate(t, a.label, a.task, a.capability)?;
         Ok(json!({"task":child}))

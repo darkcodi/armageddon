@@ -412,6 +412,9 @@ pub(crate) fn context(
             })
             .collect();
         payload["proposals"] = json!(proposals);
+        if !input.questions.is_empty() {
+            payload["open_questions"] = json!(input.questions);
+        }
         if !input.declarations.is_empty() {
             payload["bridge_v1"] = json!(input.declarations);
         }

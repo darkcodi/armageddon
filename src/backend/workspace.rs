@@ -353,46 +353,7 @@ impl State {
         self.draft_events.remove(&stream);
         Ok(())
     }
-    /// The choices reach the Lead as a message, above the words that the person adds.
-    fn answer(
-        &mut self,
-        stream: Id,
-        picks: &std::collections::BTreeMap<Id, usize>,
-        words: &str,
-        events: Vec<Id>,
-    ) -> Result<(), String> {
-        let open = self.questions(stream);
-        let alone = words.trim().is_empty();
-        // A message answers everything asked before it, so none may be left without the person
-        // knowing, and no choice may reach a question that it wasn't for.
-        current(
-            !picks.is_empty()
-                && picks.keys().all(|id| open.iter().any(|m| m.id == *id))
-                && (!alone || picks.len() == open.len()),
-        )?;
-        let mut parts = vec![];
-        for m in &open {
-            let Some(pick) = picks.get(&m.id) else {
-                continue;
-            };
-            let choice = m.choices().get(*pick).ok_or("Unknown choice")?;
-            let title = choice.title.trim();
-            parts.push(if alone && open.len() == 1 {
-                title.to_owned()
-            } else {
-                let mut lines = m.question().lines().filter(|l| !l.trim().is_empty());
-                let question = clip_text(lines.next().unwrap_or("Question"), 200);
-                format!("{question}\n→ {title}")
-            });
-        }
-        if alone {
-            // What the person is still writing stays there.
-            return self.say(stream, parts.join("\n\n"), vec![]);
-        }
-        parts.push(words.to_owned());
-        self.send(stream, parts.join("\n\n"), events)
-    }
-    fn say(&mut self, stream: Id, body: String, events: Vec<Id>) -> Result<(), String> {
+    pub(super) fn say(&mut self, stream: Id, body: String, events: Vec<Id>) -> Result<(), String> {
         current(
             self.active(stream)
                 && events.len() <= 25
@@ -416,14 +377,6 @@ impl State {
             return Err("Send /compact by itself in a saved live session.".into());
         }
         self.message(stream, "You", body.clone(), events.clone(), None);
-        if stream != 0 && !compact {
-            // Its subagents' questions are in this chat too. The Lead takes your answer.
-            for t in &mut self.tasks {
-                if t.stream == stream && t.question.is_some() {
-                    t.asked = t.question.take();
-                }
-            }
-        }
         self.queue(
             stream,
             if stream == 0 { "Hat" } else { "Lead" },
@@ -727,10 +680,9 @@ impl State {
             } => self.send(stream, text, events)?,
             Answer {
                 stream,
-                picks,
-                text,
-                events,
-            } => self.answer(stream, &picks, &text, events)?,
+                question,
+                choice,
+            } => self.answer(stream, question, choice)?,
             Link {
                 event,
                 revision,

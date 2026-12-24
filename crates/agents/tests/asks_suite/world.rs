@@ -419,6 +419,7 @@ impl World {
                     .collect()
             }),
             workstream: None,
+            replaces: None,
         };
         let key = CallKey::of(&run, McpTool::AskUser, &serde_json::to_value(&a).unwrap()).unwrap();
         w(tools.ask_user(&run, key, a)).await

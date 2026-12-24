@@ -29,7 +29,7 @@ fn input_schema(tool: McpTool) -> Value {
         McpTool::WorkstreamNote | McpTool::PinSet => "text",
         McpTool::BridgeRequest => "request",
         McpTool::ProposeAction => "summary",
-        McpTool::WithdrawProposal => "reason",
+        McpTool::WithdrawProposal | McpTool::WithdrawQuestion => "reason",
         McpTool::AskUser => "question",
         McpTool::SpawnSubagent => "label",
         McpTool::ProposeSubagent => "title",

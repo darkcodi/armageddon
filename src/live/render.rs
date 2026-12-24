@@ -373,6 +373,12 @@ pub fn generate(only: &str) -> Result<(), Box<dyn std::error::Error>> {
                     ),
                 ];
                 let text = "Priya asks whether 2.4 still ships today. Should I **reply in the thread** now or wait for the fix to land?";
+                let old = "Is the retry budget meant to differ between main and 2.4?";
+                asked(&mut preview, sdk, &[(old, &[])]);
+                if let Some(ask) = preview.messages.last_mut().and_then(|m| m.ask.as_mut()) {
+                    let why = "!118 sets the same budget on both branches";
+                    ask.state = domain::Asked::Withdrawn(why.into());
+                }
                 asked(&mut preview, sdk, &[(text, &choices)]);
             }
             if name == "links" {
@@ -408,7 +414,6 @@ pub fn generate(only: &str) -> Result<(), Box<dyn std::error::Error>> {
                     ("Should the subagent run the slow tests too?", &tests),
                 ];
                 asked(&mut preview, checkout, &questions);
-                app.picks.insert(preview.next - 1, 1);
             }
             if name == "lead-working" {
                 preview.tasks.push(domain::Task {
@@ -1099,7 +1104,8 @@ fn asked(s: &mut State, stream: Id, questions: &[(&str, &[(&str, &str)])]) {
         });
         let choices: Vec<_> = choices.collect();
         let text = (*text).to_owned() + &domain::choice_list(&choices);
-        add("Question", text, Some(domain::Ask { turn: 0, choices }));
+        let state = domain::Asked::Open;
+        add("Question", text, Some(domain::Ask { choices, state }));
     }
 }
 
@@ -1109,7 +1115,7 @@ fn offline(c: &mut Connection) {
 
 /// Questions, a comment that didn't go through and two bridges with a problem.
 fn needs_you(s: &mut State, stream: Id, reply: Id) {
-    let mut ask = |stream, text: &str| {
+    let mut ask = |stream, text: &str, state| {
         s.next += 1;
         s.messages.push(domain::Message {
             id: s.next,
@@ -1119,15 +1125,20 @@ fn needs_you(s: &mut State, stream: Id, reply: Id) {
             text: text.into(),
             events: vec![],
             proposal: None,
-            ask: None,
+            ask: Some(domain::Ask {
+                state,
+                ..Default::default()
+            }),
         });
     };
     ask(
         stream,
         "Should I reply in the thread now or wait for the fix to land?",
+        domain::Asked::Open,
     );
     let question = "Which release branch should I compare against?";
-    ask(stream, &domain::subagent_question("Trace review", question));
+    let said = domain::subagent_question("Trace review", question);
+    ask(stream, &said, Default::default());
     s.tasks.push(domain::Task {
         id: s.next,
         stream,

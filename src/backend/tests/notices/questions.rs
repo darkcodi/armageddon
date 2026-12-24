@@ -13,18 +13,17 @@ fn asks(s: &mut State, questions: &[(&str, &[&str])]) -> Vec<Id> {
             title: (*title).into(),
             detail: Some("Because of the release".into()),
         });
-        s.ask(&t, (*question).into(), choices.collect()).unwrap();
-        s.messages.last().unwrap().id
+        s.ask(&t, (*question).into(), choices.collect(), None)
+            .unwrap()
     };
     questions.iter().map(ask).collect()
 }
 
-fn answer(s: &mut State, picks: &[(Id, usize)], text: &str) -> Result<(), String> {
+fn answer(s: &mut State, question: Id, choice: usize) -> Result<(), String> {
     s.command(Command::Answer {
         stream: 1,
-        picks: picks.iter().copied().collect(),
-        text: text.into(),
-        events: vec![],
+        question,
+        choice,
     })
 }
 
@@ -61,7 +60,7 @@ fn a_choice_is_the_answer_and_leaves_your_draft_alone() {
     // The agents and the chat read them in the text.
     assert!(m.text.ends_with("\n• Wait Because of the release"));
 
-    answer(&mut s, &[(id, 1)], "").unwrap();
+    answer(&mut s, id, 1).unwrap();
     assert_eq!(said(&s), "Wait");
     assert_eq!(s.drafts[&1], "And what about");
     quiet(&s);
@@ -71,51 +70,88 @@ fn a_choice_is_the_answer_and_leaves_your_draft_alone() {
 fn a_choice_only_answers_the_question_it_was_for() {
     let mut s = seeded();
     let old = asks(&mut s, &[(NOW, &["Yes", "No"])])[0];
-    let new = asks(&mut s, &[("Delete the branch?", &["Yes", "No"])])[0];
-    let (messages, tasks) = (s.messages.len(), s.tasks.len());
-    // The Lead has asked something else since the window was drawn.
-    assert!(answer(&mut s, &[(old, 0)], "").is_err());
-    assert!(answer(&mut s, &[(old, 0)], "Go on").is_err());
-    assert!(answer(&mut s, &[(new, 2)], "").is_err());
-    assert!(answer(&mut s, &[], "").is_err());
-    assert_eq!((s.messages.len(), s.tasks.len()), (messages, tasks));
-    answer(&mut s, &[(new, 1)], "").unwrap();
+    let ids = asks(
+        &mut s,
+        &[(BRANCH, &["main"]), ("Slow tests?", &["Yes", "No"])],
+    );
+    let waiting = |s: &State| s.questions(1).iter().map(|m| m.id).collect::<Vec<_>>();
+    assert_eq!(waiting(&s), [old, ids[0], ids[1]]);
+    assert!(answer(&mut s, ids[0], 1).is_err());
+    let elsewhere = Command::Answer {
+        stream: 2,
+        question: old,
+        choice: 0,
+    };
+    assert!(s.command(elsewhere).is_err());
+    assert_eq!(waiting(&s).len(), 3);
+
+    // The Lead reads which of them it is for.
+    answer(&mut s, ids[0], 0).unwrap();
+    assert_eq!(said(&s), "Which branch?\n→ main");
+    assert_eq!(waiting(&s), [old, ids[1]]);
     // The second click of a double click.
-    assert!(answer(&mut s, &[(new, 1)], "").is_err());
-    assert_eq!(said(&s), "No");
+    let tasks = s.tasks.len();
+    assert!(answer(&mut s, ids[0], 0).is_err());
+    assert_eq!(s.tasks.len(), tasks);
+    answer(&mut s, old, 1).unwrap();
+    answer(&mut s, ids[1], 0).unwrap();
+    assert_eq!(said(&s), "Yes");
+    quiet(&s);
 }
 
 #[test]
-fn questions_of_one_turn_wait_together_until_all_are_answered() {
+fn a_lead_can_replace_or_withdraw_one_question_and_leave_the_others() {
     let mut s = seeded();
-    let questions: [(&str, &[&str]); 2] = [(NOW, &["Reply now", "Wait"]), (BRANCH, &["main"])];
-    let ids = asks(&mut s, &questions);
-    let open: Vec<_> = s.questions(1).iter().map(|m| m.id).collect();
-    assert_eq!(open, ids);
-    assert_eq!(proposals(&s).count(), 2);
-    // An answer to one of them would close the other, too.
-    assert!(answer(&mut s, &[(ids[0], 1)], "").is_err());
+    let ids = asks(&mut s, &[(NOW, &["Yes", "No"]), (BRANCH, &["main"])]);
+    let t = s.queue(1, "Lead", "News".into(), vec![]).clone();
+    let listed = s.input(&t).questions;
+    let numbers: Vec<_> = listed.iter().map(|q| q["question_id"].as_u64()).collect();
+    assert_eq!(numbers, [Some(ids[0]), Some(ids[1])]);
+    assert!(listed[1]["text"].as_str().unwrap().contains("• main"));
 
-    let mut typed = s.clone();
-    answer(&mut s, &[(ids[0], 1), (ids[1], 0)], "").unwrap();
-    assert_eq!(said(&s), format!("{NOW}\n→ Wait\n\nWhich branch?\n→ main"));
+    let new = s.ask(&t, "Reply today?".into(), vec![], Some(ids[0]));
+    let new = new.unwrap();
+    // Asked again word for word, it is still the same question.
+    let again = s.ask(&t, "Reply today?".into(), vec![], None);
+    assert_eq!(again, Ok(new));
+    let why = Asked::Withdrawn("The branch was merged".into());
+    s.close_question(1, ids[1], why.clone()).unwrap();
+
+    let s = restart(&s);
+    let open: Vec<_> = s.questions(1).iter().map(|m| m.id).collect();
+    assert_eq!(open, [new]);
+    let state = |id| {
+        let m = s.messages.iter().find(|m| m.id == id).unwrap();
+        m.ask.clone().unwrap().state
+    };
+    assert_eq!((state(ids[0]), state(ids[1])), (Asked::Replaced, why));
+}
+
+#[test]
+fn a_question_that_no_longer_waits_cannot_be_replaced_or_withdrawn() {
+    let mut s = seeded();
+    let id = asks(&mut s, &[(NOW, &["Yes", "No"])])[0];
+    let t = s.queue(1, "Lead", "News".into(), vec![]).clone();
+    // The person was faster than the Lead.
+    answer(&mut s, id, 0).unwrap();
+    assert!(s.close_question(1, id, Asked::Replaced).is_err());
+    assert!(s.ask(&t, "Or later?".into(), vec![], Some(id)).is_err());
     quiet(&s);
 
-    // What you write answers the rest.
-    typed.drafts.insert(1, "Neither".into());
-    answer(&mut typed, &[(ids[0], 1)], "Neither").unwrap();
-    assert_eq!(said(&typed), format!("{NOW}\n→ Wait\n\nNeither"));
-    assert!(typed.drafts.is_empty());
-    quiet(&typed);
+    // A subagent can't take the place of what its Lead asks.
+    let id = asks(&mut s, &[(BRANCH, &["main"])])[0];
+    let child = s.queue(1, "Subagent", "Look".into(), vec![]).clone();
+    let taken = s.ask(&child, "Which one?".into(), vec![], Some(id));
+    assert!(taken.is_err());
+    assert_eq!(s.questions(1)[0].id, id);
 }
 
 #[test]
-fn a_question_from_before_the_update_still_waits() {
+fn a_question_that_was_stored_without_a_state_counts_as_answered() {
     let mut s = seeded();
     s.message(1, "Question", "Reply?\n• Yes \n• No ".into(), vec![], None);
-    let row = serde_json::to_value(s.messages.last().unwrap()).unwrap();
-    assert!(row.get("ask").is_none());
-    let s = restart(&s);
-    let m = s.questions(1)[0];
-    assert_eq!((m.question(), m.choices().len()), (m.text.as_str(), 0));
+    let old = serde_json::json!({"turn":1,"choices":[{"title":"main"}]});
+    s.message(1, "Question", "Which branch?".into(), vec![], None);
+    s.messages.last_mut().unwrap().ask = serde_json::from_value(old).unwrap();
+    quiet(&restart(&s));
 }

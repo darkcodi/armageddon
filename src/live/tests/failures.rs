@@ -226,14 +226,17 @@ fn the_turns_of_a_review_have_no_row_in_the_chat_of_the_sorting_hat() {
 /// The working agent of a chat is the dots just above the composer, with Stop beside them.
 #[test]
 fn a_working_lead_is_dots_above_the_composer_not_a_row() {
-    for size in SIZES {
+    // From its first tool call on, the status of a turn is what it does.
+    let doing = ["Running", "Using Read", "Waiting for permission"];
+    for (size, status) in SIZES.into_iter().flat_map(|s| doing.map(|d| (s, d))) {
         let mut s = state();
         say(&mut s, 5, "You", "Is it ready?");
         let turn = start(&mut s, 5, "Lead");
+        s.tasks.last_mut().unwrap().status = status.into();
         let mut h = Harness::new(s);
         h.size = size;
         let texts = open(&mut h, Chat(5));
-        assert_eq!(texts.count("Running"), 0, "{texts:?}");
+        assert_eq!(texts.count(status), 0, "{texts:?}");
         let at = |name: &str| texts.0.iter().find(|(t, _)| t == name).map(|(_, p)| *p);
         let stop = at("Stop").unwrap_or_else(|| panic!("no Stop: {texts:?}"));
         let input = at("Message Lead…").unwrap_or_else(|| panic!("no input: {texts:?}"));

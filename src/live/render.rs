@@ -371,7 +371,7 @@ pub fn generate(only: &str) -> Result<(), Box<dyn std::error::Error>> {
                     id: preview.next + 1,
                     stream: checkout,
                     role: "Lead".into(),
-                    status: "Running".into(),
+                    status: "Using Read".into(),
                     ..Default::default()
                 });
             }

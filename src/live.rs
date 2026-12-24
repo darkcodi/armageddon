@@ -1140,7 +1140,7 @@ impl Desktop<'_> {
         let running: BTreeSet<Id> = state
             .tasks
             .iter()
-            .filter(|t| t.status == "Running" && main_agent(t))
+            .filter(|t| t.working() && main_agent(t))
             .map(|t| t.stream)
             .collect();
         let troubles: Vec<_> = state
@@ -1613,7 +1613,7 @@ fn main_agent(t: &domain::Task) -> bool {
 
 /// The turn that answers in this chat right now. Its dots stand above the composer, not in a row.
 fn answering(t: &domain::Task, stream: Id) -> bool {
-    t.stream == stream && t.review.is_none() && t.status == "Running" && main_agent(t)
+    t.stream == stream && t.review.is_none() && t.working() && main_agent(t)
 }
 
 /// How wide the group of a workstream is beside its name in the header.

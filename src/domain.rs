@@ -868,6 +868,14 @@ impl Task {
     pub fn failure(&self) -> String {
         format!("{} failed · {}", self.role, self.result)
     }
+    /// Whether an agent is at it right now. Its status is "Running" only until the first tool
+    /// call, and from then on what it last did, as in "Using Read".
+    pub fn working(&self) -> bool {
+        !matches!(
+            self.status.as_str(),
+            "Queued" | "Awaiting approval" | "Completed" | "Interrupted" | "Stopped" | "Failed"
+        )
+    }
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]

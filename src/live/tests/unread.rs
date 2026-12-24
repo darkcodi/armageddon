@@ -322,14 +322,14 @@ fn expanded_sidebar_marks_running_lead_and_shifts_left_of_waiting_dot() {
                 id: 11,
                 stream: 5,
                 role: "Lead".into(),
-                status: "Running".into(),
+                status: "Using Read".into(),
                 ..Default::default()
             },
             Task {
                 id: 12,
                 stream: 6,
                 role: "Lead".into(),
-                status: "Running".into(),
+                status: "Waiting for permission".into(),
                 ..Default::default()
             },
             Task {

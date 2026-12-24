@@ -772,7 +772,7 @@ fn approved_tool_binds_exact_request_without_editing() {
 }
 
 #[test]
-fn chat_and_permission_views_render_clean_mcp_tool_names() {
+fn agents_and_permission_views_render_clean_mcp_tool_names() {
     let mut s = state();
     s.tasks.push(domain::Task {
         id: 11,
@@ -797,6 +797,7 @@ fn chat_and_permission_views_render_clean_mcp_tool_names() {
         ..Default::default()
     });
     let mut h = Harness::new(s);
+    h.live.go(Agents(5));
     let collapsed = h.frame(vec![]);
     assert!(
         collapsed.iter().any(|(t, _)| t == "Using propose_action"),

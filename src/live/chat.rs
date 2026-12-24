@@ -885,7 +885,7 @@ impl Desktop<'_> {
             }
         }
         let at = pos2(x + 15., y + 20.);
-        if task.status == "Running" {
+        if task.working() {
             thinking_dots(a.ui, &p, at, 5., 1.6, 2.4, t.muted);
         } else {
             icon(

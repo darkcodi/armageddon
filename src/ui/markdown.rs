@@ -4,20 +4,23 @@
 //! and raw provider payloads deliberately stay on plain/verbatim rendering so
 //! nothing being approved or audited can be hidden or altered by formatting.
 use super::*;
+use std::ops::Range;
+use url::Url;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Style {
+struct Style<'a> {
     bold: bool,
     italic: bool,
     code: bool,
     strike: bool,
-    link: bool,
+    /// The web address that it opens.
+    link: Option<&'a str>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct Span {
+struct Span<'a> {
     text: String,
-    style: Style,
+    style: Style<'a>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -139,11 +142,11 @@ fn render_inline(
 ) -> f32 {
     let p = ink.painter();
     let spans = parse_inline(text);
-    let job = build_job(p, t, &spans, w, size, c, force_bold);
-    block(ink, x, y, p.layout_job(job), c)
+    lay_out(p, t, &spans, w, size, c, force_bold).paint(ink, pos2(x, y), c)
 }
 
-fn build_job(
+/// Lays spans out in order, each with its own look and what it links to.
+fn lay_out(
     p: &Painter,
     t: &Theme,
     spans: &[Span],
@@ -151,68 +154,55 @@ fn build_job(
     size: f32,
     color: Color32,
     force_bold: bool,
-) -> text::LayoutJob {
+) -> Prose {
     let line_height = Some(size * 1.52);
     let mut job = text::LayoutJob {
         wrap: text::TextWrapping::wrap_at_width(width),
         ..Default::default()
     };
+    let mut links: Vec<(Range<usize>, Url)> = Vec::new();
+    let mut chars = 0;
     for span in spans {
         if span.text.is_empty() {
             continue;
         }
         let format = text_format(t, span.style, size, color, line_height, force_bold);
-        let start = text::ByteIndex(job.text.len());
-        job.text.push_str(&span.text);
-        let end = text::ByteIndex(job.text.len());
-        job.sections
-            .push(text::LayoutSection::new(start..end, format));
+        let mut part = text::LayoutJob::single_section(span.text.clone(), format);
+        part.wrap.max_width = width;
+        characters::order(p, &mut part);
+        let (offset, start) = (job.text.len(), chars);
+        chars += part.text.chars().count();
+        job.text.push_str(&part.text);
+        for mut section in part.sections {
+            section.byte_range.start.0 += offset;
+            section.byte_range.end.0 += offset;
+            job.sections.push(section);
+        }
+        if let Some(url) = span.style.link.and_then(links::web) {
+            match links.last_mut() {
+                // One link, with code or bold words in it.
+                Some((range, last)) if range.end == start && *last == url => range.end = chars,
+                _ => links.push((start..chars, url)),
+            }
+        }
     }
-    if job.sections.len() == 1 {
-        characters::order(p, &mut job);
-    } else if job.sections.len() > 1 {
-        order_multi_section(p, &mut job);
-    }
-    job
+    Prose::new(p.layout_job(job), links, t.orange)
 }
 
-/// Preserves each section's formatting while ordering any RTL content.
-fn order_multi_section(p: &Painter, job: &mut text::LayoutJob) {
-    if !job.text.chars().any(characters::is_right_to_left) {
-        return;
+/// Text as it was written, in which only web addresses become links.
+pub fn linked(p: &Painter, t: &Theme, s: &str, width: f32, size: f32, c: Color32) -> Prose {
+    let mut spans = Vec::new();
+    let (mut rest, mut before) = (s, None);
+    while !rest.is_empty() {
+        let (style, len) = match links::address(rest).filter(|_| is_word_boundary(before)) {
+            Some(url) => (link_to(url), url.len()),
+            None => (Style::default(), plain_len(rest, &[])),
+        };
+        let (part, after) = rest.split_at_checked(len).unwrap_or((rest, ""));
+        push_span(&mut spans, part, style);
+        (rest, before) = (after, part.chars().next_back());
     }
-    let sections = std::mem::take(&mut job.sections);
-    let text = std::mem::take(&mut job.text);
-    for section in sections {
-        let piece = text
-            .get(section.byte_range.start.0..section.byte_range.end.0)
-            .unwrap_or_default();
-        if !piece.chars().any(characters::is_right_to_left) {
-            let start = text::ByteIndex(job.text.len());
-            job.text.push_str(piece);
-            let end = text::ByteIndex(job.text.len());
-            job.sections
-                .push(text::LayoutSection::new(start..end, section.format));
-            continue;
-        }
-        let mut sub = text::LayoutJob::simple(
-            piece.to_owned(),
-            section.format.font_id.clone(),
-            section.format.color,
-            job.wrap.max_width,
-        );
-        if let Some(first) = sub.sections.first_mut() {
-            first.format = section.format;
-        }
-        characters::order(p, &mut sub);
-        let offset = job.text.len();
-        job.text.push_str(&sub.text);
-        for mut s in sub.sections {
-            s.byte_range.start.0 += offset;
-            s.byte_range.end.0 += offset;
-            job.sections.push(s);
-        }
-    }
+    lay_out(p, t, &spans, width, size, c, false)
 }
 
 fn text_format(
@@ -223,27 +213,30 @@ fn text_format(
     line_height: Option<f32>,
     force_bold: bool,
 ) -> text::TextFormat {
+    let link = style.link.is_some();
+    let underline = if link {
+        Stroke::new(1., t.orange)
+    } else {
+        Stroke::NONE
+    };
     if style.code {
         return text::TextFormat {
             font_id: FontId::new((size * 0.88).max(12.), FontFamily::Monospace),
-            color: t.text,
+            color: if link { t.orange } else { t.text },
             background: t.hover,
+            underline,
             line_height,
             ..Default::default()
         };
     }
     let bold = force_bold || style.bold;
     let family = if bold { "B" } else { "R" };
-    let fg = if style.link { t.orange } else { color };
+    let fg = if link { t.orange } else { color };
     text::TextFormat {
         font_id: font(size, family),
         color: fg,
         italics: style.italic,
-        underline: if style.link {
-            Stroke::new(1., fg)
-        } else {
-            Stroke::NONE
-        },
+        underline,
         strikethrough: if style.strike {
             Stroke::new(1., fg)
         } else {
@@ -362,13 +355,12 @@ fn render_table(
         for idx in 0..cols {
             let cell = cells.get(idx).map(String::as_str).unwrap_or_default();
             let spans = parse_inline(cell);
-            let job = build_job(p, t, &spans, inner_w, cell_size, fg, bold);
-            let g = p.layout_job(job);
+            let g = lay_out(p, t, &spans, inner_w, cell_size, fg, bold);
             row_h = row_h.max(g.size().y);
             galleys.push(g);
         }
         for (idx, g) in galleys.into_iter().enumerate() {
-            ink.galley(pos2(x + idx as f32 * col_w + pad_x, top + pad_y), g, fg);
+            g.paint(ink, pos2(x + idx as f32 * col_w + pad_x, top + pad_y), fg);
         }
         top + row_h + pad_y * 2.
     };
@@ -621,13 +613,28 @@ fn split_table_row(line: &str) -> Vec<String> {
 // Inline parser
 // ---------------------------------------------------------------------------
 
-fn parse_inline(input: &str) -> Vec<Span> {
+fn parse_inline(input: &str) -> Vec<Span<'_>> {
     let mut out = Vec::new();
     parse_inline_into(input, Style::default(), &mut out);
     out
 }
 
-fn push_span(out: &mut Vec<Span>, text: &str, style: Style) {
+fn link_to(url: &str) -> Style<'_> {
+    Style {
+        link: Some(url),
+        ..Default::default()
+    }
+}
+
+/// How much of a text passes until something in it may need another look.
+fn plain_len(s: &str, special: &[char]) -> usize {
+    s.char_indices()
+        .skip(1)
+        .find(|(i, c)| special.contains(c) || *c == 'h' && s.get(*i..).is_some_and(links::starts))
+        .map_or(s.len(), |(i, _)| i)
+}
+
+fn push_span<'a>(out: &mut Vec<Span<'a>>, text: &str, style: Style<'a>) {
     if text.is_empty() {
         return;
     }
@@ -643,7 +650,7 @@ fn push_span(out: &mut Vec<Span>, text: &str, style: Style) {
     }
 }
 
-fn parse_inline_into(input: &str, style: Style, out: &mut Vec<Span>) {
+fn parse_inline_into<'a>(input: &'a str, style: Style<'a>, out: &mut Vec<Span<'a>>) {
     let mut rest = input;
     let mut prev_char: Option<char> = None;
     while !rest.is_empty() {
@@ -679,21 +686,41 @@ fn parse_inline_into(input: &str, style: Style, out: &mut Vec<Span>) {
             continue;
         }
 
-        // Links: [label](url)
+        // Links: [label](url). What a browser doesn't open is only a label.
         if rest.starts_with('[')
             && let Some((label_text, url, after)) = parse_link(rest)
         {
+            let to = links::web(url);
             let mut link_style = style;
-            link_style.link = true;
+            link_style.link = style.link.or(to.as_ref().map(|_| url));
             parse_inline_into(label_text, link_style, out);
-            if !url.is_empty() && url != label_text && is_web_url(url) {
-                push_span(out, " (", style);
-                push_span(out, url, style);
-                push_span(out, ")", style);
+            if to.is_some_and(|to| links::misleads(&plain_text(label_text), &to)) {
+                push_span(out, &format!(" ({url})"), style);
             }
             rest = after;
             prev_char = Some(')');
             continue;
+        }
+
+        // Addresses by themselves: https://… or <https://…>
+        if is_word_boundary(prev_char) {
+            let inner = rest.strip_prefix('<');
+            if let Some(url) = links::address(inner.unwrap_or(rest)) {
+                let after = inner.unwrap_or(rest).get(url.len()..).unwrap_or_default();
+                let after = match inner {
+                    Some(_) => after.strip_prefix('>'),
+                    None => Some(after),
+                };
+                if let Some(after) = after {
+                    let mut link_style = style;
+                    // In a label, it leads where the label does.
+                    link_style.link = style.link.or(Some(url));
+                    push_span(out, url, link_style);
+                    rest = after;
+                    prev_char = url.chars().next_back();
+                    continue;
+                }
+            }
         }
 
         // Strikethrough: ~~text~~
@@ -773,16 +800,7 @@ fn parse_inline_into(input: &str, style: Style, out: &mut Vec<Span>) {
         }
 
         // Consume one character and advance to the next potential delimiter.
-        let Some(c) = rest.chars().next() else {
-            break;
-        };
-        let mut advance = c.len_utf8();
-        let tail = rest.get(advance..).unwrap_or_default();
-        if let Some(next_special) = tail.find(['\\', '`', '[', '~', '*', '_']) {
-            advance += next_special;
-        } else {
-            advance = rest.len();
-        }
+        let advance = plain_len(rest, &['\\', '`', '[', '<', '~', '*', '_']);
         let chunk = rest.get(..advance).unwrap_or_default();
         push_span(out, chunk, style);
         prev_char = chunk.chars().next_back();
@@ -814,10 +832,6 @@ fn is_escapable(c: char) -> bool {
 
 fn is_word_boundary(c: Option<char>) -> bool {
     c.is_none_or(|ch| !ch.is_alphanumeric())
-}
-
-fn is_web_url(url: &str) -> bool {
-    url.starts_with("http://") || url.starts_with("https://")
 }
 
 fn find_closing_ticks(s: &str, ticks: usize) -> Option<(&str, &str)> {
@@ -895,7 +909,15 @@ fn parse_link(s: &str) -> Option<(&str, &str, &str)> {
         }
     }
     let close_paren = close_paren?;
-    let url = after_paren.get(..close_paren)?.trim();
+    let target = after_paren.get(..close_paren)?.trim();
+    // [label](<url>) and [label](url "title")
+    let url = match target.strip_prefix('<').and_then(|t| t.split_once('>')) {
+        Some((url, _)) => url,
+        None => match target.split_once(char::is_whitespace) {
+            Some((url, title)) if title.trim_start().starts_with(['"', '\'', '(']) => url,
+            _ => target,
+        },
+    };
     let after = after_paren.get(close_paren + 1..)?;
     Some((label, url, after))
 }
@@ -1003,14 +1025,51 @@ mod tests {
     }
 
     #[test]
-    fn parses_links_and_keeps_web_urls_visible() {
-        let spans = parse_inline("See [MR !12](https://gitlab.example/12)");
-        let texts: Vec<&str> = spans.iter().map(|s| s.text.as_str()).collect();
+    fn parses_links_and_addresses() {
+        let to = "https://gitlab.test/a_b_c/_d_/12";
+        for (text, parts) in [
+            (format!("See [MR !12]({to})."), vec!["See ", "MR !12", "."]),
+            (format!("[MR !12]({to} \"Fix\")"), vec!["MR !12"]),
+            (format!("[MR !12](<{to}>)"), vec!["MR !12"]),
+            (format!("[{to}]({to})"), vec![to]),
+            (format!("See {to}, *now*"), vec!["See ", to, ", ", "now"]),
+            (format!("(<{to}>)"), vec!["(", to, ")"]),
+            (format!("**{to}**"), vec![to]),
+            (format!("**MR: {to}**"), vec!["MR: ", to]),
+        ] {
+            let spans = parse_inline(&text);
+            let texts: Vec<_> = spans.iter().map(|s| s.text.as_str()).collect();
+            assert_eq!(texts, parts, "{text}");
+            let links: Vec<_> = spans.iter().filter_map(|s| s.style.link).collect();
+            assert_eq!(links, [to], "{text}");
+        }
+    }
+
+    #[test]
+    fn only_web_addresses_become_links() {
+        for text in [
+            "[retry.rs](src/checkout/retry.rs)",
+            "[run](javascript:alert(1))",
+            "[open](file:///etc/passwd)",
+            "`https://a.test/x`",
+            "xhttps://a.test/x",
+            "a < b and <b>",
+        ] {
+            let spans = parse_inline(text);
+            assert!(spans.iter().all(|s| s.style.link.is_none()), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_label_that_names_another_site_shows_where_it_leads() {
         assert_eq!(
-            texts,
-            vec!["See ", "MR !12", " (https://gitlab.example/12)"]
+            plain_text("[https://bank.test](https://evil.test/x)"),
+            "https://bank.test (https://evil.test/x)"
         );
-        assert!(spans[1].style.link);
+        assert_eq!(
+            plain_text("[**bank.test/login**](https://evil.test/x)"),
+            "bank.test/login (https://evil.test/x)"
+        );
     }
 
     #[test]

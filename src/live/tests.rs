@@ -11,6 +11,7 @@ pub(crate) mod failures;
 mod first_run;
 mod groups;
 mod imports;
+mod links;
 mod markdown;
 mod names;
 pub(crate) mod notices;

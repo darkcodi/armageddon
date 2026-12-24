@@ -136,6 +136,7 @@ pub fn generate(only: &str) -> Result<(), Box<dyn std::error::Error>> {
             ("question", Chat(sdk)),
             ("questions-approval", Chat(checkout)),
             ("sdk-release", Chat(sdk)),
+            ("links", Chat(sdk)),
             ("proposals", Queue),
             ("linked-events", Events(Some(checkout))),
             ("reference", Attach(checkout)),
@@ -329,6 +330,31 @@ pub fn generate(only: &str) -> Result<(), Box<dyn std::error::Error>> {
                 ];
                 let text = "Priya asks whether 2.4 still ships today. Should I **reply in the thread** now or wait for the fix to land?";
                 asked(&mut preview, sdk, &[(text, &choices)]);
+            }
+            if name == "links" {
+                let to = "https://gitlab.com/acme/sdk/-/merge_requests";
+                let said = [
+                    ("You", format!("Is {to}/118 what fixes the retries?")),
+                    (
+                        "Lead",
+                        format!(
+                            "Yes. [!118]({to}/118) opens a connection for each attempt, and [`retry.rs`]({to}/118/diffs) has the change.\n\n- Pipeline: {to}/118/pipelines?ref=release_2_4&status=success&source=merge_request_event\n- Docs: [https://docs.acme.dev/retries]({to}/121)"
+                        ),
+                    ),
+                ];
+                for (author, text) in said {
+                    preview.next += 1;
+                    preview.messages.push(domain::Message {
+                        id: preview.next,
+                        stream: sdk,
+                        at: domain::now(),
+                        author: author.into(),
+                        text,
+                        events: vec![],
+                        proposal: None,
+                        ask: None,
+                    });
+                }
             }
             if name == "questions-approval" {
                 let branches = ["main", "release/2.4", "release/2.3"].map(|name| (name, ""));

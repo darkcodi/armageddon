@@ -128,14 +128,14 @@ impl Desktop<'_> {
                 let mut job = text::LayoutJob::simple_singleline(line, font(15., "R"), t.text);
                 job.wrap = text::TextWrapping::truncate_at_width(w * 0.84);
                 let g = if self.v.shape.talk {
-                    paragraph(p, &text, w * 0.84, 15., t.text)
+                    linked(p, t, &text, w * 0.84, 15., t.text)
                 } else {
-                    p.layout_job(job)
+                    p.layout_job(job).into()
                 };
                 let size = g.size() + vec2(28., 14.);
                 let r = rect(a.end() - 36. - size.x, y, size.x, size.y);
                 p.rect_filled(r, RADIUS_LG, t.side);
-                ink.galley(r.min + vec2(14., 7.), g, t.text);
+                g.paint(ink, r.min + vec2(14., 7.), t.text);
                 y = r.bottom() + 10.;
             } else {
                 sorting_hat(p, pos2(a.x + 12., y + 11.), 1.6, t.dark);

@@ -70,7 +70,7 @@ impl Desktop<'_> {
         } else if d.drafts.is_empty() {
             if let Some(said) = d.talk.last().filter(|r| !r.mine) {
                 let text = visible(&p, &said.text, false);
-                b.y = markdown(&p, t, b.x, b.y, b.w, &text, 15., t.ink) + 8.;
+                b.y = markdown(&*b.ui, t, b.x, b.y, b.w, &text, 15., t.ink) + 8.;
             }
             say(b, &looked(self.s, d), t.muted);
             left_out(b, d, false);

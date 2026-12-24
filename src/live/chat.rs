@@ -560,7 +560,7 @@ impl Desktop<'_> {
             icon(&p, Icon::Arrow, pos2(a.end() - 8., y + 18.), 16., t.subtle);
             a.y += 36.;
         } else if m.author == "You" {
-            let g = paragraph(&p, &m.text, w * 0.84, 16., t.text);
+            let g = linked(&p, t, &m.text, w * 0.84, 16., t.text);
             let r = rect(
                 a.end() - g.size().x - 34.,
                 y,
@@ -568,7 +568,7 @@ impl Desktop<'_> {
                 g.size().y + 20.,
             );
             p.rect_filled(r, RADIUS_XL, t.side);
-            selectable(a.ui, r.min + vec2(17., 10.), g, t.text);
+            g.paint(&*a.ui, r.min + vec2(17., 10.), t.text);
             a.y = r.bottom() + 5.;
             self.evidence(a, &m.events);
         } else {
@@ -618,7 +618,11 @@ impl Desktop<'_> {
             a.y = if matches!(m.author.as_str(), "Hat" | "Lead" | "Question" | "Subagent") {
                 markdown(&*a.ui, t, x + 45., y + 37., w - 45., text, 16., t.text)
             } else {
-                para(&*a.ui, x + 45., y + 37., w - 45., text, 16., t.text)
+                linked(&p, t, text, w - 45., 16., t.text).paint(
+                    &*a.ui,
+                    pos2(x + 45., y + 37.),
+                    t.text,
+                )
             };
             self.evidence(a, &m.events);
         }
@@ -1018,7 +1022,11 @@ impl Desktop<'_> {
         if !task.result.is_empty() && (open || !done) {
             self.reasons.insert(task.id, a.y + 18.);
             a.y = if task.status == "Failed" {
-                para(&*a.ui, x + 41., a.y + 7., w - 51., &task.result, 15., t.ink)
+                linked(&p, t, &task.result, w - 51., 15., t.ink).paint(
+                    &*a.ui,
+                    pos2(x + 41., a.y + 7.),
+                    t.ink,
+                )
             } else {
                 markdown(
                     &*a.ui,

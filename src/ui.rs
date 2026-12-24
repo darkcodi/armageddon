@@ -3,9 +3,11 @@ use eframe::egui::*;
 use std::sync::Arc;
 
 mod characters;
+mod links;
 mod markdown;
 pub use characters::{separate, system_fonts, visible};
-pub use markdown::{markdown, plain_text};
+pub use links::Prose;
+pub use markdown::{linked, markdown, plain_text};
 
 pub fn setup(ctx: &Context) {
     let mut f = FontDefinitions::default();

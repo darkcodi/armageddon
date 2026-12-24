@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use armageddon_bridge::sdk::{
-    Acted, Answered, Bridge, CheckOutcome, Configured, Ctx, Describe, Level, Options, Scanned,
-    Settings,
+    Acted, Answered, Bridge, CheckOutcome, Configured, Ctx, Describe, Level, Options, Past,
+    Scanned, Settings,
 };
 use armageddon_proto::actions::ActionRequest;
 use armageddon_proto::check::CheckRequest;
@@ -17,9 +17,11 @@ use armageddon_proto::hello::{Account, Scope};
 use armageddon_proto::requests::RequestCall;
 use armageddon_proto::{ErrorCode, OpaqueId, ScopeId, Window};
 use serde_json::json;
+use tokio::sync::watch;
 
 use crate::claude::{self, Call, Claude, Missing, Ran, Reply, one_line};
 use crate::events::EVENT_KINDS;
+use crate::scan::ScanResult;
 use crate::settings::{self, Config, Read};
 use crate::slack::{self, Profile};
 use crate::{actions, requests, scan};
@@ -34,6 +36,9 @@ pub const CHANNEL_PREFIX: &str = "channel:";
 const RETRY_CONFIGURE: Duration = Duration::from_secs(60);
 /// After a problem the person fixes outside the bridge.
 const RETRY_SETUP: Duration = Duration::from_secs(600);
+/// A past window. A search page has 20 messages and each run takes seconds, so a week of busy
+/// direct messages takes a minute or two, and a quiet week one run.
+const HISTORY_STEP: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// The runs' working folder, inside the bridge's own. It stays empty.
 const WORKDIR: &str = "claude";
 /// The bridge's mod, written there at each configure.
@@ -57,6 +62,17 @@ pub struct Session {
     pub config: Config,
     /// The workspace's base URL, for links. Only a search's permalinks show it.
     pub workspace: Mutex<Option<String>>,
+    /// How many live scans are at work.
+    live: watch::Sender<usize>,
+}
+
+/// A live scan at work, until it is dropped.
+pub(crate) struct Live<'a>(&'a watch::Sender<usize>);
+
+impl Drop for Live<'_> {
+    fn drop(&mut self) {
+        self.0.send_modify(|live| *live = live.saturating_sub(1));
+    }
 }
 
 impl Session {
@@ -67,7 +83,20 @@ impl Session {
             channels,
             config,
             workspace: Mutex::new(None),
+            live: watch::Sender::new(0),
         }
+    }
+
+    pub(crate) fn begin_live(&self) -> Live<'_> {
+        self.live.send_modify(|live| *live += 1);
+        Live(&self.live)
+    }
+
+    /// Lets the live scans at work end first, for at most `most`.
+    pub(crate) async fn give_way(&self, most: Duration) {
+        let mut live = self.live.subscribe();
+        // It doesn't matter whether they have ended: an import can't wait forever.
+        let _ = tokio::time::timeout(most, live.wait_for(|live| *live == 0)).await;
     }
 
     pub fn workspace(&self) -> Option<String> {
@@ -194,6 +223,7 @@ impl Bridge for SlackBridge {
     fn options(&self) -> Options {
         Options {
             max_concurrent_scans: 3,
+            history_step: HISTORY_STEP,
             ..Options::default()
         }
     }
@@ -353,24 +383,18 @@ impl Bridge for SlackBridge {
             return Scanned::failed(ErrorCode::Unavailable, "the bridge is not configured");
         };
         let result = scan::scan(&session, scope.id.as_str(), window).await;
-        for missed in &result.missed {
-            ctx.log(Level::Warn, format!("scan {}: {missed}", scope.id));
-        }
-        ctx.log(
-            Level::Debug,
-            format!("scan {}: {} events", scope.id, result.found.events.len()),
-        );
-        if let Some(url) = &result.workspace {
-            session.learn_workspace(url);
-        }
-        if result
-            .stopped
-            .as_ref()
-            .is_some_and(claude::Error::needs_setup)
-        {
-            ctx.reconfigure();
-        }
+        learn(&session, "scan", scope, &result, ctx);
         result.into_scanned()
+    }
+
+    async fn history(&self, scope: &Scope, window: Window, ctx: &Ctx) -> Past {
+        let Some(session) = self.session() else {
+            return Scanned::failed(ErrorCode::Unavailable, "the bridge is not configured").into();
+        };
+        let limits = scan::Limits::default();
+        let result = scan::history(&session, scope.id.as_str(), window, ctx.now(), limits).await;
+        learn(&session, "history", scope, &result.read, ctx);
+        result.into_past()
     }
 
     fn check_payload(&self, action: &ActionRequest) -> Vec<Problem> {
@@ -423,6 +447,27 @@ impl Bridge for SlackBridge {
             ctx.reconfigure();
         }
         checking.outcome
+    }
+}
+
+/// Logs what a scan missed, and keeps what it shows about the workspace and the setup.
+fn learn(session: &Session, what: &str, scope: &Scope, result: &ScanResult, ctx: &Ctx) {
+    for missed in &result.missed {
+        ctx.log(Level::Warn, format!("{what} {}: {missed}", scope.id));
+    }
+    ctx.log(
+        Level::Debug,
+        format!("{what} {}: {} events", scope.id, result.found.events.len()),
+    );
+    if let Some(url) = &result.workspace {
+        session.learn_workspace(url);
+    }
+    if result
+        .stopped
+        .as_ref()
+        .is_some_and(claude::Error::needs_setup)
+    {
+        ctx.reconfigure();
     }
 }
 

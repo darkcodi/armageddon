@@ -8,11 +8,11 @@ use tokio::sync::{mpsc, oneshot};
 use super::asks::RunAsk;
 use super::store::HostSessionId;
 use crate::mcp::catalogue::{
-    AskUser, BridgeRequest, EventsGet, EventsSearch, MergeWorkstreamProposals, PinSet,
-    ProposeAction, ProposeAddFolder, ProposeArchiveWorkstream, ProposeGitPush, ProposeGuideline,
-    ProposePromise, ProposeRouting, ProposeSubagent, ProposeUnlinkEvents, SpawnSubagent,
-    UpdateWorkstreamProposal, WithdrawProposal, WithdrawWorkstreamProposal, WorkstreamGet,
-    WorkstreamNote,
+    AskUser, BridgeRequest, EventsGet, EventsSearch, FindRelated, FindRelatedEvents,
+    MergeWorkstreamProposals, PinSet, ProposeAction, ProposeAddFolder, ProposeArchiveWorkstream,
+    ProposeGitPush, ProposeGuideline, ProposePromise, ProposeRouting, ProposeSubagent,
+    ProposeUnlinkEvents, ReviewEdit, ReviewGet, SpawnSubagent, UpdateWorkstreamProposal,
+    WithdrawProposal, WithdrawWorkstreamProposal, WorkstreamGet, WorkstreamNote,
 };
 use crate::mcp::host::ToolResult;
 use crate::mcp::{CallKey, Data, Done, RunRecord, RunRef, ToolError, ToolHost};
@@ -227,6 +227,44 @@ pub trait DaemonTools: Send + Sync {
         Box::pin(async move {
             Err(ToolError::Refused(Data::from(serde_json::json!(
                 "merge_workstream_proposals is not supported by this host."
+            ))))
+        })
+    }
+    fn find_related_events(
+        &self,
+        _run: &HostRun,
+        _key: CallKey,
+        _a: FindRelatedEvents,
+    ) -> BoxFuture<'_, ToolResult<Done>> {
+        Box::pin(async move {
+            Err(ToolError::Refused(Data::from(serde_json::json!(
+                "find_related_events is not supported by this host."
+            ))))
+        })
+    }
+    fn find_related(&self, _run: &HostRun, _a: FindRelated) -> BoxFuture<'_, ToolResult<Data>> {
+        Box::pin(async move {
+            Err(ToolError::Refused(Data::from(serde_json::json!(
+                "find_related is not supported by this host."
+            ))))
+        })
+    }
+    fn review_get(&self, _run: &HostRun, _a: ReviewGet) -> BoxFuture<'_, ToolResult<Data>> {
+        Box::pin(async move {
+            Err(ToolError::Refused(Data::from(serde_json::json!(
+                "review_get is not supported by this host."
+            ))))
+        })
+    }
+    fn review_edit(
+        &self,
+        _run: &HostRun,
+        _key: CallKey,
+        _a: ReviewEdit,
+    ) -> BoxFuture<'_, ToolResult<Done>> {
+        Box::pin(async move {
+            Err(ToolError::Refused(Data::from(serde_json::json!(
+                "review_edit is not supported by this host."
             ))))
         })
     }
@@ -516,6 +554,36 @@ impl ToolHost for HostTools {
     ) -> BoxFuture<'_, ToolResult<Done>> {
         let run = self.get(run);
         Box::pin(async move { self.daemon.merge_workstream_proposals(&run?, key, a).await })
+    }
+
+    fn find_related_events(
+        &self,
+        run: &RunRef,
+        key: CallKey,
+        a: FindRelatedEvents,
+    ) -> BoxFuture<'_, ToolResult<Done>> {
+        let run = self.get(run);
+        Box::pin(async move { self.daemon.find_related_events(&run?, key, a).await })
+    }
+
+    fn find_related(&self, run: &RunRef, a: FindRelated) -> BoxFuture<'_, ToolResult<Data>> {
+        let run = self.get(run);
+        Box::pin(async move { self.daemon.find_related(&run?, a).await })
+    }
+
+    fn review_get(&self, run: &RunRef, a: ReviewGet) -> BoxFuture<'_, ToolResult<Data>> {
+        let run = self.get(run);
+        Box::pin(async move { self.daemon.review_get(&run?, a).await })
+    }
+
+    fn review_edit(
+        &self,
+        run: &RunRef,
+        key: CallKey,
+        a: ReviewEdit,
+    ) -> BoxFuture<'_, ToolResult<Done>> {
+        let run = self.get(run);
+        Box::pin(async move { self.daemon.review_edit(&run?, key, a).await })
     }
 
     fn dropped(&self, run: &RunRef, tool: McpTool, key: Option<CallKey>) {

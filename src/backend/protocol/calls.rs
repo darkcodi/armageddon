@@ -3,6 +3,7 @@
 //! an existing key, never replays an interrupted write.
 use super::*;
 use crate::event;
+use crate::history::Trouble;
 use armageddon_agents::prompt::mask_tokens;
 use armageddon_bridge::client::{
     CallError, PreparedAction, PreparedRequest, RequestDelivery, TokioPacer,
@@ -12,16 +13,24 @@ use p::{ErrorCode as Code, Outcome};
 fn key(prefix: &str) -> String {
     format!("{prefix}_{:.26}", uuid::Uuid::new_v4().simple().to_string())
 }
-fn deadline() -> Result<p::Timestamp, String> {
-    jiff::Timestamp::from_second(now() + 120)
+/// The name of a new request.
+pub(in crate::backend) fn request_id() -> Result<p::RequestId, String> {
+    let id = p::RequestId::try_from(key("req").as_str());
+    id.map_err(|_| "Invalid request".into())
+}
+fn time(at: Time) -> Result<p::Timestamp, String> {
+    jiff::Timestamp::from_second(at)
         .map(Into::into)
         .map_err(|_| "Invalid clock".into())
 }
+fn deadline() -> Result<p::Timestamp, String> {
+    time(now() + 120)
+}
 fn request(kind: &str, params: Value) -> Result<p::RequestCall, String> {
-    let call: p::RequestCall = serde_json::from_value(
-        json!({"request_id":key("req"),"deadline":deadline()?,"kind":kind,"params":params}),
-    )
-    .map_err(|_| "Invalid request")?;
+    call(json!({"request_id":key("req"),"deadline":deadline()?,"kind":kind,"params":params}))
+}
+fn call(call: Value) -> Result<p::RequestCall, String> {
+    let call: p::RequestCall = serde_json::from_value(call).map_err(|_| "Invalid request")?;
     if let Some(Err(e)) = call.standard_params() {
         return Err(format!("Invalid request parameters. {}", wrong(&e)));
     }
@@ -102,16 +111,19 @@ fn detail(e: &CallError) -> Option<&p::ErrorDetail> {
         _ => None,
     }
 }
-// With these answers nothing was done (SPEC §9.4, §17.2), so they are an outcome as well.
-fn rejected(key: &p::IdempotencyKey, e: &CallError) -> Option<Outcome> {
-    let refused = match e {
+// Whether nothing was done for sure (SPEC §9.3, §9.4, §17.2).
+fn refused(e: &CallError) -> bool {
+    match e {
         CallError::Unauthorized(_) => true,
         CallError::Status { status, .. } => {
             matches!(status, 400..=499) && !matches!(status, 408 | 429)
         }
         _ => false,
-    };
-    if !refused {
+    }
+}
+// A refusal is an outcome as well.
+fn rejected(key: &p::IdempotencyKey, e: &CallError) -> Option<Outcome> {
+    if !refused(e) {
         return None;
     }
     let none = || {
@@ -139,6 +151,79 @@ pub(super) async fn read(
         RequestDelivery::Final(outcome) => Ok(Some(Outcome::Request(*outcome))),
         RequestDelivery::Refused(e) | RequestDelivery::Failed(e) => {
             Err(reason(detail(&e), LOOKUP_FAILED))
+        }
+    }
+}
+/// Why an import didn't get a window, as the bridge says it.
+pub(in crate::backend) fn trouble(e: Option<&p::ErrorDetail>) -> Trouble {
+    let code = e.map_or(Code::Internal, |e| e.code.clone());
+    let wrong = matches!(
+        code,
+        Code::InvalidParams | Code::InvalidField | Code::UnknownKind | Code::NotFound
+    );
+    Trouble {
+        why: reason(e, "The bridge couldn't read this."),
+        hopeless: e.and_then(|e| e.retryable).map_or(wrong, |again| !again),
+        code,
+    }
+}
+impl Manager {
+    /// Gives a bridge the window that it is asked for, once for each time that it says hello. The
+    /// same request again never makes it start over (SPEC §9.6), so nothing is lost with a
+    /// restart of either side.
+    pub(in crate::backend) fn ask_history(&mut self, c: &Connection) -> Result<(), String> {
+        let Some(asked) = c.history.asked.as_ref().filter(|asked| !asked.answered) else {
+            return Ok(());
+        };
+        if self.asked.get(&c.id) == Some(&asked.request) {
+            return Ok(());
+        }
+        let (Ok(client), Ok(h)) = (self.client(c), live(c)) else {
+            return Ok(());
+        };
+        let window = json!({"from":time(asked.window.from)?,"to":time(asked.window.to)?});
+        let params = json!({"scope":asked.scope,"window":window});
+        let decl = h
+            .request_kinds
+            .iter()
+            .find(|d| d.kind.as_str() == "history");
+        validate(
+            decl.ok_or("Unsupported read")?.params_schema.as_ref(),
+            &params,
+        )?;
+        let deadline = time(asked.until - crate::history::GRACE)?;
+        let call = call(json!({
+            "request_id":asked.request,"deadline":deadline,"kind":"history","params":params
+        }))?;
+        let req = PreparedRequest::new(&call).map_err(|_| "Invalid request")?;
+        let id = call.request_id;
+        self.asked.insert(c.id, id.clone());
+        self.schedule(c.id, async move {
+            let sent = client
+                .send_request(&req, Duration::from_secs(60), &TokioPacer::start())
+                .await;
+            let answer = match sent.delivery {
+                RequestDelivery::Accepted => Ok(None),
+                RequestDelivery::Final(outcome) => Ok(Some(outcome)),
+                RequestDelivery::Refused(e) | RequestDelivery::Failed(e) => {
+                    let none =
+                        || p::ErrorDetail::new(Code::Unavailable, "The bridge didn't answer.");
+                    Err(Box::new(detail(&e).cloned().unwrap_or_else(none)))
+                }
+            };
+            Push::Imported(id, answer)
+        });
+        Ok(())
+    }
+
+    /// Tells a bridge that nobody waits for a request any more. Nothing depends on this call: the
+    /// bridge also stops at the request's deadline, and an answer that still comes is stored.
+    pub(in crate::backend) fn cancel_request(&self, c: &Connection, request: p::RequestId) {
+        if let Ok(client) = self.client(c) {
+            self.schedule(c.id, async move {
+                let _ = client.cancel_request(&request).await;
+                Push::Reply(0, Ok(None))
+            });
         }
     }
 }
@@ -478,6 +563,7 @@ impl Engine {
             self.change(|_| Err("Bridge offline or changed. Reopen settings.".into()));
             return;
         };
+        let (mut edited, mut open) = (false, None);
         if self.change(|s| {
             let c = s.connection(id).ok_or("Connection removed")?;
             let saved = c
@@ -489,25 +575,33 @@ impl Engine {
                 providers::validate_edit(source, saved, &put)?;
             }
             let moves = moves(c, saved, &put);
+            let anew = |place: &&String| {
+                let source = c.builtin().filter(|_| !moves);
+                source.is_none_or(|source| providers::reads_anew(source, place, saved, &put))
+            };
+            let places = c.watches.keys().chain(c.history.scopes.keys());
+            let places = places.filter(anew).cloned().collect();
             s.invalidate(id);
             let (c, mut w) = connection(s, id)?;
             w.settings = None;
-            w.edited = true;
+            edited = std::mem::replace(&mut w.edited, true);
             c.policies.clear();
             c.status = "Saving settings…".into();
             c.revision += 1;
             c.wire = Some(w);
+            open = c.forget(&places, now());
             if moves {
                 c.moved = c.revision;
                 s.settle_failed(id);
             }
             Ok(())
         }) {
+            if let Some((c, request)) = self.state.connection(id).zip(open) {
+                self.protocol.cancel_request(c, request);
+            }
             self.protocol.schedule(id, async move {
-                let res = client.put_settings(&put).await.map_err(|_| {
-                    "Bridge refused the settings. Review the fields and retry.".into()
-                });
-                Push::Configured(rev + 1, res)
+                let saved = client.put_settings(&put).await;
+                Push::Configured(rev + 1, saved.map_err(|e| edited || !refused(&e)))
             });
         }
     }
@@ -726,12 +820,12 @@ pub(super) fn remember(s: &mut State, id: Id, asked: &[(String, String)]) {
 
 /// What the agent gets for its lookup: the newest events, oldest first, or the result. An agent
 /// takes what it reads for everything there is, so the answer says when something is missing.
-/// Returns the events that are in it too.
+/// Returns the events that are in it too, and whether anything is left out or shortened.
 fn answer<'a>(
     kind: &Value,
     r: &p::RequestOutcome,
     mut events: Vec<&'a Event>,
-) -> (String, Vec<&'a Event>) {
+) -> (String, Vec<&'a Event>, bool) {
     const LIMIT: usize = 240 * 1024;
     let found = events.len();
     let lost = (r.events as usize).saturating_sub(found);
@@ -786,7 +880,7 @@ fn answer<'a>(
         let note: Vec<_> = note.map(|(_, text)| *text).collect();
         answer.insert("note".into(), json!(note.join(" ")));
     }
-    (Value::Object(answer).to_string(), events)
+    (Value::Object(answer).to_string(), events, full || lost > 0)
 }
 
 /// What the result of a lookup says about the item that it is for. A look counts also when it
@@ -827,6 +921,11 @@ pub(super) fn outcome(s: &mut State, id: Id, out: Outcome) -> Result<(), Code> {
         return Ok(());
     }
     if let Outcome::Request(r) = &out
+        && s.import_ended(id, r)
+    {
+        return Ok(());
+    }
+    if let Outcome::Request(r) = &out
         && let Some(result) = review::outcome(s, id, r)
     {
         return result;
@@ -848,6 +947,8 @@ pub(super) fn outcome(s: &mut State, id: Id, out: Outcome) -> Result<(), Code> {
         return Err(Code::Conflict);
     }
     let mut told = vec![];
+    // The events of an answer, and whether something had to be left out.
+    let mut brought_now = (vec![], false);
     let reply = match &out {
         Outcome::Action(a) => match a.status {
             p::ActionStatus::Succeeded => Ok(format!("Confirmed · {}", json!(a.receipt))),
@@ -881,7 +982,10 @@ pub(super) fn outcome(s: &mut State, id: Id, out: Outcome) -> Result<(), Code> {
                     e.connection == id
                         && (brought.contains(&e.id) || e.data.target["v1"]["request_id"] == key)
                 });
-                let (text, events) = answer(kind, r, events.collect());
+                let events: Vec<_> = events.collect();
+                brought_now.0 = events.iter().map(|e| e.id).collect();
+                let (text, events, cut) = answer(kind, r, events);
+                brought_now.1 = cut;
                 told = told::listed(&events);
                 if (kind == "object" || kind == "change.diff")
                     && let Some(result) = &r.result
@@ -916,6 +1020,9 @@ pub(super) fn outcome(s: &mut State, id: Id, out: Outcome) -> Result<(), Code> {
     // A late confirmation also corrects "Verified not sent", which can be tried again.
     if row.status == Status::Unknown || row.failed_send() && reply.is_ok() {
         row.status = Status::Sending
+    }
+    if reply.is_ok() {
+        s.lookup_brought(pid, &brought_now.0, brought_now.1);
     }
     s.dispatched(pid, reply);
     s.learned(&told);

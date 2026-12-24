@@ -8,7 +8,8 @@ fn event(title: &str, v1: Value) -> Event {
             scope: "reviews".into(),
             target: json!({"v1":v1}),
             ..Default::default()
-        },
+        }
+        .into(),
         ..Default::default()
     }
 }

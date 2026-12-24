@@ -1,6 +1,6 @@
 //! The Splunk REST API, as far as the bridge uses it.
 
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use armageddon_proto::{Secret, Timestamp};
@@ -40,6 +40,9 @@ pub enum Error {
     Status { status: u16, path: String },
     #[error("Splunk can't be reached: {0}")]
     Network(String),
+    /// It was reached, but took too long. A search over less time can be faster.
+    #[error("Splunk didn't answer within {} seconds", .0.as_secs())]
+    Timeout(Duration),
     #[error("Splunk's answer for {path} can't be read: {why}")]
     Decode { path: String, why: String },
 }
@@ -167,11 +170,14 @@ struct Messages {
     messages: Vec<Message>,
 }
 
+#[derive(Clone)]
 pub struct Splunk {
     http: reqwest::Client,
     api: Url,
     token: Secret,
-    budget: Budget,
+    budget: Arc<Budget>,
+    /// Its calls wait until the budget has enough left for the others.
+    patient: bool,
 }
 
 impl Splunk {
@@ -191,8 +197,17 @@ impl Splunk {
             http,
             api,
             token,
-            budget: Budget::new(budget_per_min),
+            budget: Arc::new(Budget::new(budget_per_min)),
+            patient: false,
         })
+    }
+
+    /// The same Splunk and the same budget, for work that takes only what the live scans leave.
+    pub fn patient(&self) -> Self {
+        Self {
+            patient: true,
+            ..self.clone()
+        }
     }
 
     pub async fn current_user(&self) -> Result<User, Error> {
@@ -296,11 +311,12 @@ impl Splunk {
                 .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
                 .body(encode(form));
         }
-        self.budget.take().await;
-        let response = request
-            .send()
-            .await
-            .map_err(|e| Error::Network(chain(&e.without_url())))?;
+        if self.patient {
+            self.budget.take_spare().await;
+        } else {
+            self.budget.take().await;
+        }
+        let response = request.send().await.map_err(|e| unanswered(e, timeout))?;
         let status = response.status();
         if status == StatusCode::UNAUTHORIZED {
             return Err(Error::Unauthorized);
@@ -310,10 +326,7 @@ impl Splunk {
                 retry_after: retry_after(response.headers()),
             });
         }
-        let body = response
-            .bytes()
-            .await
-            .map_err(|e| Error::Network(chain(&e.without_url())))?;
+        let body = response.bytes().await.map_err(|e| unanswered(e, timeout))?;
         if status == StatusCode::BAD_REQUEST {
             // Splunk says why it can't run a search, e.g. that the SPL doesn't parse.
             let said = serde_json::from_slice::<Messages>(&body).unwrap_or_default();
@@ -425,6 +438,27 @@ impl Budget {
             tokio::time::sleep(wait).await;
         }
     }
+
+    /// A slot, if half a burst stays for others after it. Else how long that takes, if nobody
+    /// else comes.
+    fn reserve_spare_at(&self, elapsed: Duration) -> Result<(), Duration> {
+        let mut next = self.next.lock().unwrap_or_else(PoisonError::into_inner);
+        let slot = (*next).max(elapsed);
+        let wait = slot.saturating_sub(elapsed.saturating_add(self.burst_allowance / 2));
+        if wait.is_zero() {
+            *next = slot.saturating_add(self.interval);
+            return Ok(());
+        }
+        Err(wait.max(Duration::from_millis(1)))
+    }
+
+    async fn take_spare(&self) {
+        while let Err(wait) =
+            self.reserve_spare_at(Instant::now().saturating_duration_since(self.epoch))
+        {
+            tokio::time::sleep(wait).await;
+        }
+    }
 }
 
 fn retry_after(headers: &HeaderMap) -> Option<Duration> {
@@ -436,6 +470,14 @@ fn retry_after(headers: &HeaderMap) -> Option<Duration> {
         .parse()
         .ok()?;
     Some(Duration::from_secs(seconds))
+}
+
+fn unanswered(error: reqwest::Error, timeout: Duration) -> Error {
+    if error.is_timeout() && !error.is_connect() {
+        Error::Timeout(timeout)
+    } else {
+        Error::Network(chain(&error.without_url()))
+    }
 }
 
 /// reqwest's own message is vague: the cause is in its sources.
@@ -460,6 +502,23 @@ mod tests {
         assert_eq!(command("Search index=app"), "Search index=app");
         assert_eq!(command("searchable"), "search searchable");
         assert_eq!(command("| tstats count"), "| tstats count");
+    }
+
+    #[tokio::test]
+    async fn a_splunk_that_takes_too_long_is_not_out_of_reach() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let ask = async |url: &str| {
+            let url = Url::parse(url).unwrap();
+            let splunk = Splunk::new(&url, Secret::new("token"), 600).unwrap();
+            let short = Duration::from_millis(50);
+            let answer = splunk.send::<Results>(Method::POST, "jobs", &[], None, short);
+            answer.await.unwrap_err()
+        };
+        // It takes the call, and says nothing.
+        assert!(matches!(ask(&url).await, Error::Timeout(_)));
+        drop(listener);
+        assert!(matches!(ask(&url).await, Error::Network(_)));
     }
 
     #[test]
@@ -517,6 +576,32 @@ mod tests {
         assert_eq!(slow.reserve_at(Duration::ZERO), Duration::ZERO);
         assert_eq!(slow.reserve_at(Duration::ZERO), Duration::from_secs(60));
         assert_eq!(slow.reserve_at(Duration::ZERO), Duration::from_secs(120));
+    }
+
+    #[test]
+    fn patient_work_leaves_half_a_burst_for_the_live_scans() {
+        // 2 a second, in bursts of 20.
+        let budget = Budget::new(120);
+        let spare = (0..100).take_while(|_| budget.reserve_spare_at(Duration::ZERO).is_ok());
+        assert_eq!(spare.count(), 10);
+        let wait = budget.reserve_spare_at(Duration::ZERO).unwrap_err();
+        assert_eq!(wait, Duration::from_millis(250));
+        // A live scan has the rest at once, and patient work waits until it is there again.
+        for i in 0..10 {
+            assert_eq!(
+                budget.reserve_at(Duration::ZERO),
+                Duration::ZERO,
+                "live {i}"
+            );
+        }
+        let later = Duration::from_secs(5);
+        assert!(budget.reserve_spare_at(later).is_err());
+        assert_eq!(budget.reserve_spare_at(later * 2), Ok(()));
+        // The smallest budget has no half to leave.
+        let slow = Budget::new(1);
+        assert_eq!(slow.reserve_spare_at(Duration::ZERO), Ok(()));
+        let wait = slow.reserve_spare_at(Duration::ZERO).unwrap_err();
+        assert_eq!(wait, Duration::from_secs(60));
     }
 
     #[tokio::test]

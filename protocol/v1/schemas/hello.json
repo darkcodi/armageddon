@@ -141,6 +141,15 @@
     },
     "HelloLimits": {
       "properties": {
+        "history_seconds": {
+          "description": "The longest window that one `history` request takes, in seconds; a day when absent.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "max_in_flight": {
           "description": "How many daemon calls the bridge accepts at once; 4 when absent.",
           "format": "uint32",

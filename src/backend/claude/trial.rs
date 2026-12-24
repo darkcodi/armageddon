@@ -15,10 +15,11 @@ pub(in crate::backend) async fn turn(
     let spec = agent::SessionSpec {
         disabled: vec![],
         ask_reads: false,
-        kind: if task.role == "Lead" {
-            agent::AgentKind::Lead
-        } else {
-            agent::AgentKind::Subagent
+        kind: match task.role.as_str() {
+            "Lead" => agent::AgentKind::Lead,
+            "Hat" => agent::AgentKind::Hat,
+            "Discover" => agent::AgentKind::Discovery,
+            _ => agent::AgentKind::Subagent,
         },
         capability: agent::SubagentCapability::ReadOnly,
         id: agent::SessionId::parse(&uuid::Uuid::new_v4().to_string()).unwrap(),

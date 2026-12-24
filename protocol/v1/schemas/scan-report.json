@@ -189,7 +189,7 @@
           "type": "null"
         }
       ],
-      "description": "Set when the scan answered a `scan` request (SPEC §13.4)."
+      "description": "Set when the scan answered a `scan` or `history` request (SPEC §13.4)."
     },
     "run_id": {
       "anyOf": [

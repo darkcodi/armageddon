@@ -4,6 +4,7 @@ mod doctor;
 mod hook;
 mod host;
 mod mcp;
+mod ready;
 mod session;
 mod tools;
 #[cfg(test)]
@@ -11,7 +12,8 @@ pub(super) mod trial;
 use super::*;
 use armageddon_agents as agent;
 use clap::Parser;
-pub(super) use host::{proposal_id, reference};
+pub(super) use host::{proposal_id, reference, service};
+pub(super) use ready::check as ready;
 use serde_json::{Value, json};
 pub(super) use session::run;
 use tokio::sync::oneshot;

@@ -71,6 +71,7 @@ impl Limits {
         Self::new(Limit::new(8))
             .with(AgentKind::Categorizer, Limit::new(1))
             .with(AgentKind::Hat, Limit::new(1))
+            .with(AgentKind::Discovery, Limit::new(2))
             .with(AgentKind::Lead, Limit::new(6))
             .with(AgentKind::Subagent, Limit::new(4))
     }

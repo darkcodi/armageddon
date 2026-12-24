@@ -4,6 +4,7 @@ use crate::domain::{
     self, Change, Command, Condition, Connection, GuidelineScope, Id, ModelSettings, Policy,
     Proposal, Settings, Source, State, Status, Waiting,
 };
+use crate::setup::Step;
 use crate::ui::Theme;
 use crate::ui::*;
 use eframe::egui::*;
@@ -13,11 +14,15 @@ use std::time::Duration;
 mod bridge;
 mod chat;
 mod comment;
+mod date;
+mod discover;
 mod events;
 mod layout;
 pub(crate) mod render;
 mod review;
 mod settings;
+mod setup;
+mod shape;
 mod slack;
 pub(crate) mod start;
 
@@ -48,6 +53,10 @@ enum Screen {
     Events(Option<Id>),
     Queue,
     Review(Id),
+    /// The options for a search for the person's work.
+    Discover,
+    /// The shared review of what a search has found.
+    Drafts(Id),
     Bridges,
     Bridge(Id),
     Tools,
@@ -154,6 +163,15 @@ pub struct Live {
     from: Option<Id>,
     /// What a bulk command was sent for, and the notice before it. Clears the selection once done.
     bulk: Option<(Vec<(Id, u64)>, String)>,
+    discover: discover::Choices,
+    /// The page that a search for the person's work was opened from.
+    before: Screen,
+    /// The open field for a search on the page of a workstream's events.
+    finding: Option<discover::Finding>,
+    shape: shape::Shaping,
+    wizard: setup::Wizard,
+    /// The review that was closed from here last.
+    left: Option<Id>,
 }
 
 struct Desktop<'a> {
@@ -212,6 +230,12 @@ impl Live {
             anchor: None,
             from: None,
             bulk: None,
+            discover: Default::default(),
+            before: Queue,
+            finding: None,
+            shape: Default::default(),
+            wizard: Default::default(),
+            left: None,
         }
     }
 
@@ -243,9 +267,14 @@ impl Live {
         if next == New {
             self.before_new = self.screen;
         }
+        let search = |screen| matches!(screen, Discover | Drafts(_));
+        if search(next) && !search(self.screen) && self.screen.section().is_none() {
+            self.before = self.screen;
+        }
+        self.discover.asked = false;
+        self.finding = None;
         if matches!(self.screen, Bridge(_)) {
-            zeroize::Zeroize::zeroize(&mut *self.bridge.secret);
-            self.bridge.secrets.clear();
+            self.bridge.forget_secrets();
         }
         self.screen = next;
         self.requested_diffs.clear();
@@ -291,6 +320,8 @@ impl Live {
         });
         self.sync_settings(&s.settings);
         self.sync_bulk(s);
+        self.sync_finding(s);
+        self.sync_setup(s);
         let Some(pending) = self.pending.take() else {
             return;
         };
@@ -389,6 +420,10 @@ impl Desktop<'_> {
         let side = self.v.side_width(w);
         let p = &ui.painter().clone();
         p.rect_filled(area, 0, t.bg);
+        if self.s.setup.step != Step::Closed {
+            self.wizard(ui, &t);
+            return;
+        }
         self.sidebar(ui, &t, side, h);
         let screen = self.v.screen;
         self.header(ui, &t, side, w);
@@ -423,6 +458,15 @@ impl Desktop<'_> {
                 (self.send)(Command::ClearNotice);
             }
             top += height;
+        }
+        if let Drafts(id) = screen {
+            let page = rect(side + 1., top, w - side - 1., (h - top).max(1.));
+            self.drafts_page(ui, &t, page, id);
+            self.side_edge(ui, &t, side, w, h);
+            if self.v.screen != screen {
+                ui.ctx().request_repaint();
+            }
+            return;
         }
         let wide = matches!(screen, Events(_) | Wake(_, _));
         let width = if wide {
@@ -515,6 +559,9 @@ impl Desktop<'_> {
                     Wake(id, msg) => self.events(a, Some(id), Some(msg)),
                     Queue => self.queue(a),
                     Review(id) => self.review(a, id),
+                    Discover => self.discover(a),
+                    // It scrolls only its list, so it is drawn above.
+                    Drafts(_) => {}
                     Bridges => self.bridges(a),
                     Bridge(id) => self.bridge(a, id),
                     Tools => self.tools(a),
@@ -627,13 +674,15 @@ impl Desktop<'_> {
 
     fn header(&mut self, ui: &mut Ui, t: &Theme, side: f32, w: f32) {
         let screen = self.v.screen;
-        let stream = screen.thread();
+        let stream = self.stream_of(screen);
+        let search = matches!(screen, Discover | Drafts(_)) && stream.is_none();
         let title = match screen {
             Home => "Workspace",
             New => "New workstream",
             Archive => "Archived workstreams",
             Queue | Review(_) => "Proposals",
             Events(None) => "Events",
+            _ if search => "Discover my work",
             _ if stream == Some(0) => "The Sorting Hat",
             _ if stream.is_some() => stream
                 .and_then(|id| self.s.stream(id))
@@ -641,7 +690,11 @@ impl Desktop<'_> {
             _ => "Settings",
         };
         let mut x = side + 30.;
-        if let Some(id) = stream
+        let back = match stream {
+            Some(id) => Some(Chat(id)),
+            None => search.then_some(self.v.before),
+        };
+        if let Some(back) = back
             && !matches!(screen, Chat(_))
         {
             if t.button(
@@ -651,7 +704,7 @@ impl Desktop<'_> {
                 Some(Icon::Back),
                 ButtonStyle::Ghost,
             ) {
-                self.v.go(Chat(id));
+                self.v.go(back);
             }
             x += 29.;
         }
@@ -738,6 +791,16 @@ impl Desktop<'_> {
         if let Events(stream) = screen {
             end = self.bridge_filter(ui, t, end, stream);
         }
+        // One that is open has a row of its own on the page.
+        if screen == Queue && !self.s.connections.is_empty() && self.open_work().is_none() {
+            let name = "Discover my work";
+            let width = measure(ui.painter(), name, 14., "M") + 32.;
+            let r = rect(end - width, 16., width, BTN_MD);
+            if t.button(ui, r, name, None, ButtonStyle::Ghost) {
+                self.discover_work();
+            }
+            end = r.left();
+        }
         let p = ui.painter();
         fit(p, x, 34., title, end - x - 10., 19., "B", t.text);
     }
@@ -784,6 +847,7 @@ impl Desktop<'_> {
             self.v.small = !self.v.small;
         }
         let screen = self.v.screen;
+        let thread = self.stream_of(screen);
         let state = self.s;
         let waiting = state.waiting();
         let count = waiting.len();
@@ -812,7 +876,7 @@ impl Desktop<'_> {
                 "Proposals",
                 Some(Icon::Queue),
                 92.,
-                matches!(screen, Queue | Review(_)),
+                matches!(screen, Queue | Review(_) | Discover | Drafts(_)) && thread.is_none(),
             ),
             (
                 Events(None),
@@ -821,13 +885,7 @@ impl Desktop<'_> {
                 133.,
                 screen == Events(None),
             ),
-            (
-                Chat(0),
-                "The Sorting Hat",
-                None,
-                174.,
-                screen.thread() == Some(0),
-            ),
+            (Chat(0), "The Sorting Hat", None, 174., thread == Some(0)),
         ] {
             let hat_waiting = next == Chat(0) && waiting.iter().any(|item| item.stream() == 0);
             let hat_running = next == Chat(0) && running.contains(&0);
@@ -966,7 +1024,7 @@ impl Desktop<'_> {
                     NavRow {
                         name: &stream.name,
                         glyph: None,
-                        selected: screen.thread() == Some(id),
+                        selected: thread == Some(id),
                         stream: Some(id),
                         running: stream_running,
                         waiting: stream_waiting,
@@ -1131,6 +1189,14 @@ impl Desktop<'_> {
             self.v.go(Bridges);
         }
         a.y += 65.;
+        if !self.s.connections.is_empty() {
+            let name = "Discover my work";
+            let left = mid - measure(a.ui.painter(), name, 14., "M") / 2.;
+            if t.ghost_button(a.ui, left, a.y - 5., BTN_MD, name, None) {
+                self.discover_work();
+            }
+            a.y += 50.;
+        }
     }
 
     fn create(&mut self, a: &mut Page) {

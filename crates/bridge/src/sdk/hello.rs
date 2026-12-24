@@ -28,7 +28,7 @@ enum Sent {
 
 /// Configures the bridge when asked, then says hello until one is accepted.
 pub(crate) async fn announcer<B: Bridge>(shared: Arc<Shared>, bridge: Arc<B>) {
-    let ctx = Ctx(shared.clone());
+    let ctx = Ctx::new(shared.clone());
     let mut trigger = shared.trigger.subscribe();
     let mut done = Trigger::default();
     let mut owe_hello = false;

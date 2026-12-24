@@ -91,6 +91,7 @@ pub(super) fn seed(s: &mut State, at: Time) {
             "Complete"
         }
         .into();
+        c.signed_in(at);
         s.connections.push(c);
     };
     add(

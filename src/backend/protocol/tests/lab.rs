@@ -7,14 +7,28 @@ pub(super) const SHA: &str = "a41c9e2f0b6d4c1e9a7f3b5d2c8e6a4f1b0d9c7e";
 
 /// Does with a tool call what Claude Code does: the hook, then the allow rules or a permission
 /// question, then the tool server. The test's `turn` decides what the agent calls.
-const CLAUDE: &str = r##"#!/usr/bin/env python3
-import json, os, pathlib, shlex, subprocess, sys, traceback
+pub(super) const CLAUDE: &str = r##"#!/usr/bin/env python3
+import json, os, pathlib, shlex, subprocess, sys, time, traceback
 home, args = pathlib.Path.home(), sys.argv
-if "--input-format" not in args: sys.exit(3)
 def arg(name): return args[args.index(name) + 1]
 def send(**row): print(json.dumps(row), flush=True)
 def note(key, value):
     with open(home / "notes", "a") as f: f.write(json.dumps([key, value]) + "\n")
+def slow(role):
+    note("began", role)
+    while (home / ("slow-" + role)).exists() and not (home / "go").exists(): time.sleep(0.02)
+    note("ended", role)
+if "--input-format" not in args:
+    # The sorter. It finds no place for anything, unless `sort.py` does. Most tests do without it.
+    if not (home / "sorts").exists(): sys.exit(3)
+    if "--version" in args: sys.exit(print("2.1.354 (Claude Code)"))
+    data = json.loads(sys.stdin.read())
+    ids = [e["id"] for e in data["events"]]
+    note("sorted", dict(ids=ids, rules=[g["text"] for g in data["guidelines"]]))
+    slow("Sort")
+    rows = [dict(event=i, links=[], reason="No match", proposal_key="", propose="") for i in ids]
+    if (home / "sort.py").exists(): exec((home / "sort.py").read_text())
+    sys.exit(send(type="result", subtype="success", is_error=False, structured_output=dict(text="", routing=rows)))
 sid = arg("--resume" if "--resume" in args else "--session-id")
 message = json.loads(sys.stdin.readline())["message"]["content"]
 if message == "/compact":
@@ -51,7 +65,7 @@ rpc("initialize", protocolVersion="2025-06-18", capabilities={}, clientInfo=dict
 tools = {t["name"]: t for t in rpc("tools/list")["result"]["tools"]}
 send(type="system", subtype="init", session_id=sid, model="stand-in")
 
-def call(name, **input):
+def call(name, /, **input):
     rule = "mcp__armageddon__" + name
     why = refused(rule, input)
     if why: return "refused: " + why
@@ -144,6 +158,10 @@ pub(super) struct World {
     mrs: BTreeMap<u64, Value>,
     notes: BTreeMap<u64, Vec<Value>>,
     pipelines: BTreeMap<u64, Value>,
+    /// The only one that it lets in. Without it, any is good.
+    pub token: Option<String>,
+    /// Refuses each call whose path and query have this in them, with this status.
+    pub refuses: Option<(String, u16)>,
     pub reads: Vec<String>,
     pub posts: Vec<(String, Value)>,
 }
@@ -190,6 +208,20 @@ impl World {
             mr["updated_at"] = json!(ago(seconds));
         }
     }
+    pub fn describe(&mut self, iid: u64, text: &str, opened: i64) {
+        let mr = self.mrs.get_mut(&iid).unwrap();
+        mr["description"] = json!(text);
+        mr["created_at"] = json!(ago(opened));
+    }
+    pub fn merge(&mut self, iid: u64, seconds: i64) {
+        let mr = self.mrs.get_mut(&iid).unwrap();
+        mr["state"] = json!("merged");
+        mr["merge_user"] = person(42);
+        mr["merged_at"] = json!(ago(seconds));
+        if mr["updated_at"].as_str() < mr["merged_at"].as_str() {
+            mr["updated_at"] = mr["merged_at"].clone();
+        }
+    }
     pub fn commit(&mut self, iid: u64, sha: &str) {
         self.mrs.get_mut(&iid).unwrap()["sha"] = json!(sha);
     }
@@ -217,6 +249,11 @@ impl World {
             };
         }
         self.reads.push(format!("{path}?{query}"));
+        if let Some((part, status)) = &self.refuses
+            && self.reads.last().unwrap().contains(part)
+        {
+            return (*status, json!({}));
+        }
         let word = |key: &str| {
             url::form_urlencoded::parse(query.as_bytes())
                 .find(|(k, _)| k == key)
@@ -227,6 +264,16 @@ impl World {
         }
         if path.ends_with("merge_requests") {
             let words = word("search").unwrap_or_default();
+            let bound = |key: &str| word(key).map(|at| at.to_uppercase());
+            let (after, before) = (bound("updated_after"), bound("created_before"));
+            let state = word("state");
+            let time = |m: &Value, key: &str| -> jiff::Timestamp {
+                m[key].as_str().unwrap().parse().unwrap()
+            };
+            let at = |bound: &Option<String>| -> Option<jiff::Timestamp> {
+                bound.as_ref().map(|at| at.parse().unwrap())
+            };
+            let (after, before) = (at(&after), at(&before));
             let rows: Vec<_> = self
                 .mrs
                 .values()
@@ -235,7 +282,15 @@ impl World {
                     (word("author_id").is_none() || m["author"]["id"] == 42)
                         && (word("reviewer_id").is_none()
                             || m["reviewers"].as_array().unwrap().contains(&person(42)))
-                        && title.contains(&words)
+                        && (title.contains(&words)
+                            || m["description"]
+                                .as_str()
+                                .unwrap()
+                                .to_lowercase()
+                                .contains(&words))
+                        && after.is_none_or(|at| time(m, "updated_at") >= at)
+                        && before.is_none_or(|at| time(m, "created_at") <= at)
+                        && state.as_ref().is_none_or(|state| m["state"] == *state)
                 })
                 .collect();
             return (200, json!(rows));
@@ -285,25 +340,37 @@ impl World {
         };
         found.map_or((404, json!({})), |v| (200, v))
     }
-    async fn serve(world: Arc<Mutex<Self>>) -> String {
-        use axum::http::{Method, StatusCode, Uri};
-        let app = axum::Router::new().fallback(move |method: Method, uri: Uri, body: String| {
-            let world = world.clone();
-            async move {
-                let query = uri.query().unwrap_or_default();
-                let (code, answer) =
-                    world
-                        .lock()
-                        .unwrap()
-                        .answer(method.as_str(), uri.path(), query, &body);
-                (StatusCode::from_u16(code).unwrap(), answer.to_string())
+    pub async fn serve(world: Arc<Mutex<Self>>) -> String {
+        serve(move |method, path, query, login, body| {
+            let mut world = world.lock().unwrap();
+            let token = world.token.as_ref();
+            if token.is_some_and(|token| login != format!("Bearer {token}")) {
+                return (401, json!({"message":"401 Unauthorized"}));
             }
-        });
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        url
+            world.answer(method, path, query, body)
+        })
+        .await
     }
+}
+/// A made-up service on a port of its own: from the method, path, query, login and body to the
+/// status and the answer.
+pub(super) async fn serve(
+    answer: impl Fn(&str, &str, &str, &str, &str) -> (u16, Value) + Clone + Send + Sync + 'static,
+) -> String {
+    use axum::http::{HeaderMap, Method, StatusCode, Uri};
+    let app = axum::Router::new().fallback(
+        move |method: Method, uri: Uri, headers: HeaderMap, body: String| {
+            let login = headers.get("authorization").and_then(|v| v.to_str().ok());
+            let query = uri.query().unwrap_or_default();
+            let login = login.unwrap_or_default();
+            let (code, answer) = answer(method.as_str(), uri.path(), query, login, &body);
+            async move { (StatusCode::from_u16(code).unwrap(), answer.to_string()) }
+        },
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    url
 }
 
 pub(super) type Seen = Arc<Mutex<Vec<(&'static str, Value)>>>;
@@ -442,6 +509,20 @@ impl Lab {
                 .all(|k| s.events.iter().any(|e| *k == json!(e.data.key)))
         });
     }
+    /// Events that a bridge finds while the app does something else. None of them is handled yet.
+    pub fn flood(&mut self, connection: Id, mut events: Vec<Value>) {
+        let scopes = &self.app.state.connection(connection).unwrap().scopes;
+        for e in &mut events {
+            e["scope"] = json!(scopes[0]);
+        }
+        let ctx = self.bridges[&connection].ctx().clone();
+        self.rt.spawn(async move {
+            for e in events {
+                let e = serde_json::from_value(e).unwrap();
+                ctx.push_events(vec![e]).await.unwrap();
+            }
+        });
+    }
     pub fn restart(&mut self) {
         reopen(&mut self.app, self.dir.path());
     }
@@ -458,6 +539,12 @@ impl Lab {
             if let Ok(m) = self.rx.recv_timeout(Duration::from_millis(20)) {
                 self.app.handle(m);
             }
+        }
+    }
+    /// Handles what comes in for a moment, whatever it is.
+    pub fn turn(&mut self) {
+        if let Ok(m) = self.rx.recv_timeout(Duration::from_millis(20)) {
+            self.app.handle(m);
         }
     }
     /// Handles what comes in without starting any work.

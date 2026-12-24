@@ -30,7 +30,7 @@ pub struct ScanReport {
     /// One line for the user.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
-    /// Set when the scan answered a `scan` request (SPEC §13.4).
+    /// Set when the scan answered a `scan` or `history` request (SPEC §13.4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<RequestId>,
 }

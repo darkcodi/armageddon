@@ -1050,6 +1050,64 @@ impl crate::mcp::ToolHost for FakeHost {
         })
     }
 
+    fn find_related_events(
+        &self,
+        _run: &crate::mcp::RunRef,
+        key: crate::mcp::CallKey,
+        a: crate::mcp::catalogue::FindRelatedEvents,
+    ) -> BoxFuture<'_, crate::mcp::host::ToolResult<crate::mcp::Done>> {
+        Box::pin(async move {
+            let v = serde_json::to_value(&a).unwrap_or(Value::Null);
+            self.arrive(McpTool::FindRelatedEvents, v).await;
+            let (id, repeated) = self.keyed(McpTool::FindRelatedEvents, key);
+            Self::done(
+                crate::mcp::DoneWords::SearchStarted,
+                serde_json::json!({"review": id, "repeated": repeated}),
+            )
+        })
+    }
+
+    fn find_related(
+        &self,
+        _run: &crate::mcp::RunRef,
+        a: crate::mcp::catalogue::FindRelated,
+    ) -> BoxFuture<'_, crate::mcp::host::ToolResult<crate::mcp::Data>> {
+        Box::pin(async move {
+            let v = serde_json::to_value(&a).unwrap_or(Value::Null);
+            self.arrive(McpTool::FindRelated, v.clone()).await;
+            self.read(&v)
+        })
+    }
+
+    fn review_get(
+        &self,
+        _run: &crate::mcp::RunRef,
+        a: crate::mcp::catalogue::ReviewGet,
+    ) -> BoxFuture<'_, crate::mcp::host::ToolResult<crate::mcp::Data>> {
+        Box::pin(async move {
+            let v = serde_json::to_value(&a).unwrap_or(Value::Null);
+            self.arrive(McpTool::ReviewGet, v.clone()).await;
+            self.read(&v)
+        })
+    }
+
+    fn review_edit(
+        &self,
+        _run: &crate::mcp::RunRef,
+        key: crate::mcp::CallKey,
+        a: crate::mcp::catalogue::ReviewEdit,
+    ) -> BoxFuture<'_, crate::mcp::host::ToolResult<crate::mcp::Done>> {
+        Box::pin(async move {
+            let v = serde_json::to_value(&a).unwrap_or(Value::Null);
+            self.arrive(McpTool::ReviewEdit, v).await;
+            let (id, repeated) = self.keyed(McpTool::ReviewEdit, key);
+            Self::done(
+                crate::mcp::DoneWords::ReviewEdited,
+                serde_json::json!({"edit": id, "repeated": repeated}),
+            )
+        })
+    }
+
     fn ask_user(
         &self,
         _run: &crate::mcp::RunRef,

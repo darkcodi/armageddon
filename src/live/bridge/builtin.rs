@@ -11,6 +11,7 @@ pub(super) struct Query {
     limits: [String; 4],
 }
 
+const INTERVAL: &str = "Scan interval  ·  1 to 60 minutes";
 const LIMITS: [&str; 4] = ["max_lines", "min_count", "max_count", "bucket_minutes"];
 
 impl Query {
@@ -81,7 +82,37 @@ fn compact(a: &mut Page, title: &str, value: &mut String, hint: &str) {
     a.y += 60.;
 }
 
+/// Whether this is a connection from an earlier version, which gets a process of its own.
+fn reconnects(saved: Option<&Connection>, demo: bool) -> bool {
+    !demo && saved.is_some_and(|c| c.wire.is_none())
+}
+
 impl BridgeEdit {
+    /// How far back to import and how often to scan, next to each other on the connection form.
+    fn look_back(&mut self, a: &mut Page, host: Host) {
+        let (x, y, w) = (a.x, a.y, a.w);
+        a.w = (w - 22.) / 2.;
+        let name = "Import history";
+        label(a.ui.painter(), x, y + 10., name, 15., "M", a.t.text);
+        let r = rect(x, y + 31., a.w, 46.);
+        let choices = &Lookback::CHOICES;
+        if let Some(back) = date::period(a.ui, a.t, r, name, Some(self.history), choices, None) {
+            self.history = back;
+        }
+        a.x += a.w + 22.;
+        a.field(INTERVAL, &mut self.interval, "5", 46.);
+        (a.x, a.y, a.w) = (x, y + 86., w);
+        a.note(match host {
+            Host::Settings | Host::Setup { first: false } => {
+                "Past events are searchable. Only new activity goes to the Sorting Hat automatically."
+            }
+            Host::Setup { first: true } => {
+                "Past events are searchable. Automatic sorting starts when you finish setup."
+            }
+        });
+        a.y += 15.;
+    }
+
     pub(super) fn load_direct(&mut self) {
         let c = &mut self.connection;
         if c.source == Source::Sentry && c.id != 0 {
@@ -324,18 +355,54 @@ impl BridgeEdit {
         );
     }
 
-    pub(super) fn edit(
+    /// The form of a built-in bridge in Settings, with its button.
+    pub(in crate::live) fn edit(
         &mut self,
         a: &mut Page,
         saved: Option<&Connection>,
         busy: bool,
         demo: bool,
     ) -> Option<Command> {
+        self.fields(a, saved, demo, Host::Settings)?;
+        if let Some(problem) = &self.problem {
+            a.note(problem);
+            a.y += 12.;
+        }
+        let reconnect = reconnects(saved, demo);
+        let button = if reconnect {
+            "Reconnect and scan"
+        } else if saved.is_some() {
+            "Save changes"
+        } else {
+            "Connect and scan"
+        };
+        if (saved.is_none() || reconnect) && !demo {
+            let (p, y) = (a.ui.painter(), a.y + BTN_MD / 2.);
+            let width = a.w - a.action_width(button, None) - 16.;
+            let text = "Actions need your approval by default.";
+            fit(p, a.x, y, text, width, 15., "R", a.t.muted);
+        }
+        let ready = !busy && self.is_complete(demo);
+        let save = a.action(button, None, primary(ready));
+        a.y += 57.;
+        save.then(|| self.command(saved, demo, Host::Settings))?
+    }
+
+    /// The fields of a built-in bridge. None while there is nothing to fill in.
+    pub(in crate::live) fn fields(
+        &mut self,
+        a: &mut Page,
+        saved: Option<&Connection>,
+        demo: bool,
+        host: Host,
+    ) -> Option<()> {
         let source = self.connection.builtin()?;
         let wire = saved.and_then(|c| c.wire.as_deref());
         let settings = wire.and_then(|w| w.settings.as_ref());
-        let reconnect = !demo && saved.is_some() && wire.is_none();
-        if let (Some(c), Some(w)) = (saved, wire) {
+        let reconnect = reconnects(saved, demo);
+        let connects = saved.is_none() || reconnect || host != Host::Settings;
+        // The setup says by itself what is wrong with a connection.
+        if let (Some(c), Some(w)) = (saved.filter(|_| host == Host::Settings), wire) {
             if !c.enabled {
                 a.note("Resume this bridge to edit its settings.");
                 return None;
@@ -347,10 +414,12 @@ impl BridgeEdit {
             if !w.online {
                 return None;
             }
-            let Some(settings) = settings else {
+            if settings.is_none() {
                 a.note("Loading settings…");
                 return None;
-            };
+            }
+        }
+        if let Some(settings) = settings {
             self.load_settings(source, settings);
         }
         if reconnect {
@@ -364,6 +433,7 @@ impl BridgeEdit {
         } else {
             reconnect && saved.is_some_and(|c| !c.credential.is_empty())
         };
+        self.stored = stored;
         if demo || reconnect {
             a.field(
                 "Connection name",
@@ -473,12 +543,11 @@ impl BridgeEdit {
                 80.,
             );
         }
-        compact(
-            a,
-            "Scan interval  ·  1 to 60 minutes",
-            &mut self.interval,
-            "5",
-        );
+        if connects {
+            self.look_back(a, host);
+        } else {
+            compact(a, INTERVAL, &mut self.interval, "5");
+        }
         if !demo {
             let title = if self.advanced {
                 "Hide advanced settings"
@@ -535,29 +604,30 @@ impl BridgeEdit {
                     }
                 }
             }
-            a.note(if wire.is_some() {
-                "Saving resets permissions and invalidates pending approvals for this bridge."
-            } else {
-                "Claude analyzes incoming events automatically. Reads and actions require approval by default."
-            });
-            a.y += 16.;
+            if !connects || saved.is_some_and(|c| !c.policies.is_empty()) {
+                a.note(
+                    "Saving resets permissions and invalidates pending approvals for this bridge.",
+                );
+                a.y += 16.;
+            }
         }
-        if let Some(problem) = &self.problem {
-            a.note(problem);
-            a.y += 12.;
-        }
-        let button = if reconnect {
-            "Reconnect and scan"
-        } else if saved.is_some() {
-            "Save changes"
-        } else {
-            "Connect and scan"
+        Some(())
+    }
+
+    /// What is wrong with what was typed.
+    pub(in crate::live) fn problem(&self) -> Option<&str> {
+        self.problem.as_deref()
+    }
+
+    /// Whether every field that has to be filled in is.
+    pub(in crate::live) fn is_complete(&self, demo: bool) -> bool {
+        let Some(source) = self.connection.builtin() else {
+            return false;
         };
-        let ready = !busy
-            && !self.connection.name.trim().is_empty()
+        !self.connection.name.trim().is_empty()
             && (source == Source::Slack
                 || !self.connection.address.trim().is_empty()
-                    && (demo || stored || !self.secret.trim().is_empty()))
+                    && (demo || self.stored || !self.secret.trim().is_empty()))
             && (source != Source::Jira || !self.connection.username.trim().is_empty())
             && (source != Source::Sentry
                 || self
@@ -568,17 +638,28 @@ impl BridgeEdit {
                 .interval
                 .trim()
                 .parse::<u32>()
-                .is_ok_and(|n| (1..=60).contains(&n));
-        let save = a.action(button, None, primary(ready));
-        a.y += 57.;
-        if !save {
-            return None;
-        }
+                .is_ok_and(|n| (1..=60).contains(&n))
+    }
+
+    /// What the form asks for. In the setup, a bridge that was connected before is connected
+    /// again, which keeps its ID and can reach further back. Elsewhere, its settings are saved.
+    pub(in crate::live) fn command(
+        &mut self,
+        saved: Option<&Connection>,
+        demo: bool,
+        host: Host,
+    ) -> Option<Command> {
+        let source = self.connection.builtin()?;
+        let wire = saved.and_then(|c| c.wire.as_deref());
+        let settings = wire.and_then(|w| w.settings.as_ref());
+        let reconnect = reconnects(saved, demo);
+        let connects = saved.is_none() || reconnect || host != Host::Settings;
         self.problem = None;
         if demo {
             let mut c = self.connection.clone();
             c.interval = self.interval.trim().parse().unwrap_or_default();
             c.scopes = lines(&self.scopes);
+            c.history.wanted = self.history;
             if source == Source::Sentry {
                 c.address = format!(
                     "{}/{}",
@@ -605,15 +686,16 @@ impl BridgeEdit {
                 return None;
             }
         };
-        if let Some(c) = saved.filter(|_| wire.is_some()) {
+        if let Some(c) = saved.filter(|_| !connects) {
             zeroize::Zeroize::zeroize(&mut *self.secret);
             return Some(Command::BridgeSettings(c.id, c.revision, put));
         }
         Some(Command::ConnectBuiltin {
             source,
             name: self.connection.name.trim().into(),
-            previous: saved.map(|c| (c.id, c.revision)),
+            previous: saved.filter(|_| reconnect).map(|c| (c.id, c.revision)),
             settings: put,
+            history: self.history,
         })
     }
 }

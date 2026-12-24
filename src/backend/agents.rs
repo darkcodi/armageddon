@@ -49,6 +49,9 @@ impl State {
     }
 
     pub(super) fn input(&self, t: &Task) -> AgentInput {
+        if let Some(id) = t.review {
+            return self.input_for_review(t, id);
+        }
         let offered = t
             .events
             .iter()
@@ -99,7 +102,7 @@ impl State {
                 |e: &&Event| e.links.contains(&t.stream) && e.data.target["deleted"] != true;
             let shown = events.iter().filter(alive).map(|e| e.connection);
             let mut bridges: BTreeSet<_> = shown.collect();
-            let linked = self.events.iter().rev();
+            let linked = self.newest_events().into_iter();
             let linked = linked.filter(|e| e.links.contains(&t.stream));
             for (i, e) in linked.enumerate() {
                 if events.iter().any(|other| other.id == e.id) {
@@ -263,6 +266,37 @@ impl State {
         input
     }
 
+    /// What a turn for a review gets. The chat of the Sorting Hat is none of it.
+    fn input_for_review(&self, t: &Task, id: Id) -> AgentInput {
+        let d = self.discovery(id);
+        let mut input = AgentInput {
+            sources: self.connections.clone(),
+            observed: self.next,
+            hat_session: d.and_then(|d| d.session.clone()),
+            review: d.map(|d| self.review_input(d)).unwrap_or_default(),
+            chosen: d.map(|d| d.sources.clone()).unwrap_or_default(),
+            answers: self.answers(t),
+            role: t.role.clone(),
+            prompt: t.prompt.clone() + &self.unanswered(t),
+            streams: self
+                .streams
+                .iter()
+                .filter(|w| !w.archived)
+                .cloned()
+                .collect(),
+            guidelines: self
+                .guidelines
+                .iter()
+                .filter(|g| g.scope.matches_role(&t.role))
+                .cloned()
+                .collect(),
+            settings: self.settings.clone(),
+            ..Default::default()
+        };
+        self.routing_context(&mut input);
+        input
+    }
+
     pub(super) fn complete(&mut self, id: Id, response: Result<Turn, String>) {
         let Some(i) = self
             .tasks
@@ -286,6 +320,13 @@ impl State {
                 r.status = "Completed".into();
                 r.result = reply;
             }
+            Err(error) if t.review.is_some() => {
+                r.status = "Failed".into();
+                r.result.clone_from(&error);
+                if let Some(id) = t.review {
+                    self.review_failed(id, t.id, error);
+                }
+            }
             Err(error) => {
                 r.status = "Failed".into();
                 r.result = error;
@@ -296,6 +337,7 @@ impl State {
             }
         }
         self.report_children();
+        self.settle_reviews();
     }
 
     // Wait for the whole group, including declined and failed children.
@@ -364,6 +406,9 @@ impl State {
         if t.role == "Sort" {
             self.apply_routing(t, output.routing)?;
             return Ok("Batch recorded".into());
+        }
+        if let Some(id) = t.review {
+            return self.review_answered(t, id, output);
         }
         if !output.text.is_empty() {
             self.message(t.stream, &t.role, output.text.clone(), vec![], None);
@@ -519,7 +564,8 @@ impl State {
         else {
             return;
         };
-        if !self.active(t.stream) || t.status == "Stopped" {
+        let open = |id| self.discovery(id).is_some_and(|d| d.open());
+        if !self.active(t.stream) || t.status == "Stopped" || !t.review.is_none_or(open) {
             return;
         }
         let events = p.events.clone();
@@ -534,12 +580,13 @@ impl State {
         next.label = t.label;
         next.session = t.session;
         next.recheck = t.recheck;
+        next.review = t.review;
     }
 
     /// Keeps the answer to this. Only the turn that gets it knows what it says.
     fn answered(&mut self, idx: usize, body: String) -> Option<Id> {
         let p = &self.proposals[idx];
-        self.message(p.stream, "Bridge", body, p.events.clone(), None);
+        self.message(self.thread(p), "Bridge", body, p.events.clone(), None);
         let reply = self.messages.last().map(|m| m.id);
         self.proposals[idx].answer = reply;
         reply
@@ -568,7 +615,7 @@ impl State {
         };
         let session = |t: &Task| t.session.as_ref().map(|s| s.id);
         let waiting = |o: &Task| {
-            (o.stream, &o.role, o.parent) == (t.stream, &t.role, t.parent)
+            (o.stream, &o.role, o.parent, o.review) == (t.stream, &t.role, t.parent, t.review)
                 && (t.role == "Lead" || session(t).is_some() && session(o) == session(t))
                 && o.status == "Queued"
                 && o.bridge_reply.is_some()
@@ -590,8 +637,8 @@ impl State {
     fn answers(&self, t: &Task) -> Vec<Answer> {
         let answer = |id: Id| {
             let mut messages = self.messages.iter();
-            let m =
-                messages.find(|m| m.stream == t.stream && m.id == id && m.author == "Bridge")?;
+            let thread = t.review.unwrap_or(t.stream);
+            let m = messages.find(|m| m.stream == thread && m.id == id && m.author == "Bridge")?;
             let p = self.proposals.iter().find(|p| p.answer == Some(id));
             Some(Answer {
                 request: p.map(|p| self.request(p)).unwrap_or_default(),
@@ -645,6 +692,7 @@ impl State {
                 Err(error) => {
                     p.status = Status::Failed;
                     p.note = error.clone();
+                    self.lookup_failed(idx, &error);
                     format!("Read failed · {error}")
                 }
             };

@@ -406,7 +406,8 @@ fn splunk_wake_budget_measures_escaped_json() {
             data: crate::domain::Delivery {
                 body: format!("{} {}", char::from(b'a' + id as u8), "\u{1}".repeat(8000)),
                 ..Default::default()
-            },
+            }
+            .into(),
             ..Default::default()
         })
         .collect();

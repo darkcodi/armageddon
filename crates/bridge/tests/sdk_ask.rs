@@ -26,8 +26,6 @@ use serde_json::{Value, json};
 use support::*;
 use tokio::sync::{Barrier, Notify};
 
-const WITHIN: Duration = Duration::from_secs(30);
-const LATER: &str = "2026-12-15T10:15:00Z";
 /// What the bridge puts in its events' `request_id`, which the SDK replaces.
 const NOT_MINE: &str = "req_01JFAX7Z9Y8X7W6V5U4T3S2R99";
 
@@ -232,61 +230,6 @@ impl Bridge for Watcher {
     fn options(&self) -> Options {
         self.options.clone()
     }
-}
-
-fn id(n: u32) -> String {
-    format!("req_01JFAX7Z9Y8X7W6V5U4T3S2R{n:02}")
-}
-
-fn call(n: u32, kind: &str, params: Value) -> Value {
-    json!({"request_id": id(n), "kind": kind, "params": params, "deadline": LATER})
-}
-
-/// `POST /v1/requests`: the status, the body, and `Retry-After`.
-async fn ask(started: &Started, body: &Value) -> (u16, Value, Option<String>) {
-    let response = http()
-        .post(started.url("/v1/requests"))
-        .bearer_auth(TOKEN)
-        .body(serde_json::to_vec(body).unwrap())
-        .send()
-        .await
-        .unwrap();
-    let after = response
-        .headers()
-        .get("retry-after")
-        .map(|v| v.to_str().unwrap().to_owned());
-    let (status, body) = read(response).await;
-    (status, body, after)
-}
-
-async fn until(what: &str, mut done: impl FnMut() -> bool) {
-    let start = std::time::Instant::now();
-    while !done() {
-        assert!(start.elapsed() < WITHIN, "waited for {what}");
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-}
-
-/// The outcome pushed for request `n`, once it is.
-async fn outcome(daemon: &FakeDaemon, n: u32) -> Value {
-    let seen = daemon
-        .wait_for(WITHIN, |_| {
-            daemon
-                .outcomes()
-                .iter()
-                .any(|o| o["request_id"] == id(n).as_str())
-        })
-        .await;
-    drop(seen);
-    daemon
-        .outcomes()
-        .into_iter()
-        .find(|o| o["request_id"] == id(n).as_str())
-        .unwrap()
-}
-
-fn index_of(daemon: &FakeDaemon, done: impl Fn(&Seen) -> bool) -> usize {
-    daemon.seen().iter().position(done).unwrap()
 }
 
 /// §20.2 #5: `test.ping` is the SDK's: `202`, then `completed` with `pong`, and no events.
@@ -756,15 +699,6 @@ async fn a_scan_request_scans_each_scope_and_reports_with_its_id() {
         watcher.windows_of("room:dev"),
         ["09:50..10:00", "09:55..10:00", "09:55..10:00"]
     );
-}
-
-/// Every report the daemon was sent, in order.
-fn reports(daemon: &FakeDaemon) -> Vec<Value> {
-    daemon
-        .of("/v1/scans")
-        .iter()
-        .flat_map(|s| s.body["scans"].as_array().cloned().unwrap())
-        .collect()
 }
 
 /// The tests' bound on a scan: no interval is this long, so the clock's sleeps tell a scan's

@@ -182,7 +182,7 @@ fn reader(section: &str, index: usize) -> Option<Reader> {
                 other => vec![Problem::new("payload", format!("{other:?}"))],
             })
         },
-        ("9.6", 0) => |v| {
+        ("9.6", 0) | ("11.5", 0) => |v| {
             round_trip::<RequestCall>(v, |call| match call.standard_params() {
                 Some(Ok(_)) => Vec::new(),
                 other => vec![Problem::new("params", format!("{other:?}"))],
@@ -226,6 +226,7 @@ fn every_json_example_reads_as_its_type() {
         ("9.7", 1),
         ("10.1", 0),
         ("11.1", 0),
+        ("11.5", 0),
         ("12.4", 0),
         ("12.5", 0),
         ("13.3", 0),
@@ -418,7 +419,7 @@ fn schema_of(section: &str, index: usize) -> Option<&'static str> {
         ("9.2", 0) => "settings-response.json",
         ("9.3", 0) => "settings-put.json",
         ("9.4", 0) => "action.json",
-        ("9.6", 0) => "request.json",
+        ("9.6", 0) | ("11.5", 0) => "request.json",
         ("9.7", 0) => "check-request.json",
         ("9.7", 1) => "check-response.json",
         ("10.1", 0) => "event.json",
@@ -449,6 +450,7 @@ fn every_json_example_passes_its_schema() {
         match section.as_str() {
             "9.4" => check("action-payload/message.reply.json", &value["payload"]),
             "9.6" => check("request-params/thread.json", &value["params"]),
+            "11.5" => check("request-params/history.json", &value["params"]),
             "10.1" => check(
                 "events-push.json",
                 &json!({ "events": [value.clone(), value.clone()] }),
@@ -462,7 +464,7 @@ fn every_json_example_passes_its_schema() {
         }
     }
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
-    assert_eq!(checked, 24);
+    assert_eq!(checked, 26);
 }
 
 /// A break the parser refuses, the schema refuses too: each is a SPEC example with one thing

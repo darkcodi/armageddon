@@ -1,0 +1,46 @@
+{
+  "$comment": "SPEC §13.4. Generated from crates/proto by `cargo xtask schemas`; don't edit.",
+  "$defs": {
+    "ScopeId": {
+      "pattern": "^[A-Za-z0-9:._/@#-]{1,200}$",
+      "type": "string"
+    },
+    "Timestamp": {
+      "description": "RFC 3339 in UTC with Z, e.g. 2026-12-15T10:00:00Z (SPEC §3)",
+      "format": "date-time",
+      "type": "string"
+    },
+    "Window": {
+      "description": "The time range a scan examined, half-open `[from, to)`, by `occurred_at`. `from` is never after `to`.",
+      "properties": {
+        "from": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "to": {
+          "$ref": "#/$defs/Timestamp"
+        }
+      },
+      "required": [
+        "from",
+        "to"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "`history`: one past window of one scope, for an import (SPEC §11.5).",
+  "properties": {
+    "scope": {
+      "$ref": "#/$defs/ScopeId"
+    },
+    "window": {
+      "$ref": "#/$defs/Window"
+    }
+  },
+  "required": [
+    "scope",
+    "window"
+  ],
+  "title": "HistoryParams",
+  "type": "object"
+}

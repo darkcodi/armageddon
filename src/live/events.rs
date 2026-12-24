@@ -2,12 +2,14 @@ use super::*;
 use crate::event;
 use domain::Event;
 
-/// The newest first. What only an agent has looked up is no news, and goes by its own time.
+/// The newest first. What only an agent has looked up is no news, and goes by its own time. So does
+/// what an import has brought.
 pub(super) fn newest(s: &State, matches: impl Fn(&&Event) -> bool) -> Vec<&Event> {
     let mut events: Vec<_> = s.events.iter().rev().filter(matches).collect();
-    events.sort_by_key(|e| {
+    // With a long history there are too many to look at each of them more than once.
+    events.sort_by_cached_key(|e| {
         let looked_up = e.data.target["requested"] == true && e.links.is_empty();
-        let own = Some(e.data.at).filter(|at| looked_up && *at > 0);
+        let own = Some(e.data.at).filter(|at| (looked_up || e.imported) && *at > 0);
         std::cmp::Reverse(own.map_or(e.received, |at| at.min(e.received)))
     });
     events
@@ -62,6 +64,9 @@ impl Desktop<'_> {
         if wake.is_some() {
             a.y += 26.;
             a.subhead("Events that woke Lead");
+        }
+        if let (Some(id), None) = (stream, wake) {
+            self.find_related(a, id);
         }
         // What woke a Lead is shown whole; a list can be narrowed to one bridge.
         let from = self.v.from.filter(|_| wake.is_none());

@@ -335,6 +335,7 @@ async fn search(
         environments,
         per_page: usize::try_from(limit).unwrap_or(1),
         max_pages: 1,
+        until: None,
     };
     let org = session.organization.slug.as_str();
     let issues = session.sentry.issues(org, &search).await?;

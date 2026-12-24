@@ -5,16 +5,21 @@ use crate::domain::*;
 
 mod connections;
 mod fixtures;
+mod imports;
+mod past;
 mod sdk;
+mod search;
 
 pub(crate) struct Demo {
     state: Box<State>,
+    searches: search::Searches,
 }
 
 impl Demo {
     pub fn new() -> Result<Self, &'static str> {
         Ok(Self {
             state: Box::new(fixtures::seed(now())?),
+            searches: Default::default(),
         })
     }
 
@@ -28,6 +33,9 @@ impl Demo {
         let mut next = self.state.clone();
         match next.command(cmd) {
             Ok(()) => {
+                if next.reviews_affected(&self.state) {
+                    next.refresh_reviews();
+                }
                 next.refresh_deadline();
                 self.state = next;
                 self.tick(now());
@@ -39,6 +47,7 @@ impl Demo {
     pub fn tick(&mut self, at: Time) {
         let s = &mut self.state;
         connections::scan(s, at);
+        imports::tick(s, at);
         s.flush_logs(at);
         if !s.sorting
             && s.sort_at.is_some_and(|due| due <= at)
@@ -46,11 +55,15 @@ impl Demo {
         {
             s.notice = e;
         }
-        while let Some(t) = s.tasks.iter().find(|t| t.status == "Queued") {
-            let turn = simulate(s, t);
+        // The turns of reviews are up to `searches`.
+        let queued = |t: &&Task| t.status == "Queued" && t.review.is_none();
+        while let Some(t) = s.tasks.iter().find(queued) {
+            let t = t.clone();
+            let turn = simulate(s, &t);
             s.complete(t.id, Ok(turn));
             s.refresh_deadline();
         }
+        self.searches.advance(s, at);
         while let Some(p) = s.proposals.iter().find(|p| p.status == Status::Sending) {
             s.dispatched(p.id, Ok("Simulated in demo mode. Nothing was sent.".into()));
         }

@@ -6,7 +6,7 @@ const SLOTS: usize = 48;
 const SLOT_SECS: Time = 1800;
 const DAY_SECS: Time = SLOTS as Time * SLOT_SECS;
 const RECENT_SCANS: usize = 10;
-const SCAN_ROW_HEIGHT: f32 = 28.;
+pub(super) const SCAN_ROW_HEIGHT: f32 = 28.;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Slot {
@@ -17,7 +17,7 @@ pub(super) enum Slot {
 }
 
 impl Slot {
-    fn style(self, t: &Theme) -> (&'static str, Color32) {
+    pub(super) fn style(self, t: &Theme) -> (&'static str, Color32) {
         match self {
             Self::Complete => ("Complete", t.green),
             Self::Partial => ("Partial", t.warning),
@@ -29,7 +29,7 @@ impl Slot {
         }
     }
 
-    fn text_color(self, t: &Theme) -> Color32 {
+    pub(super) fn text_color(self, t: &Theme) -> Color32 {
         match self {
             Self::Complete => t.green,
             Self::Partial => t.warning_text,
@@ -251,7 +251,13 @@ impl Desktop<'_> {
             && c.wire.as_ref().is_none_or(|w| w.online);
 
         label(&p, a.x, a.y + 18., "Last 24 hours", 18., "B", t.text);
-        if a.action("Scan now", Some(Icon::Scan), primary(can_scan)) {
+        // While somebody chooses what to import, that is what the page is about.
+        let style = if can_scan && self.v.bridge.older.is_some() {
+            ButtonStyle::Secondary
+        } else {
+            primary(can_scan)
+        };
+        if a.action("Scan now", Some(Icon::Scan), style) {
             (self.send)(Command::Scan(c.id));
         }
 
@@ -290,6 +296,7 @@ impl Desktop<'_> {
                 15.,
                 t.muted,
             ) + 24.;
+            self.history(a, c);
             return;
         }
 
@@ -419,6 +426,8 @@ impl Desktop<'_> {
                 .on_hover_text(tip);
             a.y += SCAN_ROW_HEIGHT;
         }
+        a.y += 40.;
+        self.history(a, c);
     }
 }
 

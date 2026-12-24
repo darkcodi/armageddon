@@ -111,6 +111,8 @@ Served by the **bridge**, at the `base_url` it announced:
 | `POST /v1/actions` | Perform one approved action | `202` (or `200` if already known) |
 | `GET /v1/actions/{idempotency_key}` | State of an action | `200` |
 | `POST /v1/requests` | Start a request | `202` |
+| `DELETE /v1/requests/{request_id}` | Cancel a request | `204` |
+| `POST /v1/check` | Check preconditions, without acting | `200` |
 
 ---
 
@@ -360,11 +362,12 @@ Request:
   ],
   "request_kinds": [
     { "kind": "scan" },
+    { "kind": "history" },
     { "kind": "thread", "label": "Read a thread" },
     { "kind": "test.ping" }
   ],
   "settings_schema": { "type": "object", "properties": { "…": {} } },
-  "limits": { "max_in_flight": 4 }
+  "limits": { "max_in_flight": 4, "history_seconds": 86400 }
 }
 ```
 
@@ -385,6 +388,7 @@ Request:
 | `preconditions` | no | Open precondition declarations the bridge can evaluate via `POST /v1/check` and before acting (§12.4). Each has `name` (`<system>.<slug>`), optional `for` (action kinds it applies to; empty for cross-bridge checks), optional `params` (JSON Schema or parameter shape), `about` (human-readable sentence shown on approval cards, 1 to 300 characters), and optional `default` (boolean; when `true`, attached automatically) |
 | `settings_schema` | no | §14. Absent means the bridge has no settings the app can edit |
 | `limits.max_in_flight` | no | How many daemon calls it accepts at once (default 4) |
+| `limits.history_seconds` | no | The longest window one `history` request takes, in seconds (default 86,400, a day). It means something only where `history` is declared (§11.5) |
 
 Response `200`:
 
@@ -511,6 +515,8 @@ Response `200`:
 ```
 
 `complete_until` is the largest `window.to` among the scope's `complete` reports, or `null`.
+Neither it nor `last_report` counts a report that answers a `history` request (§11.5): the past
+says nothing of where to resume.
 
 ---
 
@@ -631,7 +637,7 @@ Request:
 | `202` `{ "status": "accepted" }` | Taken; results and an outcome will be pushed |
 | `200` `{ "status": "pending" }` or `{ "status": "final", "outcome": { … } }` | Same `request_id` seen before |
 | `422` `unknown_kind`, `invalid_params`, `expired` | Refused |
-| `429` `rate_limited` | Too many requests in flight; retry after `Retry-After` |
+| `429` `rate_limited` | Too many requests in flight, or a second `history` one (§11.5); retry after `Retry-After` |
 
 A bridge SHOULD remember request ids, with their state, for at least 24 hours. §13 has the
 semantics and the standard kinds.
@@ -680,6 +686,26 @@ Response `200`:
 - **`ignore_receipts`:** Refs of Armageddon's own prior action receipts. Checks such as
   `<system>.thread_quiet_since` exclude those refs so Armageddon does not trip over its own
   posts.
+
+### 9.8 `DELETE /v1/requests/{request_id}`
+
+Cancels a request: the person, or the daemon, no longer wants its answer. No body.
+
+| Status | Meaning |
+| --- | --- |
+| `204` | The request is over: the bridge has stopped working on it, or it had finished before |
+| `404` `not_found` | This `request_id` was never received |
+
+- It works for every request kind, and for a request that waits to begin.
+- The bridge stops working on it, drops what it hasn't pushed yet, and pushes the request's
+  outcome: `failed` with the code `expired`, and a message that says it was cancelled. Its
+  `events` counts those already pushed. No event or report of the request follows its outcome,
+  and a cancelled `scan` or `history` request may have fewer reports than scopes, or none.
+- A request that had finished keeps the outcome it had.
+- What was pushed before stays valid, and the daemon keeps it.
+- Cancelling again is safe, and answers the same.
+- A bridge that declares `history` MUST serve this; others SHOULD. The daemon takes any answer
+  but `204` as "not stopped", and waits for the outcome or the deadline.
 
 ---
 
@@ -809,7 +835,7 @@ One report per **scope** per scan run:
 | `started_at`, `finished_at` | yes | When the scan ran |
 | `error` | if not `complete` | `{ code, message }` (§16.2), e.g. `rate_limited` |
 | `note` | no | One line for the user |
-| `request_id` | no | Set when the scan answered a `scan` request (§13.4) |
+| `request_id` | no | Set when the scan answered a `scan` or `history` request (§13.4) |
 
 ### 11.2 What a status asserts
 
@@ -852,6 +878,57 @@ Per scope:
 When the machine sleeps, both sides stop. On wake, a bridge SHOULD scan from where its last
 complete window ended to now. That is its own record, or `complete_until` from
 `GET /v1/coverage` (§8.6). Nothing is lost as long as the source still has the data.
+
+### 11.5 Importing the past
+
+The person can ask for what happened before a bridge was connected. The daemon then asks for it
+with `history` requests (§13.4), one past window of one scope at a time, newest first, and
+decides itself what is missing and what to ask for next.
+
+```json
+{
+  "request_id": "req_01JFAXB3C4D5E6F7G8H9J0K1M2",
+  "kind": "history",
+  "params": {
+    "scope": "channel:C0123",
+    "window": { "from": "2026-11-14T00:00:00Z", "to": "2026-11-15T00:00:00Z" }
+  },
+  "deadline": "2026-12-15T10:20:00Z"
+}
+```
+
+A bridge MAY declare `history` when it has a scope with an `interval_seconds`. It refuses with
+`422 invalid_params`, `field` naming the one at fault:
+
+- `params.scope`: a scope it doesn't have, or one with no `interval_seconds`;
+- `params.window`: an empty window, or one longer than `limits.history_seconds` (§8.1);
+- `params.window.to`: a window that ends in the future.
+
+It answers with the window's events, then **one** scan report, then the outcome, all with the
+`request_id`:
+
+- The report's `status` means what §11.2 says. The outcome is `completed` once the report is
+  pushed, whatever its status. It is `failed` when the deadline passed or the request was
+  cancelled.
+- `partial` says that only part of the window was read. A `failed` report with the code `expired`
+  says that the scan ran out of time. A shorter window may do better, and the daemon may ask for
+  one.
+- A source that keeps nothing older than some moment in the window answers with a report whose
+  `window.from` is that moment, and a `note` that says why ("Slack's free plan keeps 90 days").
+  When the whole window is older, `from` is `to`. The daemon then knows that nothing before it
+  can be had, and doesn't ask again.
+- A bridge that runs a request again after a restart SHOULD give its report the same `scan_id`.
+  The daemon takes the first report of a request, and ignores a later one with the same
+  `scan_id`.
+
+The past and the present never move each other:
+
+- The bridge goes on with its normal scans meanwhile, those of the same scope too. A `history`
+  request neither waits for them nor holds them up, isn't counted in `limits.max_in_flight`, and
+  never changes where they resume. A bridge runs one at a time, and answers `429` to another.
+- The daemon keeps its reports apart from the scope's coverage (§11.3) and from `GET
+  /v1/coverage` (§8.6), so a scope isn't fresh, stale or broken because of them.
+- Its events follow the rules of §10. They are history: stored and searchable, never news.
 
 ---
 
@@ -1002,7 +1079,8 @@ when an agent or the user needs it.
 3. Push one **outcome** (§13.3).
 
 A bridge SHOULD answer before `deadline`. After the deadline, the daemon stops waiting; late
-results are still accepted and stored.
+results are still accepted and stored. The daemon may also cancel a request (§9.8), which ends
+it with a `failed` outcome at once.
 
 ### 13.3 The outcome
 
@@ -1030,6 +1108,7 @@ results are still accepted and stored.
 | Kind | Params | Answer |
 | --- | --- | --- |
 | `scan` | `{ "scopes": ["…"] }`, or `{}` for all | Scan now, as a normal scan run: events and scan reports (reports carry `request_id`), then the outcome |
+| `history` | `{ "scope": "…", "window": { "from": "…", "to": "…" } }` | Scan one past window of one scope, for an import (§11.5): its events and one scan report, then the outcome |
 | `thread` | `{ "ref": "<message ref>" }` | Events for the whole conversation the ref belongs to |
 | `object` | `{ "ref": "<ref>" }` | `result`: `{ "ref", "title", "url", "text", "text_format", "fields": { … } }`, the current state of a ticket, MR, alert, … |
 | `change.diff` | `{ "ref": "<change ref>" }` | `result`: `{ "head_sha", "base_sha", "files": [ { "path", "old_path", "status": "added"\|"modified"\|"deleted"\|"renamed", "diff": "<unified diff>" } ] }` |
@@ -1300,6 +1379,7 @@ are retryable, other `4xx` are not.
 | --- | --- |
 | `POST /v1/actions` | Never assumed lost. The daemon asks `GET /v1/actions/{key}`: `404` → sends again with the **same key**; `pending` or `final` → follows that. Up to 5 attempts over 10 min, then `unknown`, unless no attempt ever connected: then nothing was sent, and it is tried again until its deadline |
 | `POST /v1/requests` | Retried with the same `request_id`, up to 3 times (4 calls in all), then `failed` |
+| `DELETE /v1/requests/{request_id}` | Safe to send again. A cancel that never arrives costs nothing but time: the request ends by its deadline |
 | `GET /v1/health` | Counted toward `unreachable` (§9.1) |
 | `GET` and `PUT /v1/settings` | Shown to the user as failed; never retried automatically |
 
@@ -1337,6 +1417,7 @@ are retryable, other `4xx` are not.
 | A hello's, status's or health's `message` | 300 characters (status's and health's are cut) |
 | A hello's schemas together | 256 KiB |
 | Request `result` | 4 MiB |
+| Window of one `history` request | The bridge's `limits.history_seconds`; a day when absent |
 | Action `text` | 40,000 characters |
 | Idempotency keys remembered by a bridge | 7 days at least |
 
@@ -1379,7 +1460,7 @@ rejected whole (`413`).
 5. Sends a truthful scan report for every scope in every run.
 6. Performs actions exactly as sent, at most once per key, never after the deadline. It checks
    declared preconditions, refuses undeclared ones, and remembers keys for 7 days.
-7. Answers requests without changing anything outside.
+7. Answers requests without changing anything outside, and stops one that is cancelled.
 8. Never returns secrets, and never writes on its own initiative.
 9. Implements `test.echo` and `test.ping`.
 

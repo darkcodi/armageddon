@@ -19,11 +19,11 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::catalogue::{
-    AskUser, BridgeRequest, EventsGet, EventsSearch, MergeWorkstreamProposals, PinSet,
-    ProposeAction, ProposeAddFolder, ProposeArchiveWorkstream, ProposeGitPush, ProposeGuideline,
-    ProposePromise, ProposeRouting, ProposeSubagent, ProposeUnlinkEvents, SpawnSubagent,
-    UpdateWorkstreamProposal, WithdrawProposal, WithdrawWorkstreamProposal, WorkstreamGet,
-    WorkstreamNote,
+    AskUser, BridgeRequest, EventsGet, EventsSearch, FindRelated, FindRelatedEvents,
+    MergeWorkstreamProposals, PinSet, ProposeAction, ProposeAddFolder, ProposeArchiveWorkstream,
+    ProposeGitPush, ProposeGuideline, ProposePromise, ProposeRouting, ProposeSubagent,
+    ProposeUnlinkEvents, ReviewEdit, ReviewGet, SpawnSubagent, UpdateWorkstreamProposal,
+    WithdrawProposal, WithdrawWorkstreamProposal, WorkstreamGet, WorkstreamNote,
 };
 use crate::model::{AgentKind, McpTool, SubagentCapability};
 use crate::runtime::BoxFuture;
@@ -148,6 +148,8 @@ pub enum DoneWords {
     RoutingProposed,
     WorkstreamProposalUpdated,
     WorkstreamProposalsMerged,
+    SearchStarted,
+    ReviewEdited,
 }
 
 impl DoneWords {
@@ -227,6 +229,15 @@ impl DoneWords {
             }
             Self::WorkstreamProposalsMerged => {
                 "Workstream proposals merged for the person to review. Nothing was created yet."
+            }
+            Self::SearchStarted => {
+                "The search has started. Its result will show up as a card in this chat, for the \
+                 person to review. Nothing was created or linked. Tell them that, and end your \
+                 turn unless you have other work."
+            }
+            Self::ReviewEdited => {
+                "The drafts have changed, and the person sees them. Nothing was created or linked: \
+                 that is up to their confirmation."
             }
         }
     }
@@ -451,6 +462,44 @@ pub trait ToolHost: Send + Sync {
         Box::pin(async move {
             Err(ToolError::Refused(Data::from(serde_json::json!(
                 "merge_workstream_proposals is not supported by this host."
+            ))))
+        })
+    }
+    fn find_related_events(
+        &self,
+        _run: &RunRef,
+        _key: CallKey,
+        _a: FindRelatedEvents,
+    ) -> BoxFuture<'_, ToolResult<Done>> {
+        Box::pin(async move {
+            Err(ToolError::Refused(Data::from(serde_json::json!(
+                "find_related_events is not supported by this host."
+            ))))
+        })
+    }
+    fn find_related(&self, _run: &RunRef, _a: FindRelated) -> BoxFuture<'_, ToolResult<Data>> {
+        Box::pin(async move {
+            Err(ToolError::Refused(Data::from(serde_json::json!(
+                "find_related is not supported by this host."
+            ))))
+        })
+    }
+    fn review_get(&self, _run: &RunRef, _a: ReviewGet) -> BoxFuture<'_, ToolResult<Data>> {
+        Box::pin(async move {
+            Err(ToolError::Refused(Data::from(serde_json::json!(
+                "review_get is not supported by this host."
+            ))))
+        })
+    }
+    fn review_edit(
+        &self,
+        _run: &RunRef,
+        _key: CallKey,
+        _a: ReviewEdit,
+    ) -> BoxFuture<'_, ToolResult<Done>> {
+        Box::pin(async move {
+            Err(ToolError::Refused(Data::from(serde_json::json!(
+                "review_edit is not supported by this host."
             ))))
         })
     }

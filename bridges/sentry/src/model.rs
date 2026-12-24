@@ -42,6 +42,8 @@ pub struct Issue {
     pub assigned_to: Option<Assignee>,
     #[serde(default)]
     pub is_unhandled: Option<bool>,
+    #[serde(default)]
+    pub num_comments: Option<u64>,
     /// Only in the answer for one issue.
     #[serde(default)]
     pub first_release: Option<Release>,

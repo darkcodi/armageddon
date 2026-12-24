@@ -309,6 +309,14 @@ fn expected_tools(kind: AgentKind, cap: SubagentCapability) -> Vec<&'static str>
             "withdraw_workstream_proposal",
             "merge_workstream_proposals",
             "propose_guideline",
+            "find_related_events",
+        ],
+        AgentKind::Discovery => vec![
+            "events_search",
+            "events_get",
+            "find_related",
+            "review_get",
+            "review_edit",
         ],
         AgentKind::Lead => vec![
             "events_search",
@@ -327,6 +335,7 @@ fn expected_tools(kind: AgentKind, cap: SubagentCapability) -> Vec<&'static str>
             "propose_git_push",
             "propose_archive_workstream",
             "propose_unlink_events",
+            "find_related_events",
         ],
         AgentKind::Subagent => {
             let _ = cap;
@@ -349,6 +358,7 @@ async fn tools_list_gives_each_role_exactly_its_tools() {
     for (kind, cap) in [
         (AgentKind::Categorizer, SubagentCapability::ReadOnly),
         (AgentKind::Hat, SubagentCapability::ReadOnly),
+        (AgentKind::Discovery, SubagentCapability::ReadOnly),
         (AgentKind::Lead, SubagentCapability::ReadOnly),
         (AgentKind::Subagent, SubagentCapability::ReadOnly),
         (AgentKind::Subagent, SubagentCapability::WriteFolders),
@@ -596,6 +606,127 @@ fn no_word_the_model_reads_says_a_proposal_was_carried_out() {
             }
         }
     }
+}
+
+/// A search or an edit of drafts creates nothing, and nothing that the model reads says it does.
+#[test]
+fn no_word_the_model_reads_says_that_a_review_has_made_something() {
+    let made = regex::Regex::new(r"(?i)\b(created|linked|saved|made|added)\b").unwrap();
+    let negation = regex::Regex::new(r"(?i)\b(nothing|never|not|no|until)\b|n't\b").unwrap();
+    let own = |t: &McpTool| {
+        let name = t.name();
+        name.starts_with("review_") || name.starts_with("find_")
+    };
+    let tools: Vec<_> = McpTool::ALL.into_iter().filter(own).collect();
+    assert_eq!(tools.len(), 4);
+    let mut texts: Vec<_> = tools.iter().map(|t| description(*t).to_owned()).collect();
+    let words = [
+        armageddon_agents::mcp::DoneWords::SearchStarted,
+        armageddon_agents::mcp::DoneWords::ReviewEdited,
+    ];
+    texts.extend(words.map(|w| w.text().to_owned()));
+    texts.extend([server::RELATED, server::REVIEW].map(str::to_owned));
+    for text in &texts {
+        assert!(!text.contains("  "), "{text}");
+        for sentence in text.split_inclusive(['.', ':']) {
+            if made.is_match(sentence) {
+                assert!(negation.is_match(sentence), "{sentence:?} in {text:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn an_edit_of_a_review_is_read_exactly_or_refused_with_the_place() {
+    let schema = input_schema(McpTool::ReviewEdit);
+    let kinds = schema["properties"]["operations"]["items"]["oneOf"].as_array();
+    let kinds: Vec<_> = kinds.unwrap().iter().collect();
+    let names: Vec<_> = kinds
+        .iter()
+        .map(|k| k["properties"]["op"]["const"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "create",
+            "rename",
+            "describe",
+            "aim",
+            "merge",
+            "split",
+            "add",
+            "drop",
+            "include",
+            "select",
+            "remove",
+            "suggest_guideline",
+            "drop_guideline"
+        ]
+    );
+    for kind in kinds {
+        assert!(kind["description"].is_string(), "{kind}");
+        assert_eq!(kind["additionalProperties"], false, "{kind}");
+    }
+    let edit = |op: Value| {
+        catalogue::parse::<catalogue::ReviewEdit>(&json!({"revision": 1, "operations": [op]}))
+    };
+    let rule = json!({"op":"suggest_guideline","name":"Titles","text":"Use short titles.",
+        "their_words":"I prefer short titles"});
+    for good in [
+        json!({"op":"create","title":"Retries","candidate":1}),
+        json!({"op":"create","title":"Retries","events":[1,2],"why":"Same ticket","sure":true,
+            "workstream":3,"state":"ongoing","state_because":"!118 is open","selected":true}),
+        json!({"op":"create","title":"Retries","proposal_key":"pending_5_1"}),
+        json!({"op":"describe","draft":1,"summary":"It is about retries."}),
+        json!({"op":"aim","draft":1}),
+        json!({"op":"split","draft":1,"parts":[{"title":"Backend","events":[1]}]}),
+        json!({"op":"include","draft":1,"events":[1],"on":false}),
+        rule.clone(),
+    ] {
+        assert!(
+            edit(good.clone()).is_ok(),
+            "{good}: {:?}",
+            edit(good.clone())
+        );
+    }
+    let mut quiet = rule.clone();
+    quiet.as_object_mut().unwrap().remove("their_words");
+    let mut lead = rule;
+    lead["scope"] = json!("general");
+    for (bad, why) in [
+        (json!({"op":"create","title":"Retries"}), "name a candidate"),
+        (json!({"op":"create","title":" ","candidate":1}), "title"),
+        (
+            json!({"op":"create","title":"R","candidate":1,"workstream":1,"proposal_key":"k"}),
+            "not both",
+        ),
+        (
+            json!({"op":"create","title":"R","candidate":1,"state":"completed"}),
+            "state_because",
+        ),
+        (
+            json!({"op":"create","title":"R","candidate":1,"approve":true}),
+            "approve",
+        ),
+        (json!({"op":"confirm"}), "confirm"),
+        (json!({"op":"describe","draft":1}), "give a state"),
+        (json!({"op":"add","draft":1}), "name a candidate"),
+        (json!({"op":"drop","draft":1,"events":[]}), "events"),
+        (
+            json!({"op":"split","draft":1,"parts":[{"title":"A","events":[]}]}),
+            "parts[0].events",
+        ),
+        (quiet, "their_words"),
+        (lead, "scope"),
+    ] {
+        let said = edit(bad.clone()).unwrap_err();
+        assert!(
+            said.contains("operations[0]") && said.contains(why),
+            "{bad}: {said}"
+        );
+    }
+    let none = json!({"revision": 1, "operations": []});
+    assert!(catalogue::parse::<catalogue::ReviewEdit>(&none).is_err());
 }
 
 // --- Results ---
@@ -1432,6 +1563,34 @@ async fn dynamic_tools_from_hello_are_listed_and_dispatched_through_bridge_reque
     c.close().await.unwrap();
 }
 
+#[tokio::test]
+async fn the_sorting_hat_is_served_the_lookups_of_bridges_and_never_their_actions() {
+    let bridge: armageddon_proto::ids::BridgeId = "chat".parse().unwrap();
+    let dynamic = armageddon_agents::mcp::tools_from_hellos(&[(bridge, sample_bridge_hello())]);
+    let is_read = |name: &str| name.starts_with("bridge_read__");
+    assert!(dynamic.iter().any(|t| is_read(&t.mcp_name)));
+    let action = dynamic.iter().find(|t| !is_read(&t.mcp_name)).unwrap();
+    for kind in [AgentKind::Hat, AgentKind::Discovery] {
+        let host = FakeHost::new(kind, SubagentCapability::ReadOnly);
+        // A host that offers them all the same.
+        host.set_dynamic_tools(dynamic.clone());
+        let mut c = Client::start(&host, Bounds::default());
+        c.init().await;
+        let v = c.ask(1, "tools/list", json!({})).await;
+        let listed = v["result"]["tools"].as_array().unwrap().iter();
+        let listed: Vec<_> = listed.map(|t| t["name"].as_str().unwrap()).collect();
+        assert!(listed.iter().any(|name| is_read(name)), "{listed:?}");
+        assert!(!listed.iter().any(|name| name.contains("bridge_propose")));
+        let args = json!({"payload": {"text": "hi"}, "why_now": "now"});
+        let v = c.call(2, &action.mcp_name, args).await;
+        assert_eq!(error_code(&v), -32602, "{kind:?}");
+        let v = c.call(3, "propose_action", proposal()).await;
+        assert_eq!(error_code(&v), -32602, "{kind:?}");
+        assert!(host.calls().is_empty());
+        c.close().await.unwrap();
+    }
+}
+
 #[test]
 fn hook_allows_dynamic_bridge_tools_for_permitted_roles_and_still_fails_closed() {
     use armageddon_agents::mcp::hook::{Fence, Verdict, judge};
@@ -1492,6 +1651,31 @@ fn hook_allows_dynamic_bridge_tools_for_permitted_roles_and_still_fails_closed()
             ),
             Verdict::Pass
         );
+    }
+
+    // The Sorting Hat only looks things up, in its chat and in a review.
+    for kind in [AgentKind::Hat, AgentKind::Discovery] {
+        let hat = Fence {
+            kind,
+            ..lead.clone()
+        };
+        let read = call("mcp__armageddon__bridge_read__chat__search");
+        assert_eq!(judge(&hat, &read), Verdict::Pass);
+        for bad in [
+            "mcp__armageddon__bridge_propose__chat__message_reply",
+            "mcp__armageddon__propose_action",
+            "mcp__armageddon__bridge_request",
+            "mcp__linear__list_issues",
+            "Read",
+            "Bash",
+            "WebFetch",
+            "Task",
+        ] {
+            assert!(
+                matches!(judge(&hat, &call(bad)), Verdict::Deny(_)),
+                "{kind:?} {bad}"
+            );
+        }
     }
 
     // Categorizer has neither.

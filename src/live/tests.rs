@@ -4,14 +4,19 @@ use domain::{Delivery, Message, Workspace};
 mod approvals;
 mod away;
 mod characters;
+mod discover;
 mod events;
 pub(crate) mod failures;
+mod first_run;
+mod imports;
 mod markdown;
 pub(crate) mod notices;
 mod resize;
+mod shape;
 mod start;
 mod targets;
 mod unread;
+pub(crate) mod window;
 
 struct Harness {
     ctx: Context,
@@ -95,6 +100,16 @@ impl Harness {
             ]);
         }
         self.frame(vec![]);
+    }
+}
+
+fn key(key: Key) -> Event {
+    Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
     }
 }
 
@@ -197,7 +212,8 @@ fn event_reference_writes_draft_then_sends_to_correct_stream() {
         data: Delivery {
             title: "Reference".into(),
             ..Default::default()
-        },
+        }
+        .into(),
         ..Default::default()
     });
     s.drafts.insert(5, "Investigate this".into());
@@ -504,7 +520,8 @@ fn sorting_preview_and_new_batch_follow_confirmed_state() {
         data: Delivery {
             title: "Pending issue".into(),
             ..Default::default()
-        },
+        }
+        .into(),
         ..Default::default()
     });
     h.label("The Sorting Hat");
@@ -549,7 +566,8 @@ fn sorted_events_are_slim_rows_that_lead_where_they_went() {
                 title: format!("Sorted {id}"),
                 body: format!("Body {id}"),
                 ..Default::default()
-            },
+            }
+            .into(),
             ..Default::default()
         });
         b.decisions.push(domain::Routing {
@@ -896,7 +914,8 @@ fn hat_shows_one_splunk_representative_and_keeps_other_rows() {
             data: Delivery {
                 title: format!("Sample {id}"),
                 ..Default::default()
-            },
+            }
+            .into(),
             ..Default::default()
         });
         b.decisions.push(domain::Routing {

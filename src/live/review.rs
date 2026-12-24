@@ -1,4 +1,5 @@
 use super::*;
+use crate::discovery::Purpose;
 use std::borrow::Cow;
 
 pub(super) fn operation(kind: &str) -> &str {
@@ -131,7 +132,8 @@ impl Desktop<'_> {
 
     pub(super) fn queue(&mut self, a: &mut Page) {
         let waiting = self.s.waiting();
-        if waiting.is_empty() {
+        let searches: Vec<_> = self.s.reviews.iter().rev().filter(|d| d.open()).collect();
+        if waiting.is_empty() && searches.is_empty() {
             a.heading("All caught up", "No decisions waiting for review.");
         }
         self.questions(a, &waiting);
@@ -145,10 +147,30 @@ impl Desktop<'_> {
         ] {
             let rows = self.s.proposals.iter().rev();
             let mut rows = rows.filter(|q| section(q) == name).peekable();
-            if rows.peek().is_none() {
+            let searches = match name {
+                "Workstreams" => searches.as_slice(),
+                _ => &[],
+            };
+            if rows.peek().is_none() && searches.is_empty() {
                 continue;
             }
             a.subhead(name);
+            for d in searches {
+                let (status, color) = shape::state(self.s, d, a.t);
+                let mut detail = shape::summary(d);
+                if let Purpose::Related(stream) = d.purpose {
+                    let chat = stream.and_then(|id| self.s.stream(id));
+                    let chat = chat.map_or("The Sorting Hat", |w| &w.name);
+                    let gap = if detail.is_empty() { "" } else { "   ·   " };
+                    detail = format!("{chat}{gap}{detail}");
+                }
+                let title = shape::topic(d);
+                let title = visible(a.ui.painter(), &title, false);
+                let key = format!("search-{}", d.id);
+                if a.row(&key, Icon::Search, &title, &detail, status, color) {
+                    self.v.go(Drafts(d.id));
+                }
+            }
             for q in rows.by_ref().take(self.v.limit) {
                 let (status, color) = status(q, a.t);
                 let detail = self.s.stream(q.stream).map_or(q.body.as_str(), |s| &s.name);

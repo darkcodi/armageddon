@@ -1,11 +1,12 @@
-//! The `AgentRuntime` and `Inference` traits, the Claude Code driver, the three agent
-//! primitives (`Categorizer`, `Lead`, `Subagent`), sandbox denylists, and prompts.
+//! The `AgentRuntime` and `Inference` traits, the Claude Code driver, the agent primitives
+//! (`Categorizer`, `Discovery`, `Lead`, `Subagent`), sandbox denylists, and prompts.
 //!
 //! No tool, permission answer or call here can approve an action (I6): a permission
 //! answer allows or refuses one tool call, and nothing more.
 
 pub mod categorizer;
 pub mod claude;
+pub mod discovery;
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;
 pub(crate) mod fdtree;

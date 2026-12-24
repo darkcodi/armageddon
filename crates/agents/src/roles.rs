@@ -8,6 +8,7 @@ use armageddon_proto::local_api::tools::{
 };
 
 use crate::claude::user_mcp::{mcp_server_matches, mcp_wire_prefix};
+use crate::mcp::dynamic::DynamicToolKind;
 use crate::model::{AgentKind, BuiltinTool, McpTool, SubagentCapability};
 
 /// How an agent runs.
@@ -75,6 +76,7 @@ const LEAD_MCP_TOOLS: &[McpTool] = &[
     McpTool::ProposeGitPush,
     McpTool::ProposeArchiveWorkstream,
     McpTool::ProposeUnlinkEvents,
+    McpTool::FindRelatedEvents,
 ];
 
 const SUBAGENT_MCP_TOOLS: &[McpTool] = &[
@@ -97,6 +99,16 @@ const HAT_MCP_TOOLS: &[McpTool] = &[
     McpTool::WithdrawWorkstreamProposal,
     McpTool::MergeWorkstreamProposals,
     McpTool::ProposeGuideline,
+    McpTool::FindRelatedEvents,
+];
+
+/// It works on the drafts of its review and on nothing else.
+const DISCOVERY_MCP_TOOLS: &[McpTool] = &[
+    McpTool::EventsSearch,
+    McpTool::EventsGet,
+    McpTool::FindRelated,
+    McpTool::ReviewGet,
+    McpTool::ReviewEdit,
 ];
 
 pub const CATEGORIZER: RoleSpec = RoleSpec {
@@ -121,6 +133,12 @@ pub const HAT: RoleSpec = RoleSpec {
     dir: DirKind::Empty,
     sandbox: false,
     default_model: "sonnet",
+};
+
+pub const DISCOVERY: RoleSpec = RoleSpec {
+    agent: AgentKind::Discovery,
+    mcp_allowed: DISCOVERY_MCP_TOOLS,
+    ..HAT
 };
 
 pub const LEAD: RoleSpec = RoleSpec {
@@ -164,6 +182,7 @@ impl RoleSpec {
         match agent {
             AgentKind::Categorizer => CATEGORIZER,
             AgentKind::Hat => HAT,
+            AgentKind::Discovery => DISCOVERY,
             AgentKind::Lead => LEAD,
             AgentKind::Subagent => match capability {
                 SubagentCapability::ReadOnly => SUBAGENT_READ_ONLY,
@@ -186,10 +205,23 @@ impl RoleSpec {
         self.mcp_allowed.iter().chain(self.mcp_asks).copied()
     }
 
-    /// Dynamic bridge tools (`bridge_read__*` and `bridge_propose__*`) are served to Lead and
-    /// Subagent sessions, never to Categorizer.
-    pub const fn allows_dynamic_tools(&self) -> bool {
+    /// Whether it is served the bridges' lookups (`bridge_read__*`). Every session is.
+    pub const fn reads_bridges(&self) -> bool {
+        matches!(self.kind, RoleKind::Session)
+    }
+
+    /// Whether it is served the bridges' actions (`bridge_propose__*`). The Sorting Hat never is,
+    /// in its chat or in a review: it only finds out where things belong.
+    pub const fn proposes_actions(&self) -> bool {
         matches!(self.agent, AgentKind::Lead | AgentKind::Subagent)
+    }
+
+    /// Whether it is served this tool of a bridge.
+    pub const fn serves(&self, kind: &DynamicToolKind) -> bool {
+        match kind {
+            DynamicToolKind::Read(_) => self.reads_bridges(),
+            DynamicToolKind::Write(_) => self.proposes_actions(),
+        }
     }
 
     /// The rules for `permissions.allow`.
@@ -219,7 +251,8 @@ impl EffectiveTools {
         active_mcps: &[String],
     ) -> Self {
         let base = RoleSpec::of(kind, capability);
-        if base.kind == RoleKind::Inference || kind == AgentKind::Hat {
+        if base.kind == RoleKind::Inference || matches!(kind, AgentKind::Hat | AgentKind::Discovery)
+        {
             return Self {
                 kind,
                 capability,
@@ -413,6 +446,8 @@ mod tests {
     fn no_tool_is_both_allowed_and_asked() {
         for spec in [
             CATEGORIZER,
+            HAT,
+            DISCOVERY,
             LEAD,
             SUBAGENT_READ_ONLY,
             SUBAGENT_WRITE_FOLDERS,
@@ -543,18 +578,19 @@ mod tests {
         assert!(!cat.needs_sandbox());
         assert!(!cat.needs_write_dirs());
 
-        // Hat runs as a persistent session with Armageddon MCP tools only (no builtins or external MCPs).
-        let hat = EffectiveTools::resolve(
-            AgentKind::Hat,
-            SubagentCapability::ReadOnly,
-            &policy,
-            &active,
-        );
-        assert!(hat.builtins.is_empty());
-        assert!(hat.external_mcps.is_empty());
-        assert!(!hat.needs_sandbox());
-        assert!(!hat.needs_write_dirs());
-        assert!(!HAT.allows_dynamic_tools());
+        // The Hat's chat and its reviews run as persistent sessions with Armageddon MCP tools only
+        // (no builtins or external MCPs), and with the bridges' lookups, never their actions.
+        for spec in [HAT, DISCOVERY] {
+            let hat =
+                EffectiveTools::resolve(spec.agent, SubagentCapability::ReadOnly, &policy, &active);
+            assert!(hat.builtins.is_empty());
+            assert!(hat.external_mcps.is_empty());
+            assert!(!hat.needs_sandbox());
+            assert!(!hat.needs_write_dirs());
+            assert!(spec.reads_bridges() && !spec.proposes_actions());
+        }
+        assert!(!CATEGORIZER.reads_bridges() && !CATEGORIZER.proposes_actions());
+        assert!(LEAD.reads_bridges() && LEAD.proposes_actions());
 
         // Lead gets enabled builtins + verified active MCPs + sandbox + write_dirs.
         let lead = EffectiveTools::resolve(

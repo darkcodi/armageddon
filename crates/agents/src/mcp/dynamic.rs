@@ -121,7 +121,11 @@ pub fn tools_from_hellos(hellos: &[(BridgeId, Hello)]) -> Vec<DynamicToolSpec> {
         for r in hello.request_kinds.iter() {
             if matches!(
                 r.kind.standard(),
-                Some(StandardRequestKind::TestPing | StandardRequestKind::Scan)
+                Some(
+                    StandardRequestKind::TestPing
+                        | StandardRequestKind::Scan
+                        | StandardRequestKind::History
+                )
             ) {
                 continue;
             }
@@ -418,6 +422,7 @@ mod tests {
             "request_kinds": [
                 {"kind": "test.ping"},
                 {"kind": "scan"},
+                {"kind": "history"},
                 {"kind": "search", "label": "Search messages", "description": "Search recent chat history"},
                 {"kind": "x.custom.export", "description": "Export full archive", "sensitive": true, "params_schema": {"type": "object", "properties": {"since": {"type": "string"}}}}
             ]
@@ -426,7 +431,7 @@ mod tests {
     }
 
     #[test]
-    fn synthesizes_read_and_write_tools_skipping_ping_scan_echo() {
+    fn synthesizes_read_and_write_tools_skipping_ping_scan_history_echo() {
         let bridge: BridgeId = "chat-primary".parse().expect("bridge id");
         let tools = tools_from_hellos(&[(bridge.clone(), sample_hello("chat"))]);
         let names: Vec<&str> = tools.iter().map(|t| t.mcp_name.as_str()).collect();

@@ -2,6 +2,7 @@
 //! and what the SDK hands back to it, [`Ctx`].
 
 use std::future::Future;
+use std::ops::RangeInclusive;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,16 +21,16 @@ use armageddon_proto::text::Bounded;
 use armageddon_proto::vocab::{StandardActionKind, StandardRequestKind};
 use armageddon_proto::{
     ActionKind, BridgeState, ErrorCode, Event, EventKind, IdempotencyKey, PreconditionName,
-    RequestKind, ScanReport, ScanStatus, StatusPush, System, Timestamp, Window,
+    RequestId, RequestKind, ScanReport, ScanStatus, StatusPush, System, Timestamp, Window,
 };
 use serde_json::Value;
 
 use super::actions::{Acted, outcome_of};
 use super::keys::SettleError;
 use super::log::Level;
-use super::outbox::{DEFAULT_CAP, Kind, NewItem, PushError};
+use super::outbox::{DEFAULT_CAP, PushError};
 use super::requests::Answered;
-use super::scans::Scanned;
+use super::scans::{Past, Scanned};
 use super::settings::{SecretStore, Settings};
 use super::shared::{Described, Shared};
 
@@ -148,13 +149,34 @@ pub trait Bridge: Send + Sync + 'static {
         async { Scanned::failed(ErrorCode::Unavailable, "this bridge doesn't scan") }
     }
 
-    /// Answers a request of a kind [`Describe::request`] declared (SPEC §13): never `scan` or
-    /// `test.ping`, which the SDK answers. Requests are read-only: change nothing outside to
-    /// answer one. `thread` and `search` answer [`Answered::events`]; `object` and
+    /// Scans one past window of one scope, for an import that the person asked for (SPEC §11.5):
+    /// up to [`Options::history_step`] long, and never in the way of the normal scans, which it
+    /// can run beside. By default it is one [`scan`](Bridge::scan) of that window. A bridge
+    /// whose source needs other queries that far back, or allows more of them, has its own.
+    ///
+    /// When the source keeps nothing older than some point in the window, answer what there is
+    /// after it, with [`Past::since`]: the person is told which dates could be covered. When a
+    /// window has too much in it, answer what was read as [`Scanned::partial`]: a shorter one is
+    /// asked for next.
+    ///
+    /// One runs at a time, for at most [`Options::scan_timeout`] and until the request's
+    /// deadline. It is dropped where it waits when the person cancels or the bridge stops.
+    fn history(
+        &self,
+        scope: &Scope,
+        window: Window,
+        ctx: &Ctx,
+    ) -> impl Future<Output = Past> + Send {
+        async move { self.scan(scope, window, ctx).await.into() }
+    }
+
+    /// Answers a request of a kind [`Describe::request`] declared (SPEC §13): never `scan`,
+    /// `history` or `test.ping`, which the SDK answers. Requests are read-only: change nothing
+    /// outside to answer one. `thread` and `search` answer [`Answered::events`]; `object` and
     /// `change.diff` a result of their shape. Several may run at once, up to
     /// [`Options::max_in_flight`], each until its deadline: one still running then is cut off,
-    /// and fails `expired`. The SDK sets each event's `request_id`, and pushes the events before
-    /// the outcome.
+    /// and fails `expired`, as one that the daemon cancels does at once. The SDK sets each
+    /// event's `request_id`, and pushes the events before the outcome.
     fn request(&self, call: &RequestCall, ctx: &Ctx) -> impl Future<Output = Answered> + Send {
         let _ = (call, ctx);
         async { Answered::failed(ErrorCode::Internal, "this bridge answers no requests") }
@@ -163,7 +185,7 @@ pub trait Bridge: Send + Sync + 'static {
     /// Problems with a request's params, beyond what its kind's schema says: each one's path
     /// below `params`. Any problem refuses the request with `422 invalid_params` (SPEC §9.6). A
     /// standard kind's params are already read by its schema; a vendor kind's are checked only
-    /// here. Never called for `scan` or `test.ping`.
+    /// here. Never called for `scan`, `history` or `test.ping`.
     fn check_params(&self, _call: &RequestCall) -> Vec<Problem> {
         Vec::new()
     }
@@ -202,6 +224,10 @@ pub trait Bridge: Send + Sync + 'static {
 /// The upper bound on [`Options::max_concurrent_scans`].
 const MAX_CONCURRENT_SCANS: usize = 16;
 
+/// The bounds on [`Options::history_step`], which hello says in whole seconds.
+const HISTORY_STEPS: RangeInclusive<Duration> =
+    Duration::from_secs(1)..=Duration::from_secs(366 * 24 * 60 * 60);
+
 /// How the SDK runs a bridge.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Options {
@@ -220,6 +246,9 @@ pub struct Options {
     /// How many distinct scopes may be scanned at once (1..=16, default 1). The same scope
     /// is never scanned concurrently with itself.
     pub max_concurrent_scans: usize,
+    /// The longest window that [`Bridge::history`] is asked for at once (a second to 366 days,
+    /// default a day), declared in hello (SPEC §8.1).
+    pub history_step: Duration,
 }
 
 impl Default for Options {
@@ -231,6 +260,7 @@ impl Default for Options {
             scan_step: Duration::from_secs(60 * 60),
             scan_timeout: Duration::from_secs(10 * 60),
             max_concurrent_scans: 1,
+            history_step: Duration::from_secs(24 * 60 * 60),
         }
     }
 }
@@ -401,8 +431,8 @@ impl Describe {
         self
     }
 
-    /// A standard request kind it answers (SPEC §13.4). `scan` and `test.ping` are the SDK's:
-    /// `scan` is declared once a scope has an interval.
+    /// A standard request kind it answers (SPEC §13.4). `scan`, `history` and `test.ping` are
+    /// the SDK's: the first two are declared once a scope has an interval.
     pub fn request(mut self, kind: impl Into<String>) -> Self {
         self.requests.push(Asked {
             kind: kind.into(),
@@ -666,6 +696,12 @@ impl Describe {
                 format!("between 1 and {MAX_CONCURRENT_SCANS}"),
             ));
         }
+        if !HISTORY_STEPS.contains(&options.history_step) {
+            problems.push(Problem::new(
+                "options.history_step",
+                "between a second and 366 days",
+            ));
+        }
         problems.extend(self.precondition_problems);
         if self.preconditions.len() > MAX_KINDS {
             problems.push(Problem::new(
@@ -704,6 +740,7 @@ impl Describe {
             scan_step: options.scan_step,
             scan_timeout: options.scan_timeout,
             max_concurrent_scans: options.max_concurrent_scans,
+            history_step: options.history_step,
         })
     }
 }
@@ -781,22 +818,39 @@ impl Configured {
 
 /// The SDK, as a bridge's own code sees it.
 #[derive(Clone, Debug)]
-pub struct Ctx(pub(crate) Arc<Shared>);
+pub struct Ctx {
+    pub(crate) shared: Arc<Shared>,
+    /// The `history` request it was made for. What the bridge pushes through it carries the
+    /// request's id, and moves no scope's point to resume from.
+    past: Option<RequestId>,
+}
 
 impl Ctx {
+    pub(crate) fn new(shared: Arc<Shared>) -> Self {
+        Self { shared, past: None }
+    }
+
+    /// For [`Bridge::history`].
+    pub(crate) fn past(shared: Arc<Shared>, request: RequestId) -> Self {
+        Self {
+            shared,
+            past: Some(request),
+        }
+    }
+
     /// The wall clock the SDK runs on.
     pub fn now(&self) -> Timestamp {
-        self.0.clock.now()
+        self.shared.clock.now()
     }
 
     /// The bridge's own folder (SPEC §7.2).
     pub fn state_dir(&self) -> &Path {
-        &self.0.state_dir
+        &self.shared.state_dir
     }
 
     /// One line in the bridge's log. Never put a secret in one (SPEC §19).
     pub fn log(&self, level: Level, text: impl AsRef<str>) {
-        self.0.log.line(level, text);
+        self.shared.log.line(level, text);
     }
 
     /// The bridge's state, as health shows it and the daemon is told (SPEC §8.5). The latest
@@ -807,7 +861,7 @@ impl Ctx {
         message: Option<String>,
         until: Option<Timestamp>,
     ) {
-        self.0.set_status(StatusPush {
+        self.shared.set_status(StatusPush {
             state,
             message,
             until,
@@ -817,7 +871,7 @@ impl Ctx {
     /// Something hello announces has changed (scopes, the account): configure runs again, and
     /// hello follows (SPEC §7.5).
     pub fn reconfigure(&self) {
-        self.0.request_configure();
+        self.shared.request_configure();
     }
 
     /// Settles an action whose outcome was `unknown`, once the bridge finds out what happened
@@ -832,20 +886,29 @@ impl Ctx {
             return Err(SettleError::NotAnOutcome);
         }
         let outcome = outcome_of(key, acted, self.now());
-        let keys = self.0.keys.clone();
+        let keys = self.shared.keys.clone();
         let key = key.clone();
         tokio::task::spawn_blocking(move || keys.settle(&key, &outcome))
             .await
             .map_err(|e| SettleError::Io(std::io::Error::other(e)))??;
-        self.0.wake.notify_one();
+        self.shared.wake.notify_one();
         Ok(())
     }
 
     /// Pushes events that belong to no scan, such as a webhook's. When it returns `Ok`, they
     /// are on disk and will be delivered at least once. When it returns [`PushError::Io`], part
     /// of the call may still be delivered after a restart: pushing the same ids again is safe.
-    pub async fn push_events(&self, events: Vec<Event>) -> Result<(), PushError> {
-        self.0.push(Shared::event_items(&events, None)?).await
+    pub async fn push_events(&self, mut events: Vec<Event>) -> Result<(), PushError> {
+        self.stamp(&mut events);
+        self.shared.push(Shared::event_items(&events, None)?).await
+    }
+
+    fn stamp(&self, events: &mut [Event]) {
+        if let Some(request) = &self.past {
+            for event in events {
+                event.request_id = Some(request.clone());
+            }
+        }
     }
 
     /// Pushes a scan's events and its report together: the events are delivered first, and
@@ -855,46 +918,39 @@ impl Ctx {
     ///
     /// A `complete` report moves where the SDK's scans of its scope resume to the end of its
     /// window, by the rule the SDK's own scans follow: once it is in the outbox. A bridge that
-    /// backfills or scans its own way isn't scanned over again.
+    /// backfills or scans its own way isn't scanned over again. One pushed from
+    /// [`Bridge::history`] is about the past, and moves nothing.
     ///
     /// At the outbox's cap the call is refused whole ([`PushError::Full`]) and nothing of it is
     /// kept: report the scan `failed` instead (a call with no events is always taken), and
     /// scan the window again later. After [`PushError::Io`], part of the call may still be
     /// delivered after a restart, so scanning the window again with the same ids is safe.
-    pub async fn push_scan(&self, events: Vec<Event>, report: ScanReport) -> Result<(), PushError> {
-        let problems = report.check();
-        if let Some(problem) = problems.first() {
-            return Err(PushError::Encode(format!(
-                "{}: {}",
-                problem.path, problem.message
-            )));
+    pub async fn push_scan(
+        &self,
+        mut events: Vec<Event>,
+        mut report: ScanReport,
+    ) -> Result<(), PushError> {
+        self.stamp(&mut events);
+        if let Some(request) = &self.past {
+            report.request_id = Some(request.clone());
         }
-        let mut items = Shared::event_items(&events, Some(&report))?;
-        let report_item = NewItem {
-            kind: Kind::Scan,
-            scan: Some(report.scan_id.clone()),
-            body: serde_json::to_vec(&report).map_err(|e| PushError::Encode(e.to_string()))?,
-        };
-        if self.0.described.faults.report_before_events {
-            items.insert(0, report_item);
-        } else {
-            items.push(report_item);
-        }
-        self.0.push(items).await?;
-        if report.status == ScanStatus::Complete {
-            self.0.scans.queued(&report.scope, report.window.to());
+        self.shared
+            .push(self.shared.scan_items(&events, &report)?)
+            .await?;
+        if report.status == ScanStatus::Complete && self.past.is_none() {
+            self.shared.scans.queued(&report.scope, report.window.to());
         }
         Ok(())
     }
 
     /// Waits `duration` on the SDK's clock, so a test's clock moves it.
     pub async fn sleep(&self, duration: Duration) {
-        self.0.clock.sleep(duration).await;
+        self.shared.clock.sleep(duration).await;
     }
 
     /// Whether events are being refused at the outbox's cap.
     pub fn outbox_full(&self) -> bool {
-        self.0.outbox_full()
+        self.shared.outbox_full()
     }
 }
 
@@ -1032,6 +1088,29 @@ mod tests {
                 })
                 .unwrap();
             assert_eq!(described.max_concurrent_scans, good);
+        }
+    }
+
+    #[test]
+    fn history_step_must_be_in_range() {
+        let check = |history_step| {
+            Describe::new("Echoes", "0.1.0", "echo").check(&Options {
+                history_step,
+                ..Options::default()
+            })
+        };
+        let day = Duration::from_secs(24 * 60 * 60);
+        for bad in [
+            Duration::ZERO,
+            Duration::from_millis(999),
+            day * 366 + Duration::from_secs(1),
+        ] {
+            let problems = check(bad).unwrap_err();
+            let paths: Vec<&str> = problems.iter().map(|p| p.path.as_str()).collect();
+            assert_eq!(paths, ["options.history_step"], "{bad:?}");
+        }
+        for good in [Duration::from_secs(1), day, day * 366] {
+            assert_eq!(check(good).unwrap().history_step, good);
         }
     }
 }

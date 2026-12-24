@@ -131,6 +131,42 @@ async fn real_scans_of_the_last_hour() {
     }
 }
 
+/// What an import asks for: a week, and one from before a free plan's 90 days.
+#[tokio::test]
+#[ignore = "runs the real claude many times"]
+async fn real_past_windows() {
+    let workdir = tempfile::tempdir().unwrap();
+    let session = live_session(workdir.path()).await;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let epoch = Timestamp::parse("1970-01-01T00:00:00Z").unwrap().as_jiff();
+    let days_ago = |days: u64| {
+        let day = Duration::from_secs(24 * 60 * 60);
+        let at = now - day * u32::try_from(days).unwrap();
+        Timestamp::from(epoch.checked_add(at).unwrap())
+    };
+    let mut scopes = vec!["dms".to_owned(), "mentions".to_owned()];
+    let channel = std::env::var("SLACK_LIVE_CHANNEL").ok();
+    scopes.extend(channel.iter().map(|id| format!("channel:{id}")));
+    for scope in &scopes {
+        for (from, to) in [(7, 0), (100, 93)] {
+            let started = Instant::now();
+            let window = Window::new(days_ago(from), days_ago(to)).unwrap();
+            let limits = slack_bridge::scan::Limits::default();
+            let result =
+                slack_bridge::scan::history(&session, scope, window, days_ago(0), limits).await;
+            println!(
+                "{scope}, {from} days ago: {:?}, {:?}, missed {:?}, since {:?}",
+                kinds(&result.read.found.events),
+                started.elapsed(),
+                result.read.missed,
+                result.since
+            );
+            assert!(result.read.stopped.is_none());
+            assert!(result.read.missed.is_empty());
+        }
+    }
+}
+
 #[tokio::test]
 #[ignore = "runs the real claude a few times"]
 async fn real_requests() {

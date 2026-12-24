@@ -185,7 +185,11 @@ impl State {
         let said = said.filter(|t| push(t).is_none_or(|n| Some(n) == newest));
         let own = said.max_by_key(|t| t.at).or_else(|| {
             let answered = along.iter().find(|t| t.event == answers);
-            answered.or(along.iter().max_by_key(|t| t.at)).copied()
+            let event = |t: &Told| crate::splunk::event(&self.events, t.event?);
+            let newest = along
+                .iter()
+                .max_by_key(|t| (t.at, event(t).map(stale::rank)));
+            answered.or(newest).copied()
         });
         own.into_iter().chain(reports).max_by_key(|t| t.at)
     }
@@ -215,8 +219,9 @@ impl State {
             let same = events.iter().filter(|o| topic(o) == about);
             let state = state(|field| {
                 let known = |until| {
-                    let all = same.clone().filter_map(|o| known(o, field, until));
-                    Some(all.max_by_key(|(since, _)| *since)?.1)
+                    let all = same.clone();
+                    let all = all.filter_map(|o| Some((known(o, field, until)?, stale::rank(o))));
+                    Some(all.max_by_key(|((since, _), rank)| (*since, *rank))?.0.1)
                 };
                 let value = last(&about, field, Some(a.event));
                 let value = value.or_else(|| known(observed));
@@ -227,9 +232,13 @@ impl State {
         all.into()
     }
 
-    /// The last commit or status of an item that the app has read anywhere.
+    /// The last commit or status of an item that the app has read anywhere. What an import has
+    /// brought doesn't count: a draft can't be outdated by it.
     pub(super) fn current(&self, about: &About, field: usize) -> Option<Known<'_>> {
-        let events = self.events.iter().filter(|e| stale::is_about(e, about));
+        let events = self
+            .events
+            .iter()
+            .filter(|e| (!e.imported || e.moved[field].is_some()) && stale::is_about(e, about));
         let seen = stale::newest(events, field);
         let told = self.proposals.iter().filter_map(|p| {
             // What has arrived while the bridge was at work can be newer than its answer. A draft

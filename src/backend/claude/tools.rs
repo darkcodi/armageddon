@@ -10,11 +10,15 @@ use armageddon_proto::local_api::proposals::MAX_WHY_NOW_CHARS;
 /// What the schemas of the bridges' own kinds may take in one turn.
 const SCHEMA_BYTES: usize = 64 * 1024;
 
-pub(super) fn specs(connections: &[Connection]) -> Vec<DynamicToolSpec> {
+/// `actions` only for an agent that may propose some.
+pub(super) fn specs<'a>(
+    connections: impl IntoIterator<Item = &'a Connection>,
+    actions: bool,
+) -> Vec<DynamicToolSpec> {
     let mut used = Default::default();
     let mut room = SCHEMA_BYTES;
     let mut tools = vec![];
-    for c in connections.iter().filter(|c| protocol::ready(c)) {
+    for c in connections.into_iter().filter(|c| protocol::ready(c)) {
         let id = host::bridge(c.id);
         let Ok(bridge) = id.parse::<armageddon_proto::ids::BridgeId>() else {
             continue;
@@ -29,7 +33,8 @@ pub(super) fn specs(connections: &[Connection]) -> Vec<DynamicToolSpec> {
         );
         let hello = c.wire.as_ref().and_then(|w| w.hello.as_ref());
         let reads = c.reads.iter().map(|k| (k, true));
-        for (kind, read) in reads.chain(c.actions.iter().map(|k| (k, false))) {
+        let writes = c.actions.iter().filter(|_| actions).map(|k| (k, false));
+        for (kind, read) in reads.chain(writes) {
             if c.policies.get(kind) == Some(&Policy::Never) {
                 continue;
             }

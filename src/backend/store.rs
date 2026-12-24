@@ -249,10 +249,17 @@ impl Store {
             CREATE TABLE IF NOT EXISTS records (kind TEXT NOT NULL, id INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY(kind,id));
             PRAGMA user_version=1; COMMIT;").map_err(err)?;
         let store = Self { db, _lock: lock };
-        let mut s = store
-            .rows("metadata")?
-            .pop()
-            .unwrap_or_else(State::new_profile);
+        let mut s: State = if let Some(saved) = store.rows("metadata")?.pop() {
+            saved
+        } else {
+            // Every commit writes the metadata, so nobody has got as far as the first page.
+            let mut new = State::new_profile();
+            // Whoever had a v0.3 workspace isn't new here. Its backup still says so after a crash.
+            if dir.join(V03_BACKUP).try_exists().map_err(err)? {
+                new.setup = Default::default();
+            }
+            new
+        };
         macro_rules! load {($($field:ident),*)=>{$(s.$field=store.rows(stringify!($field))?.into();)*}}
         load!(
             streams,
@@ -264,7 +271,8 @@ impl Store {
             tasks,
             log_rules,
             log_wakes,
-            guidelines
+            guidelines,
+            reviews
         );
         Ok((store, s))
     }
@@ -342,7 +350,8 @@ impl Store {
             tasks,
             log_rules,
             log_wakes,
-            guidelines
+            guidelines,
+            reviews
         );
         tx.commit().map_err(err)
     }

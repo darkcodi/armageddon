@@ -23,6 +23,9 @@ const MAX_STDERR: usize = 32 * 1024;
 const IO_ERROR: &str = "Lost communication with Claude Code. Check the installation and retry.";
 const FAILED: &str = "Claude Code failed. Check your Claude login, CLI version and usage limits.";
 const INVALID: &str = "Claude Code returned an invalid or incomplete result. Retry this turn.";
+pub(crate) const NOT_STARTED: &str =
+    "Could not start claude. Install Claude Code on PATH and sign in.";
+pub(crate) const TIMED_OUT: &str = "Claude Code timed out. Retry this turn.";
 pub(crate) const MISSING_SESSION: &str = "Claude Code could not find the Lead transcript.";
 
 /// Use only for a child started with CommandExt::process_group(0).
@@ -238,7 +241,7 @@ fn exchange(
             Stdio::null()
         })
         .spawn()
-        .map_err(|_| "Could not start claude. Install Claude Code on PATH and sign in.")?;
+        .map_err(|_| NOT_STARTED)?;
     let mut child = Managed(child);
     let mut stdin = child.0.stdin.take();
     let mut stdout = child.0.stdout.take().ok_or(IO_ERROR)?;
@@ -260,7 +263,7 @@ fn exchange(
             return Err("Cancelled".into());
         }
         if start.elapsed() >= timeout {
-            return Err("Claude Code timed out. Retry this turn.".into());
+            return Err(TIMED_OUT.into());
         }
         if let Some(pipe) = &mut stdin {
             match pipe.write(input) {

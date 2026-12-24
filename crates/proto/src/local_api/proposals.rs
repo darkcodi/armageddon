@@ -392,14 +392,17 @@ pub enum Author {
 pub enum AgentKind {
     Categorizer,
     Hat,
+    /// The Sorting Hat at work on one review of what a search has found.
+    Discovery,
     Lead,
     Subagent,
 }
 
 impl AgentKind {
-    pub const ALL: [AgentKind; 4] = [
+    pub const ALL: [AgentKind; 5] = [
         AgentKind::Categorizer,
         AgentKind::Hat,
+        AgentKind::Discovery,
         AgentKind::Lead,
         AgentKind::Subagent,
     ];
@@ -409,6 +412,7 @@ impl AgentKind {
         match self {
             Self::Categorizer => "categorizer",
             Self::Hat => "hat",
+            Self::Discovery => "discovery",
             Self::Lead => "lead",
             Self::Subagent => "subagent",
         }

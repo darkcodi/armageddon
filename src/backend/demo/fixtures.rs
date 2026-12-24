@@ -36,6 +36,8 @@ fn time(start: Time, clock: &str) -> Result<Time, &'static str> {
 pub(super) fn seed(start: Time) -> Result<State, &'static str> {
     let mut s = State {
         demo: true,
+        // Its work is all there.
+        setup: Default::default(),
         ..State::new_profile()
     };
     s.settings.tools.extend([
@@ -81,6 +83,7 @@ pub(super) fn seed(start: Time) -> Result<State, &'static str> {
         });
     }
     super::connections::seed(&mut s, start);
+    super::past::seed(&mut s, start, AUTH);
     deliveries(&mut s, start)?;
     conversations(&mut s, start)?;
     proposals(&mut s)?;
@@ -268,7 +271,8 @@ fn deliveries(s: &mut State, start: Time) -> Result<(), &'static str> {
                 title: title.into(),
                 body: body.into(),
                 ..Default::default()
-            },
+            }
+            .into(),
             ..Default::default()
         });
     }
@@ -324,7 +328,7 @@ fn conversations(s: &mut State, start: Time) -> Result<(), &'static str> {
         } else {
             s.events
                 .iter()
-                .filter(|e| e.links.contains(&stream))
+                .filter(|e| e.links.contains(&stream) && !e.imported)
                 .map(|e| e.id)
                 .collect()
         };
@@ -505,7 +509,8 @@ fn proposals(s: &mut State) -> Result<(), &'static str> {
 }
 
 fn batches(s: &mut State, start: Time) -> Result<(), &'static str> {
-    let mut cursor = 0;
+    // Imports are never sorted by themselves. They came first.
+    let mut cursor = s.events.iter().take_while(|e| e.imported).count();
     for clock in [
         "07:50", "08:02", "08:16", "08:18", "08:27", "08:31", "08:37", "08:51", "09:06", "09:20",
         "09:33", "09:38", "09:40", "09:44",

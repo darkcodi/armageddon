@@ -159,10 +159,14 @@ pub enum McpTool {
     UpdateWorkstreamProposal,
     WithdrawWorkstreamProposal,
     MergeWorkstreamProposals,
+    FindRelatedEvents,
+    FindRelated,
+    ReviewGet,
+    ReviewEdit,
 }
 
 impl McpTool {
-    pub const ALL: [McpTool; 21] = [
+    pub const ALL: [McpTool; 25] = [
         McpTool::EventsSearch,
         McpTool::EventsGet,
         McpTool::WorkstreamGet,
@@ -184,6 +188,10 @@ impl McpTool {
         McpTool::UpdateWorkstreamProposal,
         McpTool::WithdrawWorkstreamProposal,
         McpTool::MergeWorkstreamProposals,
+        McpTool::FindRelatedEvents,
+        McpTool::FindRelated,
+        McpTool::ReviewGet,
+        McpTool::ReviewEdit,
     ];
 
     /// The name `armctl mcp` gives the tool.
@@ -210,6 +218,10 @@ impl McpTool {
             McpTool::UpdateWorkstreamProposal => "update_workstream_proposal",
             McpTool::WithdrawWorkstreamProposal => "withdraw_workstream_proposal",
             McpTool::MergeWorkstreamProposals => "merge_workstream_proposals",
+            McpTool::FindRelatedEvents => "find_related_events",
+            McpTool::FindRelated => "find_related",
+            McpTool::ReviewGet => "review_get",
+            McpTool::ReviewEdit => "review_edit",
         }
     }
 

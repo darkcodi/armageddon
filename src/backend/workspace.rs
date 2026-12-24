@@ -151,7 +151,7 @@ impl State {
         p.at = now();
         p.revision = 1;
         self.message(
-            p.stream,
+            self.thread(&p),
             "Proposal",
             String::new(),
             p.events.clone(),
@@ -161,7 +161,7 @@ impl State {
         self.proposals.push(p);
         id
     }
-    fn create(&mut self, name: &str) -> Result<Id, String> {
+    pub(super) fn create(&mut self, name: &str) -> Result<Id, String> {
         let name = text(name.trim(), 200)?;
         let id = self.id();
         self.streams.push(Workspace {
@@ -282,6 +282,7 @@ impl State {
             .ok_or("No active workstream")?;
         s.archived = true;
         self.archive_log_rules(id);
+        self.close_reviews_of(id);
         if self.log_wakes.iter().any(|w| w.id == id) {
             self.log_wakes.retain(|w| w.id != id);
         }
@@ -298,7 +299,7 @@ impl State {
         }
         Ok(())
     }
-    fn guideline(
+    pub(super) fn guideline(
         &mut self,
         id: Id,
         revision: u64,
@@ -398,7 +399,7 @@ impl State {
         Ok(())
     }
     /// What `relink` does, except for waking the workstream that the event joins.
-    fn move_event(
+    pub(super) fn move_event(
         &mut self,
         event: Id,
         revision: u64,
@@ -407,11 +408,8 @@ impl State {
         wake_removed: bool,
     ) -> Result<(), String> {
         current(remove != add && add.is_none_or(|id| id != 0 && self.active(id)))?;
-        let e = self
-            .events
-            .iter_mut()
-            .find(|e| e.id == event && e.revision == revision)
-            .ok_or("Event changed. Review the current links.")?;
+        let e = self.event_mut(event).filter(|e| e.revision == revision);
+        let e = e.ok_or("Event changed. Review the current links.")?;
         if let Some(old) = remove {
             current(e.links.contains(&old))?;
             e.links.retain(|id| *id != old);
@@ -700,6 +698,18 @@ impl State {
                 next.parent = t.parent;
                 next.recheck = t.recheck;
             }
+            Stop(id) | Retry(id)
+                if let Some(review) = self
+                    .tasks
+                    .iter()
+                    .find(|t| t.id == id)
+                    .and_then(|t| t.review) =>
+            {
+                self.review_command(match c {
+                    Stop(_) => StopReview(review),
+                    _ => RetryReview(review),
+                })?;
+            }
             Stop(id) | Retry(id) => {
                 let stop = matches!(c, Stop(_));
                 let t = self
@@ -856,6 +866,9 @@ impl State {
             .position(|p| p.id == id && p.revision == revision)
             .ok_or("This proposal changed. Check the updated version.")?;
         let p = self.proposals[i].clone();
+        if matches!(p.change, Change::Read(_)) {
+            self.lookup_decided(i);
+        }
         let row = &mut self.proposals[i];
         row.revision += 1;
         if p.status == Status::Unknown {
@@ -944,6 +957,7 @@ impl State {
             row.status = Status::Rejected;
             let bridge_replied = p.requester.is_some() && matches!(p.change, Change::Read(_));
             if bridge_replied {
+                self.lookup_declined(i);
                 self.bridge_reply(i, "The person declined this read. Do not repeat it.".into());
             }
             if p.change == Change::Create {
@@ -1168,6 +1182,11 @@ impl State {
             .tasks
             .iter()
             .any(|t| t.role == "Sort" && !terminal(&t.status));
+        if self.setup.holding {
+            // Whatever has come in, however urgent, waits with `pending` for the end of the setup.
+            self.sort_at = None;
+            return;
+        }
         let plan = crate::splunk::plan(self.events.iter().filter(|e| e.pending), true);
         let q: Vec<_> = plan
             .selected
@@ -1196,6 +1215,9 @@ impl State {
         }
     }
     pub(super) fn begin_sort(&mut self) -> Result<(), String> {
+        if self.setup.holding {
+            return Err("Sorting starts when you finish or skip the setup.".into());
+        }
         self.refresh_deadline();
         current(!self.sorting && self.sort_at.is_some())?;
         if self.cached_logs(now())? {

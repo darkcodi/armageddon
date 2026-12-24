@@ -47,7 +47,7 @@ pub const ANSI_C_QUOTE: &str =
     "ANSI-C quoting ($'...') can't be checked against Armageddon's sandbox policy.";
 
 /// The hook as a session's `--settings` runs it:
-/// `armctl hook --kind <lead|subagent> --capability <read_only|write_folders> [--write-dir <dir>]... [--deny-read <dir>]... [--api-socket <sock>] [--allow-tool <tool>]... [--allow-mcp <server>]...`
+/// `armctl hook --kind <hat|discovery|lead|subagent> --capability <read_only|write_folders> [--write-dir <dir>]... [--deny-read <dir>]... [--api-socket <sock>] [--allow-tool <tool>]... [--allow-mcp <server>]...`
 pub fn command(
     armctl: &str,
     kind: AgentKind,
@@ -283,7 +283,8 @@ pub(crate) fn in_fence(fence: &Fence, tool: &str, class: Class) -> bool {
     let spec = RoleSpec::of(fence.kind, fence.capability);
     match class {
         Class::Mcp(t) => spec.mcp_tools().any(|m| m == t),
-        Class::DynamicRead | Class::DynamicPropose => spec.allows_dynamic_tools(),
+        Class::DynamicRead => spec.reads_bridges(),
+        Class::DynamicPropose => spec.proposes_actions(),
         Class::ExternalMcp => external_mcp_server(tool).is_some_and(|srv| {
             fence
                 .allowed_mcps

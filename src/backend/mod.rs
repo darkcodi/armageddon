@@ -5,18 +5,22 @@ mod bridges;
 pub(crate) mod claude;
 mod code;
 pub(crate) mod demo;
+mod discover;
+mod imports;
 mod mcp;
 mod native;
 mod notifications;
 pub(crate) mod protocol;
+mod review;
 mod routing;
+mod setup;
 mod signals;
 mod splunk;
 mod stale;
 pub(crate) mod start;
 mod store;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod told;
 mod tools;
 mod undelivered;
@@ -45,6 +49,9 @@ enum Update {
     Turn(Id, Records<Connection>, Box<Result<agents::Turn, String>>),
     Progress(Id, String),
     Action(Id, Result<String, String>),
+    /// What the search in the stored events says, for the turn of a review.
+    Search(Id, Box<discover::News>),
+    Agent(crate::setup::Readiness),
 }
 struct Job {
     cancel: Arc<AtomicBool>,
@@ -83,12 +90,7 @@ impl Backend {
         dir: &std::path::Path,
         show: Option<notifications::Show>,
     ) -> Result<(Self, Arc<State>), String> {
-        let (mut store, mut state) = Store::open(dir)?;
-        let old = state.clone();
-        state.recover();
-        state.pause_direct_connections();
-        store.commit(&old, &state)?;
-        let initial = Arc::new(state);
+        let (store, initial) = open_profile(dir)?;
         let (tx, rx) = bounded(128);
         let closing = Arc::new(AtomicBool::new(false));
         let notifier = show.and_then(|show| {
@@ -101,7 +103,7 @@ impl Backend {
         let view = shared.clone();
         let s = initial.clone();
         let shutdown = closing.clone();
-        let sessions = dir.join("lead-sessions");
+        let dir = dir.to_owned();
         let (running, ended) = tokio::sync::oneshot::channel();
         let handle = thread::Builder::new()
             .name("workspace".into())
@@ -109,25 +111,7 @@ impl Backend {
                 // Dropped after the engine, so its bridges have ended and its profile is closed.
                 let _running = running;
                 let (out, results) = bounded(64);
-                let mut engine = Engine {
-                    protocol: protocol::Manager::new(
-                        sessions.with_file_name("bridges"),
-                        out.clone(),
-                        &s,
-                    ),
-                    sessions,
-                    closing: shutdown,
-                    store,
-                    state: s,
-                    view,
-                    ctx,
-                    jobs: HashMap::new(),
-                    permissions: HashMap::new(),
-                    out,
-                    sort_retry: 0,
-                    last_tick: now(),
-                    halted: false,
-                };
+                let mut engine = Engine::new(dir, store, s, out, shutdown, view, ctx);
                 engine.run(rx, results);
             })
             .map_err(|e| e.to_string())?;
@@ -169,6 +153,15 @@ impl Drop for Backend {
         }
     }
 }
+/// A stored profile as it is after a start.
+fn open_profile(dir: &std::path::Path) -> Result<(Store, Arc<State>), String> {
+    let (mut store, mut state) = Store::open(dir)?;
+    let old = state.clone();
+    state.recover();
+    state.pause_direct_connections();
+    store.commit(&old, &state)?;
+    Ok((store, Arc::new(state)))
+}
 const INTERRUPTED: &str = "Timer interrupted. Review before sending.";
 impl State {
     fn hold(&mut self) {
@@ -204,6 +197,7 @@ impl State {
                 m.author = "Subagent".into();
             }
         }
+        let mut cut_off = vec![];
         for t in &mut self.tasks {
             if matches!(t.role.as_str(), "Investigator" | "Reviewer" | "Coder") {
                 t.capability = if t.role == "Coder" {
@@ -218,6 +212,7 @@ impl State {
                 && (t.status != "Queued" || t.role == "Sort")
             {
                 t.status = "Interrupted".into();
+                cut_off.push(t.id);
             }
         }
         // Drop retired connections before scheduling work. Keep their events and links.
@@ -253,12 +248,14 @@ impl State {
                 c.last_scan = 0;
             }
         }
-        for p in &mut self.proposals {
+        let mut lost = vec![];
+        for (idx, p) in self.proposals.iter_mut().enumerate() {
             if web::obsolete(p) {
                 workspace::stale(p, web::CHANGED);
             }
             if p.status == Status::Sending {
                 p.status = if matches!(p.change, Change::Read(_)) {
+                    lost.push(idx);
                     Status::Failed
                 } else {
                     Status::Unknown
@@ -270,23 +267,49 @@ impl State {
         for id in retired {
             self.invalidate(id);
         }
+        self.recover_reviews(&cut_off, &lost);
         self.date_drafts();
         self.review_changes(None);
         self.report_children();
+        self.resume_setup();
         self.refresh_deadline()
     }
     fn command(&mut self, c: Command) -> Result<(), String> {
         if !matches!(c, Command::Draft(..)) {
             self.notice.clear();
         }
+        let last = self.reviews.last().map(|r| r.id);
+        let finds = matches!(c, Command::FindWork { .. });
         match c {
             Command::Connect { .. }
             | Command::Scan(_)
             | Command::Enable(..)
             | Command::Disconnect(_)
-            | Command::Policy(..) => self.bridge(c),
-            _ => self.workspace(c),
+            | Command::Import(..)
+            | Command::CancelImport(_)
+            | Command::Policy(..) => self.bridge(c)?,
+            Command::Setup(m) => self.move_setup(m)?,
+            Command::CheckAgent => self.ask_agent(),
+            Command::FindWork { .. }
+            | Command::FindRelated { .. }
+            | Command::EditReview { .. }
+            | Command::UndoReview { .. }
+            | Command::AskReview { .. }
+            | Command::WidenReview { .. }
+            | Command::RetryReview(_)
+            | Command::StopReview(_)
+            | Command::CloseReview(_)
+            | Command::ConfirmReview { .. } => self.review_command(c)?,
+            _ => self.workspace(c)?,
         }
+        if finds
+            && let Some(new) = self.reviews.last().map(|r| r.id)
+            && Some(new) != last
+        {
+            self.setup_review(new);
+        }
+        self.follow_setup();
+        Ok(())
     }
 }
 
@@ -300,24 +323,72 @@ struct Engine {
     ctx: Context,
     jobs: HashMap<Id, Job>,
     permissions: HashMap<Id, tokio::sync::oneshot::Sender<bool>>,
+    /// Asks Claude Code whether it is signed in.
+    check: Option<JoinHandle<()>>,
     out: Sender<Update>,
     sort_retry: Time,
     last_tick: Time,
     halted: bool,
+    /// When the app started, and the last ID from before.
+    started: (Time, Id),
 }
 impl Engine {
+    fn new(
+        dir: std::path::PathBuf,
+        store: Store,
+        state: Arc<State>,
+        out: Sender<Update>,
+        closing: Arc<AtomicBool>,
+        view: View,
+        ctx: Context,
+    ) -> Self {
+        let started = (now(), state.next);
+        Self {
+            protocol: protocol::Manager::new(dir.join("bridges"), out.clone(), &state),
+            sessions: dir.join("lead-sessions"),
+            closing,
+            store,
+            state,
+            view,
+            ctx,
+            jobs: HashMap::new(),
+            permissions: HashMap::new(),
+            check: None,
+            out,
+            sort_retry: 0,
+            last_tick: now(),
+            halted: false,
+            started,
+        }
+    }
+    /// Does what the window asks for.
+    fn obey(&mut self, c: Command) {
+        match c {
+            Command::ConnectBuiltin {
+                source,
+                name,
+                previous,
+                settings,
+                history,
+            } => self.connect(source, name, previous, *settings, history),
+            Command::BridgeSettings(id, rev, put) => self.configure(id, rev, *put),
+            Command::Scan(id) => self.scan_bridge(id),
+            Command::CancelImport(id) => self.cancel_import(id),
+            Command::ReviewDiff {
+                id,
+                revision,
+                explicit,
+            } => self.review_diff(id, revision, explicit),
+            c => {
+                self.change(|s| s.command(c));
+            }
+        }
+    }
     fn run(&mut self, rx: Receiver<Command>, results: Receiver<Update>) {
         loop {
             crossbeam_channel::select! {
                 recv(rx)->cmd=>match cmd {
-                    Ok(Command::ConnectBuiltin { source, name, previous, settings })=>{
-                        let root = self.protocol.root.clone();
-                        self.change(|s|s.connect_builtin(&root,source,name,previous,*settings));
-                    }
-                    Ok(Command::BridgeSettings(id,rev,put))=>self.configure(id,rev,*put),
-                    Ok(Command::Scan(id))=>self.scan_bridge(id),
-                    Ok(Command::ReviewDiff { id, revision, explicit })=>self.review_diff(id,revision,explicit),
-                    Ok(c)=>{self.change(|s|s.command(c));}
+                    Ok(c)=>self.obey(c),
                     Err(_)=>break
                 },
                 recv(results)->event=>if let Ok(e)=event{self.handle(e)},
@@ -333,6 +404,10 @@ impl Engine {
                 self.tick();
             }
         }
+        self.close(results);
+    }
+    /// Ends what still runs, and saves how everything is without it.
+    fn close(&mut self, results: Receiver<Update>) {
         for job in self.jobs.values() {
             job.cancel.store(true, Ordering::Release);
         }
@@ -341,6 +416,9 @@ impl Engine {
             if job.local || job.handle.is_finished() {
                 let _ = job.handle.join();
             }
+        }
+        if let Some(check) = self.check.take() {
+            let _ = check.join();
         }
         if !self.halted {
             self.change(|s| {
@@ -380,6 +458,11 @@ impl Engine {
         if !next.tasks.unchanged(&self.state.tasks) {
             next.report_children();
         }
+        if !next.tasks.unchanged(&self.state.tasks)
+            || !next.proposals.unchanged(&self.state.proposals)
+        {
+            next.settle_reviews();
+        }
         if (!next.events.unchanged(&self.state.events)
             || self.state.sorting && !next.tasks.unchanged(&self.state.tasks))
             && let Err(e) = next.cached_logs(now())
@@ -388,6 +471,9 @@ impl Engine {
             old.notice = e;
             self.publish(old);
             return false;
+        }
+        if next.reviews_affected(&self.state) {
+            next.refresh_reviews();
         }
         if !next.events.unchanged(&self.state.events) || !next.tasks.unchanged(&self.state.tasks) {
             next.refresh_deadline();
@@ -426,9 +512,20 @@ impl Engine {
             self.receive_wire(*m);
             return;
         }
+        if let Update::Agent(found) = u {
+            self.agent_checked(found);
+            return;
+        }
+        if let Update::Search(id, news) = u {
+            self.change(|s| {
+                s.searched_for(id, *news);
+                Ok(())
+            });
+            return;
+        }
         let id = match &u {
             Update::Claude(..) => return,
-            Update::Wire(_) => return,
+            Update::Wire(_) | Update::Agent(_) | Update::Search(..) => return,
             Update::Progress(id, msg) => {
                 let mut next = (*self.state).clone();
                 if let Some(t) = next
@@ -470,7 +567,11 @@ impl Engine {
                     s.complete(id, checked);
                 }
                 Update::Action(id, r) => s.dispatched(id, r),
-                Update::Claude(..) | Update::Wire(_) | Update::Progress(..) => {
+                Update::Claude(..)
+                | Update::Wire(_)
+                | Update::Agent(_)
+                | Update::Search(..)
+                | Update::Progress(..) => {
                     return Err("Unexpected progress update".into());
                 }
             }
@@ -516,9 +617,11 @@ impl Engine {
     }
     fn tick(&mut self) {
         self.settle_permissions();
+        self.check_agent();
         self.tick_bridges();
         self.notice_bridges(std::time::Instant::now());
         let at = now();
+        self.tick_imports(at);
         let elapsed = at - self.last_tick;
         self.last_tick = at;
         if !(0..=3).contains(&elapsed) {
@@ -588,29 +691,34 @@ impl Engine {
                 Ok(())
             });
         }
-        if self.halted || self.jobs.len() >= 6 {
+        // A review has room of its own. It never waits for the other agents, nor they for it.
+        if let Some(id) = self.next_review_turn().filter(|_| !self.halted) {
+            self.launch(id);
+        }
+        if self.halted {
             return;
         }
-        if let Some(p) = self
-            .state
-            .proposals
-            .iter()
-            .find(|p| {
-                p.status == Status::Sending
-                    && !p.payload["wire"].is_object()
-                    && !self.jobs.contains_key(&p.id)
-            })
-            .cloned()
-        {
-            if matches!(p.change, Change::Action(_) | Change::Read(_)) {
-                if let Err(err) = self.start_bridge_call(&p) {
-                    self.change(|s| {
-                        s.dispatched(p.id, Err(err));
-                        Ok(())
-                    });
-                }
-                return;
+        // Nor does what is asked of a bridge, which takes none of the room for jobs.
+        let to_send = |p: &&Proposal| {
+            p.status == Status::Sending
+                && !p.payload["wire"].is_object()
+                && !self.jobs.contains_key(&p.id)
+        };
+        let calls = |p: &Proposal| matches!(p.change, Change::Action(_) | Change::Read(_));
+        let mut waiting = self.state.proposals.iter().filter(to_send);
+        if let Some(p) = waiting.find(|p| calls(p)).cloned() {
+            if let Err(err) = self.start_bridge_call(&p) {
+                self.change(|s| {
+                    s.dispatched(p.id, Err(err));
+                    Ok(())
+                });
             }
+            return;
+        }
+        if self.busy() >= 6 {
+            return;
+        }
+        if let Some(p) = self.state.proposals.iter().find(to_send).cloned() {
             let s = self.state.clone();
             self.start(
                 p.id,
@@ -618,19 +726,20 @@ impl Engine {
                 move |cancel, _| Update::Action(p.id, dispatch(&s, &p, cancel)),
             );
         }
-        if self.halted || self.jobs.len() >= 6 {
+        if self.halted || self.busy() >= 6 {
             return;
         }
         let tasks = &self.state.tasks;
         let running: Vec<_> = tasks
             .iter()
-            .filter(|t| self.jobs.contains_key(&t.id))
+            .filter(|t| t.review.is_none() && self.jobs.contains_key(&t.id))
             .collect();
         if running.len() >= self.state.settings.concurrency {
             return;
         }
         if let Some(t) = tasks.iter().find(|t| {
             t.status == "Queued"
+                && t.review.is_none()
                 && if t.role == "Subagent" {
                     running.iter().filter(|r| r.role == "Subagent").count()
                         < self.state.settings.children.max(1)
@@ -662,44 +771,59 @@ impl Engine {
                 });
                 return;
             }
-            let task = t.clone();
-            let mut input = self.state.input(t);
-            if let Some(w) = self.state.stream(t.stream) {
-                input.settings.tools.extend(w.overrides.clone());
-            }
-            let sessions = self.sessions.clone();
-            let sources = self.state.connections.clone();
-            if self.change(|s| {
-                let row = s
-                    .tasks
-                    .iter_mut()
-                    .find(|t| t.id == id)
-                    .ok_or("Task missing")?;
-                row.status = "Running".into();
-                Ok(())
-            }) {
-                self.start(id, true, move |cancel, tx| {
-                    Update::Turn(
-                        id,
-                        sources,
-                        Box::new(
-                            if !matches!(task.role.as_str(), "Lead" | "Subagent")
-                                || !input
-                                    .streams
-                                    .iter()
-                                    .any(|w| w.folders.is_empty() && !w.files.is_empty())
-                            {
-                                claude::run(task, input, &sessions, cancel, tx)
-                            } else {
-                                agents::run(input, &sessions, cancel, |status| {
-                                    let _ = tx.try_send(Update::Progress(id, status));
-                                })
-                            },
-                        ),
-                    )
-                });
-            }
+            self.launch(id);
         }
+    }
+
+    /// How much is going on besides the reviews.
+    fn busy(&self) -> usize {
+        let reviews = self.state.tasks.iter().filter(|t| t.review.is_some());
+        let reviews = reviews.filter(|t| self.jobs.contains_key(&t.id));
+        self.jobs.len() - reviews.count()
+    }
+
+    /// Starts a turn that waits for it.
+    fn launch(&mut self, id: Id) {
+        let Some(task) = self.state.tasks.iter().find(|t| t.id == id).cloned() else {
+            return;
+        };
+        let mut input = self.state.input(&task);
+        if let Some(w) = self.state.stream(task.stream) {
+            input.settings.tools.extend(w.overrides.clone());
+        }
+        let sessions = self.sessions.clone();
+        let sources = self.state.connections.clone();
+        if !self.change(|s| {
+            let row = s
+                .tasks
+                .iter_mut()
+                .find(|t| t.id == id)
+                .ok_or("Task missing")?;
+            row.status = "Running".into();
+            Ok(())
+        }) {
+            return;
+        }
+        let state = self.state.clone();
+        self.start(id, true, move |cancel, tx| {
+            let turn = if task.review.is_some() {
+                discover::run(task, input, state, &sessions, cancel, tx)
+            } else if !matches!(task.role.as_str(), "Lead" | "Subagent")
+                || !input
+                    .streams
+                    .iter()
+                    .any(|w| w.folders.is_empty() && !w.files.is_empty())
+            {
+                drop(state);
+                claude::run(task, input, &sessions, cancel, tx)
+            } else {
+                drop(state);
+                agents::run(input, &sessions, cancel, |status| {
+                    let _ = tx.try_send(Update::Progress(id, status));
+                })
+            };
+            Update::Turn(id, sources, Box::new(turn))
+        });
     }
 }
 fn removed_keys<'a>(old: &'a State, new: &'a State) -> impl Iterator<Item = &'a str> {

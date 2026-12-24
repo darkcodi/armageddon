@@ -24,8 +24,8 @@ use crate::payloads::{
     TicketAssign, TicketComment, TicketTransition,
 };
 use crate::requests::{
-    ChangeDiffResult, ObjectResult, PingResult, RefParams, RequestCall, RequestReply, ScanParams,
-    SearchParams,
+    ChangeDiffResult, HistoryParams, ObjectResult, PingResult, RefParams, RequestCall,
+    RequestReply, ScanParams, SearchParams,
 };
 use crate::scans::{CoverageResponse, ScanReport};
 use crate::settings::{SettingsGet, SettingsPut, SettingsPutReply};
@@ -253,6 +253,7 @@ fn request_params(kind: StandardRequestKind) -> SchemaFile {
     use schemars::schema_for;
     match kind {
         StandardRequestKind::Scan => of(schema_for!(ScanParams).to_value()),
+        StandardRequestKind::History => of(schema_for!(HistoryParams).to_value()),
         StandardRequestKind::Thread
         | StandardRequestKind::Object
         | StandardRequestKind::ChangeDiff => of(schema_for!(RefParams).to_value()),
@@ -284,9 +285,10 @@ fn request_result(kind: StandardRequestKind) -> Option<SchemaFile> {
         StandardRequestKind::ChangeDiff => of(schema_for!(ChangeDiffResult)),
         StandardRequestKind::TestPing => of(schema_for!(PingResult)),
         // Their answer is events; `result` is null.
-        StandardRequestKind::Scan | StandardRequestKind::Thread | StandardRequestKind::Search => {
-            None
-        }
+        StandardRequestKind::Scan
+        | StandardRequestKind::History
+        | StandardRequestKind::Thread
+        | StandardRequestKind::Search => None,
     }
 }
 

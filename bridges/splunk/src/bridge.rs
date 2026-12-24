@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use armageddon_bridge::sdk::{
-    Answered, Bridge, CheckOutcome, Configured, Ctx, Describe, Level, Options, Scanned, Settings,
+    Answered, Bridge, CheckOutcome, Configured, Ctx, Describe, Level, Options, Past, Scanned,
+    Settings,
 };
 use armageddon_proto::check::CheckRequest;
 use armageddon_proto::error::Problem;
@@ -32,6 +33,8 @@ pub const PRECONDITION_EXISTS: &str = "splunk.exists";
 
 const RETRY_CONFIGURE: Duration = Duration::from_secs(60);
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(3600);
+/// A past window. It takes one search for each hour, one after the other.
+const HISTORY_STEP: Duration = Duration::from_secs(24 * 60 * 60);
 const MAX_ACCOUNT_NAME: usize = 100;
 
 /// A configured bridge: the client, and who it reads as.
@@ -50,7 +53,8 @@ struct RetryTimer {
 
 #[derive(Default)]
 pub struct SplunkBridge {
-    session: Mutex<Option<Arc<Session>>>,
+    /// With what imports have read in it.
+    session: Mutex<Option<(Arc<Session>, Arc<scan::Memory>)>>,
     retry: Arc<Mutex<RetryTimer>>,
     /// A scan was rate-limited, and the state says so until a scan goes through.
     limited: AtomicBool,
@@ -68,6 +72,10 @@ impl SplunkBridge {
     }
 
     pub fn session(&self) -> Option<Arc<Session>> {
+        self.current().map(|(session, _)| session)
+    }
+
+    fn current(&self) -> Option<(Arc<Session>, Arc<scan::Memory>)> {
         self.session
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -75,7 +83,8 @@ impl SplunkBridge {
     }
 
     fn set_session(&self, session: Option<Arc<Session>>) {
-        *self.session.lock().unwrap_or_else(PoisonError::into_inner) = session;
+        *self.session.lock().unwrap_or_else(PoisonError::into_inner) =
+            session.map(|session| (session, Arc::default()));
     }
 
     fn cancel_retry(&self) -> u64 {
@@ -143,6 +152,7 @@ impl Bridge for SplunkBridge {
     fn options(&self) -> Options {
         Options {
             max_concurrent_scans: 4,
+            history_step: HISTORY_STEP,
             ..Options::default()
         }
     }
@@ -266,6 +276,22 @@ impl Bridge for SplunkBridge {
             }
         }
         result.into_scanned()
+    }
+
+    /// The bridge's state stays as the live scans say it is.
+    async fn history(&self, scope: &Scope, window: Window, ctx: &Ctx) -> Past {
+        let Some((session, memory)) = self.current() else {
+            return Scanned::failed(ErrorCode::Unavailable, "the bridge is not configured").into();
+        };
+        let (id, limits) = (scope.id.as_str(), scan::Limits::default());
+        let result = scan::history(&session, &memory, id, window, ctx.now(), limits).await;
+        for missed in &result.read.missed {
+            ctx.log(Level::Warn, format!("history {}: {missed}", scope.id));
+        }
+        if let Some(client::Error::Unauthorized) = &result.read.stopped {
+            ctx.reconfigure();
+        }
+        result.into_past()
     }
 
     fn check_params(&self, call: &RequestCall) -> Vec<Problem> {

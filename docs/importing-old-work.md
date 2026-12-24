@@ -1,8 +1,8 @@
 # Importing old work
 
-**Status** — Implementation handoff. The features below describe the target
-behavior. [How it fits Armageddon today](#how-it-fits-armageddon-today)
-identifies existing code to reuse.
+**Status** — Implemented, all six phases. The text below is the handoff that the
+work followed. [How it fits Armageddon today](#how-it-fits-armageddon-today)
+describes the app from before it.
 
 Read this document together with the [Welcome Wizard](welcoming-wizard.md).
 This document owns the six-phase rollout, import boundaries, and discovery

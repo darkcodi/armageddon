@@ -11,9 +11,16 @@ pub(super) enum Push {
     Coverage,
     Health(Option<p::Health>),
     Settings(u64, Option<p::SettingsGet>),
-    Configured(u64, Result<p::SettingsPutReply, String>),
+    /// What came of new settings. If they weren't saved for sure, whether the bridge can still
+    /// have others than those that it has said hello with.
+    Configured(u64, Result<p::SettingsPutReply, bool>),
     ScanFailed,
     ReviewReply(p::RequestId, Result<Option<p::Outcome>, String>),
+    /// What came of handing over the request for a window of the past.
+    Imported(
+        p::RequestId,
+        Result<Option<Box<p::RequestOutcome>>, Box<p::ErrorDetail>>,
+    ),
     Checked(Id),
     Reply(Id, Result<Option<p::Outcome>, String>),
     /// What a proposal cites has changed: the proposal, the event and what its bridge says.
@@ -135,6 +142,9 @@ fn hello(s: &mut State, id: Id, mut h: p::Hello) -> Result<Value, ApiError> {
     // A bridge that can't sign in can't name its places or everything it does. They aren't gone.
     let away = !matches!(h.state, p::BridgeState::Ok | p::BridgeState::Degraded)
         || account.is_empty() && !c.account.is_empty();
+    let signed_in = !away && !account.is_empty();
+    // It connects now, though it has named its places before without being able to read them.
+    let late = signed_in && c.account.is_empty() && w.hello.is_some();
     let mut redeclared = HashSet::new();
     let mut changed = false;
     if let Some(old) = &w.hello {
@@ -192,7 +202,7 @@ fn hello(s: &mut State, id: Id, mut h: p::Hello) -> Result<Value, ApiError> {
         .request_kinds
         .iter()
         .map(|d| d.kind.to_string())
-        .filter(|k| !matches!(k.as_str(), "test.ping" | "scan"))
+        .filter(|k| !matches!(k.as_str(), "test.ping" | "scan" | "history"))
         .collect();
     c.scopes = h.scopes.iter().map(|d| d.id.to_string()).collect();
     c.interval = h
@@ -207,7 +217,11 @@ fn hello(s: &mut State, id: Id, mut h: p::Hello) -> Result<Value, ApiError> {
     w.hello = Some(h);
     w.online = true;
     c.wire = Some(w);
-    c.prepare_scans(now(), false);
+    let at = now();
+    c.prepare_scans(at, late);
+    if signed_in {
+        c.signed_in(at);
+    }
     if let Some(w) = &mut c.wire {
         w.complete.retain(|scope, _| c.watches.contains_key(scope));
         w.reports.retain(|scope, _| c.watches.contains_key(scope));
@@ -322,23 +336,32 @@ fn events(s: &mut State, id: Id, batch: p::EventsPush) -> Result<Value, ApiError
         account: c.account.clone(),
         ..Default::default()
     };
-    let mut keys: HashMap<_, _> = s
-        .events
-        .iter()
-        .filter(|e| e.connection == id)
-        .map(|e| (e.data.key.clone(), contents(&e.data)))
-        .collect();
     let manual_scan = c.wire.as_ref().and_then(|w| w.scan.as_ref());
     let mut asked = vec![];
+    // Which of them come from the past, for an import.
+    let mut old = vec![];
     for (i, item) in batch.events.into_vec().into_iter().enumerate() {
         if let Some(r) = Rejection::of(i as u32, &item) {
             response.rejected.push(r);
             continue;
         }
-        let p::PerItem::Valid(e) = item else { continue };
+        let p::PerItem::Valid(mut e) = item else {
+            continue;
+        };
+        let request = e.request_id.clone().filter(|r| Some(r) != manual_scan);
+        let import = request.as_ref().and_then(|r| c.history.request(r));
+        if let Some(import) = import
+            && e.scope.is_none()
+        {
+            e.scope = import.scope.parse().ok();
+        }
+        let elsewhere = |import: &crate::history::Asked| {
+            e.scope.as_ref().map(p::ScopeId::as_str) != Some(import.scope.as_str())
+        };
         if !e.check().is_empty()
-            || e.request_id.as_ref().is_some_and(|rid| {
-                manual_scan != Some(rid)
+            || import.is_some_and(elsewhere)
+            || request.as_ref().is_some_and(|rid| {
+                import.is_none()
                     && !s.proposals.iter().any(|p| {
                         p.payload["wire"]["bridge"] == id
                             && p.payload["wire"]["key"] == rid.as_str()
@@ -351,20 +374,38 @@ fn events(s: &mut State, id: Id, batch: p::EventsPush) -> Result<Value, ApiError
             response.rejected.push(reject(i, Code::InvalidField));
             continue;
         }
-        if let Some(rid) = e.request_id.as_ref().filter(|r| Some(*r) != manual_scan) {
+        if let Some(rid) = request.filter(|_| import.is_none()) {
             asked.push((rid.to_string(), e.id.to_string()));
         }
+        old.push(import.is_some());
         scan.deliveries.push(delivery(e, manual_scan));
     }
+    let stored = bridges::again(&s.events, id, &scan.deliveries);
+    let stored = stored.iter().map(|(key, &i)| (key.as_str(), i));
+    let mut keys: HashMap<_, _> = stored
+        .map(|(key, i)| (key, contents(&s.events[i].data)))
+        .collect();
     for d in &scan.deliveries {
         let current = contents(d);
-        match keys.insert(d.key.clone(), current) {
+        match keys.insert(&d.key, current) {
             Some(old) if old == current => response.duplicates += 1,
             Some(_) => response.updated += 1,
             None => response.accepted += 1,
         }
     }
-    s.scanned(id, c.revision, now(), Ok(scan));
+    let mut old = old.into_iter();
+    let (past, live) = scan
+        .deliveries
+        .into_iter()
+        .partition::<Vec<_>, _>(|_| old.next() == Some(true));
+    let (rev, at) = (c.revision, now());
+    scan.deliveries = live;
+    if !scan.deliveries.is_empty() {
+        s.scanned(id, rev, at, Ok(scan));
+    }
+    if !past.is_empty() {
+        s.imported(id, at, past);
+    }
     calls::remember(s, id, &asked);
     Ok(json!(response))
 }
@@ -420,6 +461,15 @@ pub(super) fn apply(s: &mut State, id: Id, push: Push) -> Result<Value, ApiError
             }
             _ => review::failed(s, id, &request),
         },
+        Push::Imported(request, result) => match result {
+            Ok(None) => {} // The bridge will push the events, a report and the outcome.
+            Ok(Some(r)) => {
+                s.import_ended(id, &r);
+            }
+            Err(e) => {
+                s.import_failed(id, &request, calls::trouble(Some(&e)));
+            }
+        },
         Push::Reply(pid, result) => match result {
             Ok(Some(outcome)) => {
                 let key = match &outcome {
@@ -445,20 +495,36 @@ pub(super) fn apply(s: &mut State, id: Id, push: Push) -> Result<Value, ApiError
         }
         Push::Scans(batch) => {
             let mut response = p::PushResponse::default();
-            let (c, mut w) = connection(s, id).map_err(|_| ApiError(Code::Unauthorized))?;
-            let at = now();
-            let mut reports = vec![];
+            let mut scans = vec![];
             for (i, item) in batch.scans.into_vec().into_iter().enumerate() {
                 if let Some(r) = Rejection::of(i as u32, &item) {
                     response.rejected.push(r);
                     continue;
                 }
                 let p::PerItem::Valid(r) = item else { continue };
-                let scope = r.scope.to_string();
-                if !r.check().is_empty() || !c.watches.contains_key(&scope) {
+                let c = s.connection(id).ok_or(ApiError(Code::Unauthorized))?;
+                let past = c.past_until(r.scope.as_str());
+                let Some(past) = past.filter(|_| r.check().is_empty()) else {
                     response.rejected.push(reject(i, Code::InvalidField));
                     continue;
+                };
+                // A request that is long forgotten. Its window says nothing about the scans.
+                let manual_scan = c.wire.as_ref().and_then(|w| w.scan.as_ref());
+                let stray = r.request_id.is_some()
+                    && r.request_id.as_ref() != manual_scan
+                    && r.window.to().as_jiff().as_second() <= past;
+                match s.import_reported(id, &r) {
+                    Some(true) => response.accepted += 1,
+                    Some(false) => response.rejected.push(reject(i, Code::InvalidField)),
+                    None if stray => response.rejected.push(reject(i, Code::NotFound)),
+                    None => scans.push(r),
                 }
+            }
+            let (c, mut w) = connection(s, id).map_err(|_| ApiError(Code::Unauthorized))?;
+            let at = now();
+            let mut reports = vec![];
+            for r in scans {
+                let scope = r.scope.to_string();
                 response.accepted += 1;
                 if w.reports
                     .get(&scope)
@@ -517,8 +583,12 @@ pub(super) fn apply(s: &mut State, id: Id, push: Push) -> Result<Value, ApiError
                     }
                 }
                 Push::ScanFailed => c.status = SCAN_FAILED.into(),
-                Push::Configured(_, Err(e)) => {
-                    c.status = e;
+                Push::Configured(rev, Err(edited)) => {
+                    if rev == c.revision {
+                        // There may be no hello after this.
+                        w.edited = edited;
+                    }
+                    c.status = "Bridge refused the settings. Review the fields and retry.".into();
                 }
                 Push::Configured(rev, Ok(reply)) if rev == c.revision => {
                     c.status = if reply.restart_required {

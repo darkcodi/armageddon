@@ -9,6 +9,7 @@ use armageddon_proto::error::Problem;
 use reqwest::Url;
 use serde_json::{Map, Value, json};
 
+use crate::bridge::QUERY_PREFIX;
 use crate::spl;
 
 pub const BASE_URL: &str = "base_url";
@@ -229,6 +230,17 @@ impl Config {
 /// Each problem in `values`, at its path. The SDK does not check the schema.
 pub fn validate(values: &Map<String, Value>) -> Vec<Problem> {
     check(values).problems
+}
+
+/// Whether a scope finds other events with the new values than with the old ones: a query can be
+/// edited, or another one can get its name. How many lines a scan takes makes no difference.
+pub fn reads_anew(scope: &str, old: &Map<String, Value>, new: &Map<String, Value>) -> bool {
+    let search = |values| {
+        let mut queries = check(values).queries.into_iter();
+        let query = queries.find(|q| scope.strip_prefix(QUERY_PREFIX) == Some(q.name.as_str()));
+        query.map(|q| (q.spl, q.count))
+    };
+    search(old) != search(new)
 }
 
 struct Checked {

@@ -5,7 +5,7 @@ pub(crate) mod failure;
 mod files;
 pub(crate) use files::grant as file_grant;
 mod process;
-pub(crate) use process::MISSING_SESSION;
+pub(crate) use process::{MISSING_SESSION, NOT_STARTED, TIMED_OUT};
 pub(crate) use process::{Managed, nonblocking, pending, pump};
 
 use crate::{
@@ -331,7 +331,7 @@ pub(crate) fn context(
             row
         })
         .collect();
-    let routing = matches!(input.role.as_str(), "Sort" | "Hat");
+    let routing = matches!(input.role.as_str(), "Sort" | "Hat" | "Discover");
     let answers = input.answers.iter();
     let answers = answers.map(|a| json!({"request":a.request,"answer":answer(&a.text)}));
     let answers = json!(answers.collect::<Vec<_>>());

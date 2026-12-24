@@ -1300,7 +1300,8 @@ mod tests {
                     }
                 }),
                 ..Default::default()
-            },
+            }
+            .into(),
             ..Default::default()
         });
 

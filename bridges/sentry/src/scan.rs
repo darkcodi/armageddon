@@ -8,6 +8,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 use armageddon_bridge::sdk::Scanned;
 use armageddon_proto::{ErrorCode, Window};
@@ -15,9 +16,13 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
 use crate::bridge::{ASSIGNED, PROJECT_PREFIX, Session};
-use crate::client::{self, ACTIVITY_LIMIT, IssueSearch, Project};
+use crate::client::{self, ACTIVITY_LIMIT, IssueSearch, Project, Sentry};
 use crate::events::{self, Found, IssueView, Origin};
 use crate::model::{Activity, Issue};
+
+mod past;
+
+pub use past::{Limits, Memory, PastResult, history};
 
 const MAX_MESSAGE: usize = 200;
 const PROJECT_PAGES: u32 = 5;
@@ -78,33 +83,33 @@ impl ScanResult {
 }
 
 pub async fn scan(session: &Session, scope: &str, window: Window) -> ScanResult {
-    let mut run = Run {
-        session,
-        scope,
-        window,
-        found: Found::default(),
-        missed: Vec::new(),
-        read: HashSet::new(),
-    };
-    let done = if scope == ASSIGNED {
-        run.assigned().await
-    } else {
-        let project = scope
-            .strip_prefix(PROJECT_PREFIX)
-            .and_then(|slug| session.projects.iter().find(|p| p.slug == slug));
-        match project {
-            Some(project) => run.project(project).await,
-            None => {
-                run.missed
-                    .push(format!("{scope} is not a scope of this bridge"));
-                Ok(())
-            }
+    let mut run = Run::new(session, scope, window);
+    let done = match Watch::of(session, scope) {
+        Some(Watch::Assigned) => run.assigned().await,
+        Some(Watch::Project(project)) => run.project(project).await,
+        None => {
+            run.missed
+                .push(format!("{scope} is not a scope of this bridge"));
+            Ok(())
         }
     };
-    ScanResult {
-        found: run.found,
-        missed: run.missed,
-        stopped: done.err(),
+    run.result(done.err())
+}
+
+#[derive(Clone, Copy)]
+enum Watch<'a> {
+    Assigned,
+    Project(&'a Project),
+}
+
+impl<'a> Watch<'a> {
+    fn of(session: &'a Session, scope: &str) -> Option<Self> {
+        if scope == ASSIGNED {
+            return Some(Self::Assigned);
+        }
+        let slug = scope.strip_prefix(PROJECT_PREFIX)?;
+        let project = session.projects.iter().find(|p| p.slug == slug)?;
+        Some(Self::Project(project))
     }
 }
 
@@ -118,8 +123,27 @@ struct Run<'a> {
     read: HashSet<String>,
 }
 
-impl Run<'_> {
-    fn org(&self) -> &str {
+impl<'a> Run<'a> {
+    fn new(session: &'a Session, scope: &'a str, window: Window) -> Self {
+        Self {
+            session,
+            scope,
+            window,
+            found: Found::default(),
+            missed: Vec::new(),
+            read: HashSet::new(),
+        }
+    }
+
+    fn result(self, stopped: Option<client::Error>) -> ScanResult {
+        ScanResult {
+            found: self.found,
+            missed: self.missed,
+            stopped,
+        }
+    }
+
+    fn org(&self) -> &'a str {
         &self.session.organization.slug
     }
 
@@ -135,6 +159,7 @@ impl Run<'_> {
             environments: &session.config.environments,
             per_page: 100,
             max_pages: PROJECT_PAGES,
+            until: None,
         };
         let seen = session.sentry.issues(self.org(), &search).await?;
         if !seen.complete {
@@ -164,6 +189,7 @@ impl Run<'_> {
             environments: &[],
             per_page: ASSIGNED_OPEN,
             max_pages: 1,
+            until: None,
         };
         let resolved_search = IssueSearch {
             query: format!("{ASSIGNED_QUERY} is:resolved"),
@@ -173,6 +199,7 @@ impl Run<'_> {
             environments: &[],
             per_page: ASSIGNED_RESOLVED,
             max_pages: 1,
+            until: None,
         };
         let (open, resolved) = tokio::join!(
             session.sentry.issues(self.org(), &open_search),
@@ -209,109 +236,114 @@ impl Run<'_> {
     }
 
     async fn process_issues(&mut self, issues: &[(Issue, bool)]) -> Result<(), client::Error> {
+        let asked: Vec<(usize, String)> = issues
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, with_activity))| *with_activity)
+            .map(|(idx, (issue, _))| (idx, issue.id.clone()))
+            .collect();
         let mut fetched: Vec<Option<Result<Vec<Activity>, client::Error>>> =
             (0..issues.len()).map(|_| None).collect();
-        let sem = Arc::new(Semaphore::new(CONCURRENCY));
-        let stop = Arc::new(AtomicBool::new(false));
-        let org: Arc<str> = Arc::from(self.org());
-        let mut join_set = JoinSet::new();
-
-        for (idx, (issue, with_activity)) in issues.iter().enumerate() {
-            if !*with_activity {
-                continue;
+        let keep = |idx: usize, result| {
+            if let Some(slot) = fetched.get_mut(idx) {
+                *slot = Some(result);
             }
-            let sem = sem.clone();
-            let stop = stop.clone();
-            let sentry = self.session.sentry.clone();
-            let org = org.clone();
-            let issue_id = issue.id.clone();
-            join_set.spawn(async move {
-                let Ok(_permit) = sem.acquire_owned().await else {
-                    return None;
-                };
-                if stop.load(Ordering::Acquire) {
-                    return None;
-                }
-                let result = sentry.activities(&org, &issue_id).await;
-                Some((idx, result))
-            });
-        }
-
-        let mut fatal: Option<client::Error> = None;
-        while let Some(joined) = join_set.join_next().await {
-            let outcome = match joined {
-                Ok(Some(outcome)) => outcome,
-                Ok(None) => continue,
-                Err(e) if e.is_cancelled() => continue,
-                Err(e) => {
-                    stop.store(true, Ordering::Release);
-                    join_set.abort_all();
-                    fatal = Some(client::Error::Network(format!(
-                        "activity fetch failed: {e}"
-                    )));
-                    break;
-                }
-            };
-            let (idx, result) = outcome;
-            match result {
-                Ok(activities) => {
-                    if let Some(slot) = fetched.get_mut(idx) {
-                        *slot = Some(Ok(activities));
-                    }
-                }
-                Err(e) if is_soft(&e) => {
-                    if let Some(slot) = fetched.get_mut(idx) {
-                        *slot = Some(Err(e));
-                    }
-                }
-                Err(e) => {
-                    stop.store(true, Ordering::Release);
-                    join_set.abort_all();
-                    fatal = Some(e);
-                    break;
-                }
-            }
-        }
+        };
+        let sentry = &self.session.sentry;
+        let fatal = read_activities(sentry, self.org(), asked, CONCURRENCY, None, keep).await;
 
         // Emit events in deterministic issue order, preserving anything already collected before a
         // fatal error.
         for ((issue, with_activity), result) in issues.iter().zip(fetched) {
-            let view = IssueView::new(issue, &self.session.me, Origin::Scope(self.scope));
             if !*with_activity {
-                events::first_seen_event(&view, Some(self.window), &mut self.found);
+                self.tell(issue, None);
                 continue;
             }
             match result {
-                Some(Ok(activities)) => {
-                    events::first_seen_event(&view, Some(self.window), &mut self.found);
-                    // Sentry gives only the newest ones: an oldest one in the window may hide
-                    // older ones.
-                    let oldest = activities
-                        .last()
-                        .and_then(|a| events::time(&a.date_created));
-                    if activities.len() >= ACTIVITY_LIMIT
-                        && oldest.is_some_and(|t| t >= self.window.from())
-                    {
-                        self.missed.push(format!(
-                            "{} has more activity in the window than Sentry gives",
-                            issue.short_id
-                        ));
-                    }
-                    events::activity_events(&view, &activities, self.window, &mut self.found);
-                }
+                Some(Ok(activities)) => self.tell(issue, Some(&activities)),
                 Some(Err(e)) => {
-                    events::first_seen_event(&view, Some(self.window), &mut self.found);
+                    self.tell(issue, None);
                     self.missed.push(format!("{}: {e}", issue.short_id));
                 }
                 None => {}
             }
         }
-
-        match fatal {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
+        fatal.map_or(Ok(()), Err)
     }
+
+    /// The events of one issue in the window, with what its activity says if that was read.
+    fn tell(&mut self, issue: &Issue, activities: Option<&[Activity]>) {
+        let view = IssueView::new(issue, &self.session.me, Origin::Scope(self.scope));
+        events::first_seen_event(&view, Some(self.window), &mut self.found);
+        let Some(activities) = activities else {
+            return;
+        };
+        // Sentry gives only the newest ones: an oldest one in the window may hide older ones.
+        let oldest = activities
+            .last()
+            .and_then(|a| events::time(&a.date_created));
+        if activities.len() >= ACTIVITY_LIMIT && oldest.is_some_and(|t| t >= self.window.from()) {
+            self.missed.push(format!(
+                "{} has more activity in the window than Sentry gives",
+                issue.short_id
+            ));
+        }
+        events::activity_events(&view, activities, self.window, &mut self.found);
+    }
+}
+
+/// Reads the activity of issues, `most` at a time, and gives each answer to `keep` with the number
+/// that came with the issue. None is begun after `until`. An error that every call would get
+/// stops it, and is returned.
+async fn read_activities(
+    sentry: &Sentry,
+    org: &str,
+    issues: Vec<(usize, String)>,
+    most: usize,
+    until: Option<Instant>,
+    mut keep: impl FnMut(usize, Result<Vec<Activity>, client::Error>),
+) -> Option<client::Error> {
+    let sem = Arc::new(Semaphore::new(most));
+    let stop = Arc::new(AtomicBool::new(false));
+    let org: Arc<str> = Arc::from(org);
+    let mut join_set = JoinSet::new();
+
+    for (idx, issue_id) in issues {
+        let sem = sem.clone();
+        let stop = stop.clone();
+        let sentry = sentry.clone();
+        let org = org.clone();
+        join_set.spawn(async move {
+            let Ok(_permit) = sem.acquire_owned().await else {
+                return None;
+            };
+            let late = until.is_some_and(|until| Instant::now() >= until);
+            if late || stop.load(Ordering::Acquire) {
+                return None;
+            }
+            let result = sentry.activities(&org, &issue_id).await;
+            Some((idx, result))
+        });
+    }
+
+    while let Some(joined) = join_set.join_next().await {
+        let fatal = match joined {
+            Ok(Some((idx, result))) => match result {
+                Err(e) if !is_soft(&e) => e,
+                result => {
+                    keep(idx, result);
+                    continue;
+                }
+            },
+            Ok(None) => continue,
+            Err(e) if e.is_cancelled() => continue,
+            Err(e) => client::Error::Network(format!("activity fetch failed: {e}")),
+        };
+        stop.store(true, Ordering::Release);
+        join_set.abort_all();
+        return Some(fatal);
+    }
+    None
 }
 
 /// An error on one issue leaves the rest of the scan to do. One that every call would get

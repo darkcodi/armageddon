@@ -178,7 +178,7 @@ fn a_deletion_invalidates_also_what_had_no_text() {
     let mut s = setup();
     s.events[1].data.target["v1"]["text"].take();
     let id = draft(&mut s, "Ready to go");
-    let mut gone = s.events[1].data.clone();
+    let mut gone = Delivery::clone(&s.events[1].data);
     gone.target["deleted"] = json!(true);
     ingest(&mut s, 3, gone);
     assert_eq!(s.proposal(id).unwrap().status, Status::Superseded);
@@ -383,7 +383,8 @@ fn an_arrival_without_news_costs_nothing_for_drafts_of_named_items() {
             target: json!({"object":format!("gitlab:mr:pay/api!{iid}"),"v1":{
                 "subject":format!("gitlab:mr:pay/api!{iid}"),"fields":{"head_sha":head}}}),
             ..Default::default()
-        },
+        }
+        .into(),
         ..Default::default()
     };
     let old = 7..20_007;

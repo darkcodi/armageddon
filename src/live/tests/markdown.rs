@@ -88,7 +88,8 @@ fn sorting_hat_batch_reason_and_subagent_results_render_markdown() {
         data: Delivery {
             title: "Timeout".into(),
             ..Default::default()
-        },
+        }
+        .into(),
         ..Default::default()
     });
     s.batches.push(domain::Batch {

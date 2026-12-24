@@ -12,12 +12,14 @@ use serde_json::{Map, Value, json};
 use tokio::sync::Mutex;
 
 use crate::bridge::Session;
-use crate::client::Fired;
+use crate::client::{Fired, Splunk};
 use crate::events::{self, from_millis, millis};
 use crate::scan::ScanResult;
 
 const PAGE: usize = 100;
 const MAX_PAGES: usize = 5;
+/// The pages that an import may read.
+const PAST_PAGES: usize = 50;
 /// How long Splunk keeps a fired alert unless the alert says otherwise (`alert.expires`).
 const KEPT_MILLIS: i64 = 24 * 60 * 60 * 1000;
 /// Short TTL for sharing the global `fired_alerts` feed across owner scopes in one scan cycle.
@@ -74,84 +76,159 @@ pub async fn scan(
     window: Window,
     now: Timestamp,
 ) -> ScanResult {
-    let mut result = ScanResult::default();
-    let (from, to, now_ms) = (millis(window.from()), millis(window.to()), millis(now));
-    let web = events::web_base(&session.config.base_url);
-
-    let mut guard = session.fired_alerts.inner.lock().await;
-    let fresh = guard
-        .as_ref()
-        .is_some_and(|c| now_ms >= c.fetched_at && now_ms - c.fetched_at < CACHE_TTL_MILLIS);
-    if !fresh {
-        *guard = Some(CachedFeed::new(now_ms));
-    }
-    let Some(cached) = guard.as_mut() else {
-        return result;
+    let feed = Feed {
+        session,
+        splunk: &session.splunk,
+        cache: &session.fired_alerts,
+        max_pages: MAX_PAGES,
     };
-
-    while !cached.reached_end
-        && cached.pages_fetched < MAX_PAGES
-        && !cached.oldest_seen.is_some_and(|t| t < from)
-    {
-        let page = cached.pages_fetched;
-        match session.splunk.fired_alerts(page * PAGE, PAGE).await {
-            Ok(fired) => {
-                let count = fired.entry.len();
-                cached.extend(fired.entry);
-                cached.pages_fetched += 1;
-                if count < PAGE {
-                    cached.reached_end = true;
-                }
-            }
-            Err(e) => {
-                result.stopped = Some(e);
-                break;
-            }
-        }
-    }
-
-    let reached_end = cached.reached_end;
-    let pages_fetched = cached.pages_fetched;
-    let mut past = false;
-    for alert in &cached.alerts {
-        let Some(at) = trigger_time(alert) else {
-            let missed = format!("fired alert {} has no trigger time", alert.name);
-            result.missed.push(missed);
-            continue;
-        };
-        if millis(at) < from {
-            past = true;
-            break;
-        }
-        if millis(at) >= to || !alert.acl.owner.eq_ignore_ascii_case(owner) {
-            continue;
-        }
-        match fired_event(alert, at, scope, &web) {
-            Ok(event) => result.found.events.push(event),
-            Err(why) => result.found.problems.push(why),
-        }
-    }
-
-    if pages_fetched == 0 {
-        *guard = None;
-    }
-    drop(guard);
-
-    if result.stopped.is_some() {
-        return result;
-    }
-    if !past && !reached_end {
-        let missed = format!(
-            "more than {} fired alerts since the window",
-            PAGE * MAX_PAGES
-        );
-        result.missed.push(missed);
-    }
-    if reached_end && from < now_ms.saturating_sub(KEPT_MILLIS) {
+    let (mut result, listed) = feed.read(scope, owner, window, now).await;
+    if listed.to_the_end && expired(window, now) {
         let missed = "the window starts before the oldest fired alert Splunk keeps";
         result.missed.push(missed.to_owned());
     }
     result
+}
+
+/// A past window, for an import, and where what Splunk keeps begins if that is inside. `cache` is
+/// the import's own, so that no live scan waits for its many pages.
+///
+/// An alert can say that Splunk keeps it for longer than a day. So before that, what is listed
+/// is there, but not surely all that fired. Once nothing older is listed, nothing older comes.
+pub async fn history(
+    session: &Session,
+    splunk: &Splunk,
+    cache: &FiredCache,
+    scope: &str,
+    owner: &str,
+    window: Window,
+    now: Timestamp,
+) -> (ScanResult, Option<Timestamp>) {
+    let feed = Feed {
+        session,
+        splunk,
+        cache,
+        max_pages: PAST_PAGES,
+    };
+    let (mut result, listed) = feed.read(scope, owner, window, now).await;
+    if !expired(window, now) {
+        return (result, None);
+    }
+    if listed.older {
+        let missed = "Splunk keeps most fired alerts for only a day";
+        result.missed.push(missed.to_owned());
+        return (result, None);
+    }
+    let since = from_millis(millis(now) - KEPT_MILLIS);
+    (result, since.filter(|_| listed.to_the_end))
+}
+
+/// Whether some that fired in the window can be gone.
+fn expired(window: Window, now: Timestamp) -> bool {
+    millis(window.from()) < millis(now).saturating_sub(KEPT_MILLIS)
+}
+
+/// How far the list was read, unless an error ended that.
+#[derive(Clone, Copy, Debug, Default)]
+struct Listed {
+    /// To an alert from before the window.
+    older: bool,
+    to_the_end: bool,
+}
+
+/// The list of fired alerts, and who reads it.
+struct Feed<'a> {
+    session: &'a Session,
+    splunk: &'a Splunk,
+    cache: &'a FiredCache,
+    max_pages: usize,
+}
+
+impl Feed<'_> {
+    async fn read(
+        &self,
+        scope: &str,
+        owner: &str,
+        window: Window,
+        now: Timestamp,
+    ) -> (ScanResult, Listed) {
+        let mut result = ScanResult::default();
+        let (from, to, now_ms) = (millis(window.from()), millis(window.to()), millis(now));
+        let web = events::web_base(&self.session.config.base_url);
+
+        let mut guard = self.cache.inner.lock().await;
+        let fresh = guard
+            .as_ref()
+            .is_some_and(|c| now_ms >= c.fetched_at && now_ms - c.fetched_at < CACHE_TTL_MILLIS);
+        if !fresh {
+            *guard = Some(CachedFeed::new(now_ms));
+        }
+        let Some(cached) = guard.as_mut() else {
+            return (result, Listed::default());
+        };
+
+        while !cached.reached_end
+            && cached.pages_fetched < self.max_pages
+            && !cached.oldest_seen.is_some_and(|t| t < from)
+        {
+            let page = cached.pages_fetched;
+            match self.splunk.fired_alerts(page * PAGE, PAGE).await {
+                Ok(fired) => {
+                    let count = fired.entry.len();
+                    cached.extend(fired.entry);
+                    cached.pages_fetched += 1;
+                    if count < PAGE {
+                        cached.reached_end = true;
+                    }
+                }
+                Err(e) => {
+                    result.stopped = Some(e);
+                    break;
+                }
+            }
+        }
+
+        let reached_end = cached.reached_end;
+        let pages_fetched = cached.pages_fetched;
+        let mut past = false;
+        for alert in &cached.alerts {
+            let Some(at) = trigger_time(alert) else {
+                let missed = format!("fired alert {} has no trigger time", alert.name);
+                result.missed.push(missed);
+                continue;
+            };
+            if millis(at) < from {
+                past = true;
+                break;
+            }
+            if millis(at) >= to || !alert.acl.owner.eq_ignore_ascii_case(owner) {
+                continue;
+            }
+            match fired_event(alert, at, scope, &web) {
+                Ok(event) => result.found.events.push(event),
+                Err(why) => result.found.problems.push(why),
+            }
+        }
+
+        if pages_fetched == 0 {
+            *guard = None;
+        }
+        drop(guard);
+
+        if result.stopped.is_some() {
+            return (result, Listed::default());
+        }
+        if !past && !reached_end {
+            let count = PAGE * self.max_pages;
+            let missed = format!("more than {count} fired alerts since the window");
+            result.missed.push(missed);
+        }
+        let listed = Listed {
+            older: past,
+            to_the_end: reached_end,
+        };
+        (result, listed)
+    }
 }
 
 /// When the alert fired: Splunk's `trigger_time`, or the seconds that end its name.

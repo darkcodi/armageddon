@@ -3,18 +3,21 @@
 //! Every edit and comment bumps an issue's `updated`, so the issues updated at or after the
 //! window's start hold every event in the window. JQL reads absolute times in the person's
 //! own time zone, so the search goes back a number of minutes from now instead.
+//!
+//! An import asks for windows of weeks, months ago ([`history`]). Whatever changed since then is
+//! found too, so its search leaves out the issues that were created later, and goes further.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use armageddon_bridge::sdk::Scanned;
+use armageddon_bridge::sdk::{Past, Scanned};
 use armageddon_proto::{ErrorCode, Timestamp, Window};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
 use crate::bridge::{ASSIGNED, PROJECT_PREFIX, Session, WATCHING};
-use crate::client;
+use crate::client::{self, Jira, Paged};
 use crate::events::{self, Found, IssueView, Origin};
 use crate::model::{self, Comment, History, Issue};
 use crate::settings;
@@ -28,6 +31,8 @@ const MAX_MESSAGE: usize = 200;
 const MARGIN_MINUTES: i64 = 2;
 /// Maximum number of changed issues scanned concurrently within one scan.
 const CONCURRENCY: usize = 8;
+/// Why an import has read only a part. It says no number, so that gaps side by side are one.
+const TOO_MANY: &str = "too many issues changed since then to read them in time";
 /// Maximum cached `(issue_key, updated)` entries per session.
 const MAX_CACHE_ENTRIES: usize = 512;
 /// How long a cached `(histories, comments)` entry remains reusable.
@@ -175,24 +180,49 @@ pub struct ScanResult {
     pub found: Found,
     pub missed: Vec<String>,
     pub stopped: Option<client::Error>,
+    /// Why an import can have nothing from this place, now or later.
+    pub closed: Option<String>,
 }
 
 impl ScanResult {
     /// The truth about the window (SPEC §11.2).
     pub fn into_scanned(self) -> Scanned {
+        self.report(|error| match error {
+            client::Error::Unauthorized => ErrorCode::Unauthorized,
+            client::Error::RateLimited { .. } => ErrorCode::RateLimited,
+            _ => ErrorCode::UpstreamError,
+        })
+    }
+
+    /// The same for a window of an import, which is asked for again after an outage, and in
+    /// shorter ones after other errors. Neither helps with a project that is out of reach.
+    pub fn into_past(self) -> Past {
+        if let Some(why) = self.closed {
+            return Scanned::failed(ErrorCode::NotFound, short(why)).into();
+        }
+        self.report(|error| match error {
+            client::Error::Unauthorized => ErrorCode::Unauthorized,
+            client::Error::RateLimited { .. } => ErrorCode::RateLimited,
+            client::Error::Network(_)
+            | client::Error::Status {
+                status: 502 | 503, ..
+            } => ErrorCode::Unavailable,
+            _ => ErrorCode::UpstreamError,
+        })
+        .into()
+    }
+
+    fn report(self, code: impl Fn(&client::Error) -> ErrorCode) -> Scanned {
         let ScanResult {
             found,
             mut missed,
             stopped,
+            ..
         } = self;
         missed.extend(found.problems);
         let events = found.events;
         if let Some(error) = stopped {
-            let code = match error {
-                client::Error::Unauthorized => ErrorCode::Unauthorized,
-                client::Error::RateLimited { .. } => ErrorCode::RateLimited,
-                _ => ErrorCode::UpstreamError,
-            };
+            let code = code(&error);
             let message = short(error.to_string());
             return if events.is_empty() {
                 Scanned::failed(code, message)
@@ -230,47 +260,194 @@ fn minutes_back(from: Timestamp, now: Timestamp) -> i64 {
     (seconds.max(0) + 59) / 60 + MARGIN_MINUTES
 }
 
+/// The search for the issues of a past window: changed since it began, and created before it
+/// ended, which Jira tells only to the minute. The newest come first: they are the likeliest to
+/// have an event in the window, should the limit cut the list.
+///
+/// Jira counts the minutes from when it runs the search, which is up to `time` from now.
+fn past_jql(filter: &str, window: Window, now: Timestamp, time: Duration) -> String {
+    let late = i64::try_from(time.as_secs().div_ceil(60)).unwrap_or(0);
+    let back = minutes_back(window.from(), now) + late;
+    let ended = now.as_jiff().as_second() - window.to().as_jiff().as_second();
+    let created = match ended.div_euclid(60) - MARGIN_MINUTES {
+        minutes @ 1.. => format!(" AND created < -{minutes}m"),
+        _ => String::new(),
+    };
+    format!("{filter} AND updated >= -{back}m{created} ORDER BY created DESC, key DESC")
+}
+
 pub async fn scan(
     session: &Arc<Session>,
     scope: &str,
     window: Window,
     now: Timestamp,
 ) -> ScanResult {
-    let Some(filter) = scope_jql(scope) else {
-        return ScanResult {
-            found: Found::default(),
-            missed: vec![format!("{scope} is not a scope of this bridge")],
-            stopped: None,
-        };
+    let ctx = ScanCtx {
+        session: Arc::clone(session),
+        jira: session.jira.clone(),
+        scope: scope.to_owned(),
+        window,
+        seen: window,
+        until: None,
     };
-    let back = minutes_back(window.from(), now);
-    let jql = format!("{filter} AND updated >= -{back}m ORDER BY created ASC, key ASC");
-    let changed = match session.jira.search(&jql, FIELDS).await {
-        Ok(changed) => changed,
-        Err(error) => {
-            return ScanResult {
-                found: Found::default(),
-                missed: Vec::new(),
-                stopped: Some(error),
-            };
+    ctx.run(|filter| {
+        let back = minutes_back(window.from(), now);
+        format!("{filter} AND updated >= -{back}m ORDER BY created ASC, key ASC")
+    })
+    .await
+}
+
+/// One window of an import, up to weeks long and long ago. It finds what [`scan`] would, on
+/// what is left of the request budget, and gives what it has once `time` is up.
+pub async fn history(
+    session: &Arc<Session>,
+    scope: &str,
+    window: Window,
+    now: Timestamp,
+    time: Duration,
+) -> ScanResult {
+    let ctx = ScanCtx {
+        session: Arc::clone(session),
+        jira: session.jira.in_background(),
+        scope: scope.to_owned(),
+        window,
+        seen: Window::new(window.from(), now).unwrap_or(window),
+        until: Some(tokio::time::Instant::now() + time),
+    };
+    ctx.run(|filter| past_jql(filter, window, now, time)).await
+}
+
+/// One scan, as each of its issues needs it.
+struct ScanCtx {
+    session: Arc<Session>,
+    jira: Jira,
+    scope: String,
+    window: Window,
+    /// From the window's start until now, or a little before: what Jira says has been so since.
+    seen: Window,
+    /// When an import has to be done with the window. `None` for a live scan.
+    until: Option<tokio::time::Instant>,
+}
+
+impl ScanCtx {
+    fn is_past(&self) -> bool {
+        self.until.is_some()
+    }
+
+    fn view<'a>(&'a self, issue: &'a Issue) -> IssueView<'a> {
+        let (site, me) = (&self.session.config.site, &self.session.me);
+        IssueView::new(issue, site, me, Origin::Scope(&self.scope))
+    }
+
+    /// Whether the issue can have an event in the window. Jira's list is a few minutes wider.
+    fn concerns(&self, issue: &Issue) -> bool {
+        let updated = issue.fields.updated.as_deref().and_then(model::time);
+        model::time(&issue.fields.created).is_none_or(|at| at < self.window.to())
+            && updated.is_none_or(|at| at >= self.window.from())
+    }
+
+    /// Why Jira finds nothing in a project, if it is for good. Its search says only that there
+    /// is nothing, or that it doesn't know the project.
+    async fn closed(&self, found: &Result<Paged<Issue>, client::Error>) -> Option<String> {
+        let key = self.scope.strip_prefix(PROJECT_PREFIX)?;
+        match found {
+            Ok(found) if found.items.is_empty() => {}
+            Err(client::Error::Status { status: 400, .. }) => {}
+            _ => return None,
         }
-    };
+        match self.jira.project(key).await {
+            Ok(project) if project.archived => Some(format!(
+                "{key} is archived, and Jira's search leaves it out."
+            )),
+            Err(client::Error::Status { status: 404, .. }) => Some(format!(
+                "Jira doesn't show you {key}. You may have lost access to it."
+            )),
+            _ => None,
+        }
+    }
+
+    async fn run(self, jql: impl Fn(&str) -> String) -> ScanResult {
+        let mut result = ScanResult {
+            found: Found::default(),
+            missed: Vec::new(),
+            stopped: None,
+            closed: None,
+        };
+        let Some(filter) = scope_jql(&self.scope) else {
+            let why = format!("{} is not a scope of this bridge", self.scope);
+            result.missed.push(why);
+            return result;
+        };
+        let search = async {
+            let found = self.jira.search(&jql(&filter), FIELDS).await;
+            let closed = if self.is_past() {
+                self.closed(&found).await
+            } else {
+                None
+            };
+            (found, closed)
+        };
+        let changed = tokio::select! {
+            biased;
+            (found, closed) = search => {
+                result.closed = closed;
+                found
+            }
+            () = time_up(self.until) => {
+                result.missed.push(TOO_MANY.to_owned());
+                return result;
+            }
+        };
+        match changed {
+            Ok(changed) => scan_issues(Arc::new(self), changed, result).await,
+            Err(error) => {
+                result.stopped = Some(error);
+                result
+            }
+        }
+    }
+}
+
+/// Never, without a limit.
+async fn time_up(until: Option<tokio::time::Instant>) {
+    match until {
+        Some(until) => tokio::time::sleep_until(until).await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn scan_issues(
+    ctx: Arc<ScanCtx>,
+    mut changed: Paged<Issue>,
+    mut result: ScanResult,
+) -> ScanResult {
     let mut missed = Vec::new();
     if !changed.complete {
+        let when = if ctx.is_past() {
+            "since then"
+        } else {
+            "in the window"
+        };
         missed.push(format!(
-            "more than {} issues changed in the window",
+            "more than {} issues changed {when}",
             changed.items.len()
         ));
     }
+    if ctx.is_past() {
+        changed.items.retain(|issue| ctx.concerns(issue));
+    }
 
-    let total = changed.items.len();
-    let mut slots: Vec<Option<IssueOutcome>> = (0..total).map(|_| None).collect();
+    let issues: Vec<Arc<Issue>> = changed.items.into_iter().map(Arc::new).collect();
+    let mut slots: Vec<Option<IssueOutcome>> = issues.iter().map(|_| None).collect();
     let mut join_set: JoinSet<(usize, IssueOutcome)> = JoinSet::new();
     let sem = Arc::new(Semaphore::new(CONCURRENCY));
     let mut stopped: Option<client::Error> = None;
+    let mut late = false;
+    let time_up = time_up(ctx.until);
+    tokio::pin!(time_up);
 
-    for (index, issue) in changed.items.into_iter().enumerate() {
-        if stopped.is_some() {
+    for (index, issue) in issues.iter().cloned().enumerate() {
+        if stopped.is_some() || late {
             break;
         }
         let permit = loop {
@@ -282,6 +459,10 @@ pub async fn scan(
                         break None;
                     }
                 }
+                () = &mut time_up, if !late => {
+                    late = true;
+                    break None;
+                }
                 permit = sem.clone().acquire_owned() => {
                     break permit.ok();
                 }
@@ -290,19 +471,30 @@ pub async fn scan(
         let Some(permit) = permit else {
             break;
         };
-        let session = Arc::clone(session);
-        let scope = scope.to_owned();
+        let ctx = Arc::clone(&ctx);
         join_set.spawn(async move {
             let _permit = permit;
-            let outcome = scan_issue(&session, &scope, &issue, window).await;
+            let outcome = scan_issue(&ctx, &issue).await;
             (index, outcome)
         });
     }
 
-    if stopped.is_some() {
+    if stopped.is_some() || late {
         join_set.abort_all();
     }
-    while let Some(joined) = join_set.join_next().await {
+    loop {
+        let joined = tokio::select! {
+            biased;
+            joined = join_set.join_next() => joined,
+            () = &mut time_up, if !late => {
+                late = true;
+                join_set.abort_all();
+                continue;
+            }
+        };
+        let Some(joined) = joined else {
+            break;
+        };
         let was_stopped = stopped.is_some();
         record_joined(joined, &mut slots, &mut missed, &mut stopped);
         if !was_stopped && stopped.is_some() {
@@ -310,18 +502,23 @@ pub async fn scan(
         }
     }
 
-    let mut found = Found::default();
-    for outcome in slots.into_iter().flatten() {
-        found.events.extend(outcome.found.events);
-        found.problems.extend(outcome.found.problems);
-        missed.extend(outcome.missed);
+    if late {
+        missed.insert(0, TOO_MANY.to_owned());
     }
-
-    ScanResult {
-        found,
-        missed,
-        stopped,
+    let found = &mut result.found;
+    for (issue, outcome) in issues.iter().zip(slots) {
+        if let Some(outcome) = outcome {
+            found.events.extend(outcome.found.events);
+            found.problems.extend(outcome.found.problems);
+            missed.extend(outcome.missed);
+        } else if ctx.is_past() && model::is_issue_key(&issue.key) {
+            // The list alone says when it was created.
+            events::created_event(&ctx.view(issue), ctx.window, found);
+        }
     }
+    result.missed = missed;
+    result.stopped = stopped;
+    result
 }
 
 struct IssueOutcome {
@@ -354,7 +551,8 @@ fn record_joined(
     }
 }
 
-async fn scan_issue(session: &Session, scope: &str, issue: &Issue, window: Window) -> IssueOutcome {
+async fn scan_issue(ctx: &ScanCtx, issue: &Issue) -> IssueOutcome {
+    let (session, window) = (&ctx.session, ctx.window);
     let mut found = Found::default();
     let mut missed = Vec::new();
     if !model::is_issue_key(&issue.key) {
@@ -368,19 +566,16 @@ async fn scan_issue(session: &Session, scope: &str, issue: &Issue, window: Windo
             fatal: None,
         };
     }
-    let view = IssueView::new(
-        issue,
-        &session.config.site,
-        &session.me,
-        Origin::Scope(scope),
-    );
+    let view = ctx.view(issue);
     events::created_event(&view, window, &mut found);
 
     let key = issue.key.as_str();
     let from = window.from();
-    let cache_key = cache_key(issue, window);
+    // Nothing happened to it before.
+    let born = model::time(&issue.fields.created).unwrap_or(from);
+    let cache_key = cache_key(issue, ctx.seen);
     if let Some(ck) = &cache_key
-        && let Some((histories, comments)) = session.cache.get(ck, from)
+        && let Some((histories, comments)) = session.cache.get(ck, from.max(born))
     {
         events::history_events(&view, &histories, window, &mut found);
         events::created_assignment(&view, &histories, window, &mut found);
@@ -392,7 +587,7 @@ async fn scan_issue(session: &Session, scope: &str, issue: &Issue, window: Windo
         };
     }
 
-    let jira = &session.jira;
+    let jira = &ctx.jira;
     let (changelog_res, comments_res) = tokio::join!(
         jira.changelog_since(key, from),
         jira.comments_since(key, from)
@@ -401,6 +596,8 @@ async fn scan_issue(session: &Session, scope: &str, issue: &Issue, window: Windo
     let mut fatal: Option<client::Error> = None;
     let mut complete_histories: Option<Vec<History>> = None;
     let mut complete_comments: Option<Vec<Comment>> = None;
+    // The next window of an import is an older one, and most lists have all of it already.
+    let mut whole = ctx.is_past();
 
     match changelog_res {
         Ok(histories) => {
@@ -409,6 +606,7 @@ async fn scan_issue(session: &Session, scope: &str, issue: &Issue, window: Windo
             }
             events::history_events(&view, &histories.items, window, &mut found);
             events::created_assignment(&view, &histories.items, window, &mut found);
+            whole &= histories.whole;
             if histories.complete {
                 complete_histories = Some(histories.items);
             }
@@ -426,6 +624,7 @@ async fn scan_issue(session: &Session, scope: &str, issue: &Issue, window: Windo
                 missed.push(format!("{key} has too many comments to read"));
             }
             events::comment_events(&view, &comments.items, window, &mut found);
+            whole &= comments.whole;
             if comments.complete {
                 complete_comments = Some(comments.items);
             }
@@ -443,9 +642,10 @@ async fn scan_issue(session: &Session, scope: &str, issue: &Issue, window: Windo
         && let (Some(ck), Some(histories), Some(comments)) =
             (cache_key, complete_histories, complete_comments)
     {
+        let since = if whole { from.min(born) } else { from };
         session
             .cache
-            .insert(ck, from, Arc::new(histories), Arc::new(comments));
+            .insert(ck, since, Arc::new(histories), Arc::new(comments));
     }
 
     IssueOutcome {
@@ -501,6 +701,28 @@ mod tests {
         assert_eq!(minutes_back(at("2026-12-15T09:50:00Z"), now), 12);
         assert_eq!(minutes_back(at("2026-12-15T09:49:59Z"), now), 13);
         assert_eq!(minutes_back(at("2026-12-15T10:05:00Z"), now), 2);
+    }
+
+    #[test]
+    fn a_past_search_has_two_ends_and_time_to_run() {
+        let now = at("2026-12-15T10:00:00Z");
+        let nine = Duration::from_secs(9 * 60);
+        let jql = |from: &str, to: &str| {
+            let window = Window::new(at(from), at(to)).unwrap();
+            past_jql("project = \"PAY\"", window, now, nine)
+        };
+        assert_eq!(
+            jql("2026-12-13T10:00:00Z", "2026-12-14T09:59:30Z"),
+            "project = \"PAY\" AND updated >= -2891m AND created < -1438m \
+             ORDER BY created DESC, key DESC"
+        );
+        // An issue created in the last minutes would be cut off otherwise.
+        for to in ["2026-12-15T09:57:01Z", "2026-12-15T10:00:00Z"] {
+            assert_eq!(
+                jql("2026-12-15T09:00:00Z", to),
+                "project = \"PAY\" AND updated >= -71m ORDER BY created DESC, key DESC"
+            );
+        }
     }
 
     #[test]

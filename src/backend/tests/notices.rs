@@ -560,6 +560,8 @@ fn questions_asked_with_the_real_tool_show_until_they_are_answered() {
             serde_json::json!({"tool":tool,"arguments":arguments})
         )
     };
+    // The window shows the setup of a new profile until then.
+    submit(Command::Setup(crate::setup::Move::Skip));
     submit(Command::Create {
         name: "Release".into(),
         first: String::new(),

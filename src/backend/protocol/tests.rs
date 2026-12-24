@@ -10,9 +10,13 @@ use std::time::Instant;
 mod alerts;
 mod answers;
 mod away;
+mod discover;
 mod drafts;
 mod events;
+mod first_run;
+mod imports;
 mod items;
+mod journey;
 mod lab;
 mod leftovers;
 mod lookups;
@@ -84,6 +88,8 @@ fn engine(dir: &std::path::Path) -> (Engine, Receiver<Update>, Env) {
     let srv = Server::bind(out.clone(), 0).unwrap();
     let (mut store, mut state) = Store::open(dir).unwrap();
     let old = state.clone();
+    // Somebody who has done the setup.
+    state.setup = Default::default();
     state.recover();
     state
         .command(Command::Create {
@@ -105,9 +111,11 @@ fn engine(dir: &std::path::Path) -> (Engine, Receiver<Update>, Env) {
         ctx: Context::default(),
         jobs: HashMap::new(),
         permissions: HashMap::new(),
+        check: None,
         sort_retry: 0,
         last_tick: now(),
         halted: false,
+        started: Default::default(),
     };
     (app, rx, env)
 }
@@ -656,7 +664,14 @@ fn replacing_a_direct_connection_is_explicit_and_preserves_history() {
     let root = app.protocol.root.clone();
     let connect = |s: &mut State, rev, site: &str| {
         let put=serde_json::from_value(json!({"base_revision":"r0","values":{"base_url":site,"projects":["team/app"],"interval_minutes":5}})).unwrap();
-        s.connect_builtin(&root, Source::GitLab, "Team".into(), Some((id, rev)), put)
+        s.connect_builtin(
+            &root,
+            Source::GitLab,
+            "Team".into(),
+            Some((id, rev)),
+            put,
+            Default::default(),
+        )
     };
     assert!(!app.change(|s| connect(s, 2, "https://gitlab.example.com")));
     assert!(!app.change(|s| connect(s, 3, "https://elsewhere.example.com")));

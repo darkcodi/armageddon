@@ -31,6 +31,9 @@ fn private(path: &Path) -> Result<(), String> {
     }
     Ok(())
 }
+/// How an agent that only reads uses the tools of bridges.
+const BRIDGE_TOOLS: &str = "In the params of a bridge tool, name the target with either event (the number of an event) or item (a reference such as jira:issue:PAY-42, which events have as their subject), and put a query in body.";
+
 fn policy(settings: &Settings) -> (ToolPolicy, Vec<BuiltinTool>) {
     let mut p = ToolPolicy::default();
     let mut disabled = vec![];
@@ -81,7 +84,7 @@ pub(in crate::backend) fn run(
         if task.role == "Sort" {
             return classify(client, input, cancel).await;
         }
-        let w = if task.role == "Hat" {
+        let w = if matches!(task.role.as_str(), "Hat" | "Discover") {
             None
         } else {
             Some(
@@ -94,7 +97,7 @@ pub(in crate::backend) fn run(
         };
         let mut prior = match task.role.as_str() {
             "Lead" => w.and_then(|w| w.lead_session.as_ref()),
-            "Hat" => input.hat_session.as_ref(),
+            "Hat" | "Discover" => input.hat_session.as_ref(),
             _ => task.session.as_ref(),
         };
         loop {
@@ -148,6 +151,11 @@ fn payload(
         ] {
             map.remove(k);
         }
+        // Of a review: its drafts, and what a search has found.
+        if let Value::Object(review) = &input.review {
+            map.extend(review.clone());
+            map.remove("stream");
+        }
     }
     if let Some(w) = w {
         data["workstream"] = json!(host::ws(w.id));
@@ -157,7 +165,7 @@ fn payload(
         data["enabled_mcps"] = json!(spec.active_mcps);
         data["pins"] = json!(w.pins);
         data["promises"] = json!(w.promises);
-    } else {
+    } else if input.review.is_null() {
         data["workstream"] = json!(host::ws(input.stream));
         data["enabled_tools"] = json!(spec.effective_tools().tools_arg());
     }
@@ -193,6 +201,7 @@ async fn once(
     let kind = match task.role.as_str() {
         "Lead" => AgentKind::Lead,
         "Hat" => AgentKind::Hat,
+        "Discover" => AgentKind::Discovery,
         _ => AgentKind::Subagent,
     };
     let capability = if task.capability == SubagentCapability::WriteFolders {
@@ -200,10 +209,12 @@ async fn once(
     } else {
         agent::SubagentCapability::ReadOnly
     };
-    let cwd = sessions.join(if matches!(kind, AgentKind::Lead | AgentKind::Hat) {
-        task.stream.to_string()
-    } else {
-        format!("subagent-{id}")
+    // Neither the Sorting Hat's chat nor a review has a workstream, folders or tools of its own.
+    let hat = matches!(kind, AgentKind::Hat | AgentKind::Discovery);
+    let cwd = sessions.join(match (kind, task.review) {
+        (AgentKind::Discovery, Some(review)) => format!("review-{review}"),
+        (AgentKind::Lead | AgentKind::Hat, _) => task.stream.to_string(),
+        _ => format!("subagent-{id}"),
     });
     private(sessions)?;
     private(&cwd)?;
@@ -216,7 +227,7 @@ async fn once(
     let parent = endpoint.parent();
     let exe = std::env::current_exe().map_err(err)?;
     let exe = exe.to_str().ok_or("Armageddon path must be UTF-8")?;
-    let (tool_policy, disabled, extras, active_mcps) = if kind == AgentKind::Hat {
+    let (tool_policy, disabled, extras, active_mcps) = if hat {
         (ToolPolicy::default(), vec![], Default::default(), vec![])
     } else {
         let (tool_policy, disabled) = policy(&input.settings);
@@ -245,7 +256,13 @@ async fn once(
     let mcp_config = endpoint
         .write_config_with_extra(exe, &extras)
         .map_err(err)?;
-    let prompt_text = if kind == AgentKind::Hat {
+    let prompt_text = if kind == AgentKind::Discovery {
+        format!(
+            "{}\n\n{}\n{BRIDGE_TOOLS}",
+            agent::discovery::SYSTEM_PROMPT,
+            crate::event::ABOUT
+        )
+    } else if kind == AgentKind::Hat {
         format!(
             "You are The Sorting Hat, Armageddon's triage and routing assistant.\n\n{}\n\n\
              Reply in natural language. You help the person understand how incoming events were \
@@ -263,8 +280,10 @@ async fn once(
              events out of an existing proposal); propose_unlink_events to propose unlinking \
              events from an existing workstream; and propose_guideline to propose sorting \
              guideline updates. Never claim a workstream was created or an active workstream's \
-             links or guidelines were changed—all proposals require the person's review.",
-            crate::event::ABOUT
+             links or guidelines were changed—all proposals require the person's review.\n\n\
+             {}\n\n{BRIDGE_TOOLS}",
+            crate::event::ABOUT,
+            agent::discovery::CHAT
         )
     } else {
         let system = if kind == AgentKind::Lead {
@@ -277,11 +296,7 @@ async fn once(
             crate::event::ABOUT
         )
     };
-    let model_key = if kind == AgentKind::Hat {
-        "Sort"
-    } else {
-        task.role.as_str()
-    };
+    let model_key = if hat { "Sort" } else { task.role.as_str() };
     let mut spec = SessionSpec {
         kind,
         capability,
@@ -289,7 +304,7 @@ async fn once(
         cwd,
         model: input.settings.models.get(model_key).cloned(),
         disabled,
-        ask_reads: kind != AgentKind::Hat && input.settings.tools.get("Read") == Some(&Policy::Ask),
+        ask_reads: !hat && input.settings.tools.get("Read") == Some(&Policy::Ask),
         prompt: Some(prompt_text),
         mcp_config,
         hook: None,
@@ -365,7 +380,11 @@ async fn once(
     } else {
         driver.start(spec).await
     }
-    .map_err(err)?;
+    .map_err(|e| match e {
+        // Its own words, "No such file or directory", don't say what to do.
+        agent::runtime::RuntimeError::Spawn(_) => runtime::NOT_STARTED.into(),
+        e => err(e),
+    })?;
     parent.set(handle.pid().ok_or("No Claude process")?);
     // This fails only when Claude Code has ended by now. Its events still say why.
     let _ = handle.send(data).await;
@@ -509,6 +528,11 @@ async fn drive(
                                     id,
                                     through: observed,
                                 });
+                        } else if let Some(review) = t.review {
+                            s.review_mut(review)?.session = Some(LeadSession {
+                                id,
+                                through: observed,
+                            });
                         } else if t.role == "Hat" {
                             s.hat_session.get_or_insert(LeadSession {
                                 id,

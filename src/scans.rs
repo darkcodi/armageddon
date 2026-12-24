@@ -49,6 +49,20 @@ pub struct Watch {
     probing: bool,
 }
 
+/// Adds a window to a union of complete, nonempty half-open ones.
+pub fn cover(covered: &mut Vec<Window>, mut w: Window) {
+    if w.from >= w.to {
+        return;
+    }
+    let first = covered.partition_point(|x| x.to < w.from);
+    let end = covered.partition_point(|x| x.from <= w.to);
+    if first < end {
+        w.from = w.from.min(covered[first].from);
+        w.to = w.to.max(covered[end - 1].to);
+    }
+    covered.splice(first..end, [w]);
+}
+
 impl Watch {
     fn new(c: &Connection, scope: &str, at: Time) -> Self {
         let mut history = c.coverage.iter().filter(|r| r.scope == scope).peekable();
@@ -140,19 +154,14 @@ impl Watch {
         }
     }
 
-    // Union of complete, nonempty half-open intervals. The audit history
-    // may expire independently, even in the middle of a long outage.
-    fn cover(&mut self, mut w: Window) {
-        if w.from >= w.to {
-            return;
-        }
-        let first = self.covered.partition_point(|x| x.to < w.from);
-        let end = self.covered.partition_point(|x| x.from <= w.to);
-        if first < end {
-            w.from = w.from.min(self.covered[first].from);
-            w.to = w.to.max(self.covered[end - 1].to);
-        }
-        self.covered.splice(first..end, [w]);
+    /// Events from before this are history and skip the Sorting Hat.
+    pub fn watched_since(&self) -> Time {
+        self.watched_since
+    }
+
+    // The audit history may expire independently, even in the middle of a long outage.
+    fn cover(&mut self, w: Window) {
+        cover(&mut self.covered, w);
     }
 
     pub fn gaps(&self, until: Time) -> Vec<Window> {
@@ -371,6 +380,13 @@ impl Connection {
                 (scope.to_owned(), watch)
             })
             .collect();
+        // If a place is watched again later, an import needn't fetch what is here already.
+        for (scope, watch) in previous {
+            if !watch.covered.is_empty() {
+                let past = self.history.scopes.entry(scope).or_default();
+                past.keep(&watch.covered);
+            }
+        }
         self.coverage
             .retain(|r| self.watches.contains_key(&r.scope));
     }

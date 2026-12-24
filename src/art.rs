@@ -32,8 +32,9 @@ pub enum Icon {
     Edit,
     Plug,
     Code,
-    #[allow(dead_code)]
     Search,
+    /// To the source of something, outside the app.
+    Link,
     Question,
     Archive,
     Guideline,
@@ -83,6 +84,7 @@ impl Icon {
             Self::Plug => "plug",
             Self::Code => "code",
             Self::Search => "search",
+            Self::Link => "link",
             Self::Question => "question",
             Self::Archive => "Archive",
             Self::Guideline => "Guideline",
@@ -148,6 +150,10 @@ pub fn icon(p: &Painter, glyph: Icon, at: Pos2, size: f32, c: Color32) {
             }
         }
         Icon::Arrow => path(&[(9., 6.), (15., 12.), (9., 18.)]),
+        Icon::Link => {
+            path(&[(6., 18.), (18., 6.)]);
+            path(&[(8., 6.), (18., 6.), (18., 16.)]);
+        }
         Icon::Unlink => {
             // Two diagonal chain-link halves separated by a crisp strike-through slash.
             for sign in [-1., 1.] {

@@ -1,5 +1,6 @@
 //! The settings form (SPEC §14) and the checks on what the person sets.
 
+use std::collections::BTreeSet;
 use std::net::IpAddr;
 use std::ops::RangeInclusive;
 
@@ -8,6 +9,8 @@ use armageddon_proto::Secret;
 use armageddon_proto::error::Problem;
 use reqwest::Url;
 use serde_json::{Map, Value, json};
+
+use crate::bridge::PROJECT_PREFIX;
 
 pub const BASE_URL: &str = "base_url";
 pub const ORGANIZATION: &str = "organization";
@@ -140,6 +143,13 @@ impl Config {
 /// Each problem in `values`, at its path. The SDK does not check the schema.
 pub fn validate(values: &Map<String, Value>) -> Vec<Problem> {
     check(values).problems
+}
+
+/// Whether a scope finds other events with the new values than with the old ones: a project is
+/// only watched in the environments that are set.
+pub fn reads_anew(scope: &str, old: &Map<String, Value>, new: &Map<String, Value>) -> bool {
+    let environments = |values| BTreeSet::from_iter(check(values).environments);
+    scope.starts_with(PROJECT_PREFIX) && environments(old) != environments(new)
 }
 
 struct Checked {

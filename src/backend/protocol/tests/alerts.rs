@@ -72,7 +72,14 @@ impl Splunk {
         let root = app.protocol.root.clone();
         let saved = app.change(|s| {
             s.connections = Default::default();
-            s.connect_builtin(&root, Source::Splunk, "Splunk".into(), None, settings)?;
+            s.connect_builtin(
+                &root,
+                Source::Splunk,
+                "Splunk".into(),
+                None,
+                settings,
+                Default::default(),
+            )?;
             let c = &mut s.connections[0];
             c.scopes = scopes.iter().map(|s| s.to_string()).collect();
             c.prepare_scans(now() - 3600, false);

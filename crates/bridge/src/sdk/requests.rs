@@ -21,10 +21,18 @@
 //! # Running
 //!
 //! Requests run at once, each in its own task, up to `max_in_flight` together; one more gets
-//! `429` with `Retry-After` (SPEC §9.6). Once the bridge stops, no new one starts (those wait
-//! in the journal for the next start), and those running get the drain to finish.
+//! `429` with `Retry-After` (SPEC §9.6). A `history` request has a place of its own beside them,
+//! for one at a time: an import never takes an agent's turn, nor waits for one. Once the bridge
+//! stops, no new one starts (those wait in the journal for the next start), and those running
+//! get the drain to finish, except `history`, which can take minutes and runs again.
+//!
+//! # Cancelling
+//!
+//! `DELETE` (SPEC §9.8) gives a request its outcome there and then, and ends its task. Whatever
+//! a request brings goes to the outbox through [`RequestStore::push`], which takes nothing once
+//! the outcome is there: so nothing of a request follows its outcome.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{self, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -43,11 +51,12 @@ use armageddon_proto::{ErrorCode, ErrorDetail, Event, RequestId, RequestResult, 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
-use tokio::task::JoinSet;
+use tokio::task::{AbortHandle, JoinSet};
 
 use super::bridge::{Bridge, Ctx};
 use super::fsutil::{ensure_dir, open_append, write_durably};
 use super::guard::{Panicked, caught, guarded};
+use super::history;
 use super::journal::{self, Stop};
 use super::keys::elapsed;
 use super::log::Log;
@@ -137,9 +146,24 @@ struct Entry {
     at: Timestamp,
     outcome: Option<String>,
     sent: bool,
+    /// How many events it has put in the outbox since the bridge started.
+    events: u32,
+    /// What ends it, while it runs.
+    task: Option<AbortHandle>,
 }
 
 impl Entry {
+    fn new(call: Box<RequestCall>, at: Timestamp) -> Self {
+        Self {
+            call,
+            at,
+            outcome: None,
+            sent: false,
+            events: 0,
+            task: None,
+        }
+    }
+
     fn settled(&self) -> bool {
         self.outcome.is_some() && self.sent
     }
@@ -170,7 +194,7 @@ pub(crate) enum Accept {
     Refused(ErrorDetail),
     /// Seen before: `pending`, or its outcome.
     Seen(RequestReply),
-    /// `max_in_flight` are running: `429`.
+    /// `max_in_flight` are running, or the one `history` request that can: `429`.
     Busy,
 }
 
@@ -298,12 +322,14 @@ impl RequestStore {
         if let Some(refusal) = refusal {
             return Ok(Accept::Refused(refusal));
         }
+        let past = is_past(&call);
         let running = inner
             .entries
             .values()
-            .filter(|e| e.outcome.is_none())
+            .filter(|e| e.outcome.is_none() && is_past(&e.call) == past)
             .count();
-        if running >= max_in_flight as usize {
+        let most = if past { 1 } else { max_in_flight as usize };
+        if running >= most {
             return Ok(Accept::Busy);
         }
         let id = call.request_id.clone();
@@ -317,15 +343,7 @@ impl RequestStore {
             &mut buffer,
         )?;
         self.append(&mut inner, &buffer)?;
-        inner.entries.insert(
-            id.clone(),
-            Entry {
-                call,
-                at: now,
-                outcome: None,
-                sent: false,
-            },
-        );
+        inner.entries.insert(id.clone(), Entry::new(call, now));
         let _ = self.queue.send(id);
         Ok(Accept::Taken)
     }
@@ -337,6 +355,56 @@ impl RequestStore {
         entry.outcome.is_none().then(|| (*entry.call).clone())
     }
 
+    /// The request `id` runs in `task`: ended at once if it was cancelled just before.
+    fn started(&self, id: &RequestId, task: AbortHandle) {
+        let mut inner = self.lock();
+        match inner.entries.get_mut(id) {
+            Some(entry) if entry.outcome.is_none() => entry.task = Some(task),
+            _ => task.abort(),
+        }
+    }
+
+    /// Puts what the request `id` brought in the outbox. `false`, with nothing kept, when it
+    /// has its outcome: it was cancelled. Blocks on the disk.
+    pub(crate) fn push(&self, id: &RequestId, items: Vec<NewItem>) -> Result<bool, PushError> {
+        let mut inner = self.lock();
+        let Some(entry) = inner.entries.get_mut(id).filter(|e| e.outcome.is_none()) else {
+            return Ok(false);
+        };
+        let events = items.iter().filter(|i| i.kind == Kind::Event).count();
+        self.outbox.push(items)?;
+        entry.events = entry
+            .events
+            .saturating_add(u32::try_from(events).unwrap_or(u32::MAX));
+        Ok(true)
+    }
+
+    /// A `DELETE`: a request without an outcome fails now, and its task ends where it waits.
+    /// `false` for an id never received. Blocks on the disk.
+    pub(crate) fn cancel(&self, id: &RequestId, now: Timestamp) -> io::Result<bool> {
+        let mut inner = self.lock();
+        let Some(entry) = inner.entries.get(id) else {
+            return Ok(false);
+        };
+        if entry.outcome.is_some() {
+            return Ok(true);
+        }
+        let error = ErrorDetail::new(ErrorCode::Expired, "it was cancelled");
+        let outcome = RequestOutcome {
+            events: entry.events,
+            ..failed(id, now, error)
+        };
+        let finished = self.finish_locked(&mut inner, id, &outcome);
+        // Once it is in the journal, even if the outcome only goes at the next start.
+        if let Some(entry) = inner.entries.get_mut(id).filter(|e| e.outcome.is_some()) {
+            self.log.info(format!("requests: {id} was cancelled"));
+            if let Some(task) = entry.task.take() {
+                task.abort();
+            }
+        }
+        finished.map(|()| true)
+    }
+
     /// The end of a request: its `final` record, the outcome into the outbox, then `sent`.
     /// Blocks on the disk.
     pub(crate) fn finish(
@@ -346,6 +414,9 @@ impl RequestStore {
         now: Timestamp,
     ) -> io::Result<()> {
         let mut inner = self.lock();
+        if let Some(entry) = inner.entries.get_mut(id) {
+            entry.task = None;
+        }
         self.finish_locked(&mut inner, id, outcome)?;
         let due = inner
             .compacted_at
@@ -481,12 +552,7 @@ fn apply(entries: &mut HashMap<RequestId, Entry>, order: &mut Vec<RequestId>, re
                 entries.entry(call.request_id.clone())
             {
                 order.push(call.request_id.clone());
-                vacant.insert(Entry {
-                    call,
-                    at,
-                    outcome: None,
-                    sent: false,
-                });
+                vacant.insert(Entry::new(call, at));
             }
         }
         Record::Final { id, outcome } => {
@@ -509,14 +575,19 @@ fn frame(record: &Record, out: &mut Vec<u8>) -> io::Result<()> {
     journal::frame(&payload, out)
 }
 
-fn expired(deadline: Timestamp) -> ErrorDetail {
+/// A `history` request, which has a place of its own.
+fn is_past(call: &RequestCall) -> bool {
+    call.kind == StandardRequestKind::History
+}
+
+pub(crate) fn expired(deadline: Timestamp) -> ErrorDetail {
     ErrorDetail::new(
         ErrorCode::Expired,
         format!("its deadline, {deadline}, passed before it was answered"),
     )
 }
 
-fn failed(id: &RequestId, at: Timestamp, error: ErrorDetail) -> RequestOutcome {
+pub(crate) fn failed(id: &RequestId, at: Timestamp, error: ErrorDetail) -> RequestOutcome {
     RequestOutcome {
         request_id: id.clone(),
         status: RequestStatus::Failed,
@@ -528,8 +599,8 @@ fn failed(id: &RequestId, at: Timestamp, error: ErrorDetail) -> RequestOutcome {
 }
 
 /// The `422` a request gets, if any (SPEC §9.6): an undeclared kind, params its kind's schema
-/// or the bridge's hook refuses, a scope the bridge doesn't scan, or a deadline passed. `Err`
-/// when the bridge's hook panicked.
+/// or the bridge's hook refuses, a scope the bridge doesn't scan, a window that isn't a past one
+/// it takes, or a deadline passed. `Err` when the bridge's hook panicked.
 pub(crate) fn check(
     shared: &Shared,
     hooks: &dyn Hooks,
@@ -563,25 +634,28 @@ fn refusal(
         Some(Ok(StandardParams::Scan(params))) => {
             let scopes = shared.scopes();
             for (i, wanted) in params.scopes.iter().enumerate() {
-                let message = match scopes.iter().find(|s| &s.id == wanted) {
-                    None => format!("this bridge has no scope {}", wanted.as_str()),
-                    Some(scope) if scope.interval_seconds.is_none() => format!(
-                        "{} is watched by events alone: it isn't scanned",
-                        wanted.as_str()
-                    ),
-                    Some(_) => continue,
-                };
-                return refused(
-                    ErrorDetail::new(ErrorCode::InvalidParams, message)
-                        .with_field(format!("params.scopes[{i}]")),
-                );
+                if let Err(message) = scans::scanned(&scopes, wanted) {
+                    return refused(
+                        ErrorDetail::new(ErrorCode::InvalidParams, message)
+                            .with_field(format!("params.scopes[{i}]")),
+                    );
+                }
+            }
+        }
+        Some(Ok(StandardParams::History(params))) => {
+            if let Err(detail) = history::check(shared, &params, now) {
+                return refused(detail);
             }
         }
         _ => {}
     }
     let own = matches!(
         call.kind.standard(),
-        Some(StandardRequestKind::Scan | StandardRequestKind::TestPing)
+        Some(
+            StandardRequestKind::Scan
+                | StandardRequestKind::History
+                | StandardRequestKind::TestPing
+        )
     );
     if !own {
         let problems: Vec<Problem> = caught(|| hooks.check_params(call))?
@@ -611,30 +685,66 @@ fn refusal(
     Ok(Ok(()))
 }
 
-/// Runs each request taken, up to `max_in_flight` at once, until the bridge stops: from then on
-/// it starts none (they wait in the journal for the next start), and those running finish.
+/// The requests that share some places: those waiting for one, and those running.
+struct Lane {
+    places: usize,
+    waiting: VecDeque<RequestId>,
+    running: JoinSet<()>,
+}
+
+impl Lane {
+    fn new(places: usize) -> Self {
+        Self {
+            places,
+            waiting: VecDeque::new(),
+            running: JoinSet::new(),
+        }
+    }
+
+    fn fill<B: Bridge>(&mut self, shared: &Arc<Shared>, bridge: &Arc<B>) {
+        while self.running.len() < self.places
+            && let Some(id) = self.waiting.pop_front()
+        {
+            let task = self
+                .running
+                .spawn(run(shared.clone(), bridge.clone(), id.clone()));
+            shared.requests.started(&id, task);
+        }
+    }
+}
+
+/// Runs each request taken, up to `max_in_flight` at once and one `history` beside them, until
+/// the bridge stops: from then on it starts none (they wait in the journal for the next start),
+/// and those running finish, but for `history`: it runs again at the next start.
 pub(crate) async fn runner<B: Bridge>(
     shared: Arc<Shared>,
     bridge: Arc<B>,
     mut queue: UnboundedReceiver<RequestId>,
 ) {
     let mut stopping = shared.stopping.subscribe();
-    let most = shared.described.max_in_flight as usize;
-    let mut running = JoinSet::new();
+    let mut lane = Lane::new(shared.described.max_in_flight as usize);
+    let mut past = Lane::new(1);
     loop {
         tokio::select! {
             biased;
             _ = stopping.wait_for(|stopping| *stopping) => break,
-            Some(_) = running.join_next(), if !running.is_empty() => {}
-            id = queue.recv(), if running.len() < most => match id {
-                Some(id) => {
-                    running.spawn(run(shared.clone(), bridge.clone(), id));
-                }
+            Some(_) = lane.running.join_next(), if !lane.running.is_empty() => {}
+            Some(_) = past.running.join_next(), if !past.running.is_empty() => {}
+            id = queue.recv() => match id {
+                Some(id) => match shared.requests.call(&id) {
+                    Some(call) if is_past(&call) => past.waiting.push_back(id),
+                    Some(_) => lane.waiting.push_back(id),
+                    // Cancelled before it began.
+                    None => {}
+                },
                 None => break,
             },
         }
+        lane.fill(&shared, &bridge);
+        past.fill(&shared, &bridge);
     }
-    while running.join_next().await.is_some() {}
+    drop(past);
+    while lane.running.join_next().await.is_some() {}
 }
 
 async fn run<B: Bridge>(shared: Arc<Shared>, bridge: Arc<B>, id: RequestId) {
@@ -655,11 +765,15 @@ async fn run<B: Bridge>(shared: Arc<Shared>, bridge: Arc<B>, id: RequestId) {
             };
             return finish(&shared, &id, outcome).await;
         }
+        Some(StandardRequestKind::History) => {
+            let outcome = history::answer(&shared, bridge.as_ref(), &call).await;
+            return finish(&shared, &id, outcome).await;
+        }
         _ => {
             // The daemon stops waiting at the deadline (SPEC §13.2), and a request is read-only
             // (§13.1): one still running then is cut off, and its place freed.
             let left = elapsed(shared.clock.now(), call.deadline);
-            let ctx = Ctx(shared.clone());
+            let ctx = Ctx::new(shared.clone());
             tokio::select! {
                 biased;
                 answered = guarded(bridge.request(&call, &ctx)) => match answered {
@@ -723,11 +837,12 @@ async fn answer(shared: &Shared, call: &RequestCall, answered: Answered) -> Requ
                 return completed(shared, id, 0, None);
             }
             let pushed = match Shared::event_items(&events, None) {
-                Ok(items) => shared.push(items).await,
+                Ok(items) => shared.push_answer(id, items).await,
                 Err(e) => Err(e),
             };
             match pushed {
-                Ok(()) => completed(shared, id, count, None),
+                // One cancelled meanwhile has its outcome, and keeps it.
+                Ok(_) => completed(shared, id, count, None),
                 Err(PushError::Full) => failed(
                     id,
                     now(),
@@ -779,7 +894,7 @@ async fn answer(shared: &Shared, call: &RequestCall, answered: Answered) -> Requ
     }
 }
 
-fn completed(
+pub(crate) fn completed(
     shared: &Shared,
     id: &RequestId,
     events: u32,
@@ -796,14 +911,19 @@ fn completed(
 }
 
 async fn finish(shared: &Arc<Shared>, id: &RequestId, outcome: RequestOutcome) {
-    let store = shared.requests.clone();
     let now = shared.clock.now();
     let finished = {
-        let id = id.clone();
-        tokio::task::spawn_blocking(move || store.finish(&id, &outcome, now)).await
+        let (shared, id) = (shared.clone(), id.clone());
+        tokio::task::spawn_blocking(move || {
+            let finished = shared.requests.finish(&id, &outcome, now);
+            // Here, as the task that waits for this may be ended first.
+            shared.wake.notify_one();
+            finished
+        })
+        .await
     };
     match finished {
-        Ok(Ok(())) => shared.wake.notify_one(),
+        Ok(Ok(())) => {}
         Ok(Err(e)) => shared
             .log
             .error(format!("requests: {id}'s outcome can't be kept: {e}")),
@@ -1033,6 +1153,61 @@ mod tests {
             matches!(again, Accept::Busy),
             "the refused one was never kept"
         );
+    }
+
+    #[test]
+    fn a_cancelled_request_counts_what_it_brought_and_brings_nothing_more() {
+        let fixture = Fixture::new();
+        let (store, _, _) = fixture.open("2026-12-15T10:00:00Z");
+        let now = at("2026-12-15T10:00:00Z");
+        let request = call(1, "2026-12-15T10:15:00Z");
+        let id = &request.request_id;
+        let brought = || {
+            vec![NewItem {
+                kind: Kind::Event,
+                scan: None,
+                body: b"{}".to_vec(),
+            }]
+        };
+        assert!(!store.cancel(id, now).unwrap(), "never received");
+        assert!(!store.push(id, brought()).unwrap());
+        store.accept(request.clone(), None, 4, now).unwrap();
+        assert!(store.push(id, brought()).unwrap());
+        assert!(store.cancel(id, now).unwrap());
+        // Its task may only be on its way out: neither its events nor its own end count now.
+        assert!(!store.push(id, brought()).unwrap());
+        store.finish(id, &done(id, now), now).unwrap();
+        assert!(store.cancel(id, now).unwrap(), "again");
+
+        let events = fixture.outbox.next_batch().unwrap().unwrap();
+        assert_eq!((events.kind, events.entries.len()), (Kind::Event, 1));
+        fixture.outbox.delivered(&events, &[]).unwrap();
+        let outcomes = fixture.outcomes();
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0]["status"], "failed");
+        assert_eq!(outcomes[0]["events"], 1);
+        assert_eq!(outcomes[0]["error"]["code"], "expired");
+        drop(store);
+        let (_store, queued, _) = fixture.open("2026-12-15T10:01:00Z");
+        assert!(queued.is_empty(), "it never runs again");
+    }
+
+    #[test]
+    fn a_task_whose_request_was_cancelled_as_it_began_is_ended() {
+        let fixture = Fixture::new();
+        let (store, _, _) = fixture.open("2026-12-15T10:00:00Z");
+        let now = at("2026-12-15T10:00:00Z");
+        let request = call(1, "2026-12-15T10:15:00Z");
+        store.accept(request.clone(), None, 4, now).unwrap();
+        store.cancel(&request.request_id, now).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let task = tokio::spawn(std::future::pending::<()>());
+            store.started(&request.request_id, task.abort_handle());
+            assert!(task.await.unwrap_err().is_cancelled());
+        });
     }
 
     #[test]

@@ -71,6 +71,9 @@ pub const DEFAULT_DAEMON_PORT: u16 = 47821;
 /// Daemon calls a bridge accepts at once when its hello doesn't say (SPEC §8.1).
 pub const DEFAULT_MAX_IN_FLIGHT: u32 = 4;
 
+/// The longest window of a `history` request, in seconds, when a hello doesn't say (SPEC §8.1).
+pub const DEFAULT_HISTORY_SECONDS: u32 = 24 * 60 * 60;
+
 /// Connecting, either way (SPEC §17.3).
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 /// A bridge answering any daemon call.

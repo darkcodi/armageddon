@@ -3,7 +3,7 @@
 //! A classic API token works at the site. A token with scopes works only through Atlassian's
 //! gateway, at `/ex/jira/<cloudId>/`, so a token the site refuses is tried there too.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use armageddon_proto::{Secret, Timestamp};
@@ -14,7 +14,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::model::{
-    self, ChangelogPage, Comment, CommentPage, History, Issue, SearchPage, Transition,
+    self, ChangelogPage, Comment, CommentPage, History, Issue, Project, SearchPage, Transition,
     TransitionsPage,
 };
 
@@ -29,6 +29,8 @@ const PER_PAGE: u64 = 100;
 const MAX_SEARCH_PAGES: u32 = 10;
 const MAX_CHANGELOG_PAGES: u32 = 10;
 const MAX_COMMENT_PAGES: u32 = 10;
+/// How much further an import reads any of these: it goes back months, and nobody waits for it.
+const FURTHER: u32 = 3;
 const MAX_WHY_CHARS: usize = 300;
 
 #[derive(Debug, thiserror::Error)]
@@ -66,13 +68,16 @@ pub struct User {
 pub struct Paged<T> {
     pub items: Vec<T>,
     pub complete: bool,
+    /// Nothing is left out, also not what is older than was asked for.
+    pub whole: bool,
 }
 
 impl<T> Paged<T> {
-    fn complete(items: Vec<T>) -> Self {
+    fn complete(items: Vec<T>, whole: bool) -> Self {
         Self {
             items,
             complete: true,
+            whole,
         }
     }
 
@@ -80,6 +85,7 @@ impl<T> Paged<T> {
         Self {
             items,
             complete: false,
+            whole: false,
         }
     }
 }
@@ -93,6 +99,7 @@ pub enum Route {
     Gateway,
 }
 
+#[derive(Clone)]
 pub struct Jira {
     http: reqwest::Client,
     api: Url,
@@ -100,6 +107,8 @@ pub struct Jira {
     email: String,
     token: Secret,
     budget: Arc<Budget>,
+    /// It works for an import, and lets everything else go first.
+    background: bool,
 }
 
 #[derive(Deserialize)]
@@ -134,6 +143,7 @@ impl Jira {
             email: email.to_owned(),
             token: token.clone(),
             budget: budget.clone(),
+            background: false,
         };
         match at_site.myself().await {
             Ok(me) => return Ok((at_site, me)),
@@ -153,9 +163,27 @@ impl Jira {
             email: email.to_owned(),
             token,
             budget,
+            background: false,
         };
         let me = through_gateway.myself().await?;
         Ok((through_gateway, me))
+    }
+
+    /// The same Jira for an import: on the same request budget, but only on what the scans and
+    /// the person leave of it. It reads longer lists.
+    pub fn in_background(&self) -> Self {
+        Self {
+            background: true,
+            ..self.clone()
+        }
+    }
+
+    fn pages(&self, live: u32) -> u32 {
+        if self.background {
+            live * FURTHER
+        } else {
+            live
+        }
     }
 
     pub fn route(&self) -> Route {
@@ -172,9 +200,14 @@ impl Jira {
         self.get(&format!("issue/{key}"), &query).await
     }
 
+    /// The project, if the person can see it. The key must be checked: it goes into the path.
+    pub async fn project(&self, key: &str) -> Result<Project, Error> {
+        self.get(&format!("project/{key}"), &[]).await
+    }
+
     /// The issues that match `jql`, in its order, with only `fields`.
     pub async fn search(&self, jql: &str, fields: &str) -> Result<Paged<Issue>, Error> {
-        self.search_pages(jql, fields, PER_PAGE, MAX_SEARCH_PAGES)
+        self.search_pages(jql, fields, PER_PAGE, self.pages(MAX_SEARCH_PAGES))
             .await
     }
 
@@ -214,7 +247,7 @@ impl Jira {
             issues.extend(page.issues);
             match page.next_page_token.filter(|_| !last) {
                 Some(next) => token = Some(next),
-                None => return Ok(Paged::complete(issues)),
+                None => return Ok(Paged::complete(issues, true)),
             }
         }
         Ok(Paged::cut(issues))
@@ -231,11 +264,11 @@ impl Jira {
         let first: ChangelogPage = self.get(&path, &page_query(0, PER_PAGE)).await?;
         let read = first.start_at + first.values.len() as u64;
         if read >= first.total || first.values.is_empty() {
-            return Ok(Paged::complete(first.values));
+            return Ok(Paged::complete(first.values, true));
         }
         let mut histories: Vec<History> = Vec::new();
         let mut end = first.total;
-        for _ in 0..MAX_CHANGELOG_PAGES {
+        for _ in 0..self.pages(MAX_CHANGELOG_PAGES) {
             let start = end.saturating_sub(PER_PAGE);
             if start == 0
                 && first.start_at == 0
@@ -245,7 +278,7 @@ impl Jira {
                 let mut values = first.values;
                 values.truncate(keep);
                 values.append(&mut histories);
-                return Ok(Paged::complete(values));
+                return Ok(Paged::complete(values, true));
             }
             let page: ChangelogPage = self.get(&path, &page_query(start, end - start)).await?;
             let older = page
@@ -258,7 +291,7 @@ impl Jira {
             values.append(&mut histories);
             histories = values;
             if start == 0 || older || empty {
-                return Ok(Paged::complete(histories));
+                return Ok(Paged::complete(histories, start == 0));
             }
             end = start;
         }
@@ -274,7 +307,7 @@ impl Jira {
         let path = format!("issue/{key}/comment");
         let mut comments = Vec::new();
         let mut start = 0;
-        for _ in 0..MAX_COMMENT_PAGES {
+        for _ in 0..self.pages(MAX_COMMENT_PAGES) {
             let mut query = page_query(start, PER_PAGE);
             query.push(("orderBy", "-created".to_owned()));
             let page: CommentPage = self.get(&path, &query).await?;
@@ -286,8 +319,9 @@ impl Jira {
                 .is_some_and(|t| t < since);
             let read = page.start_at + count;
             comments.extend(page.comments);
-            if older || count == 0 || read >= page.total {
-                return Ok(Paged::complete(comments));
+            let whole = count == 0 || read >= page.total;
+            if older || whole {
+                return Ok(Paged::complete(comments, whole));
             }
             start = read;
         }
@@ -365,7 +399,11 @@ impl Jira {
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
                 .body(body.to_string());
         }
-        self.budget.take().await;
+        if self.background {
+            self.budget.take_spare().await;
+        } else {
+            self.budget.take().await;
+        }
         answer(request, path, body.is_some()).await
     }
 }
@@ -486,6 +524,8 @@ struct Budget {
     per_min: f64,
     capacity: f64,
     state: Mutex<(f64, Instant)>,
+    /// Held by the one import request that waits for its turn.
+    spare: tokio::sync::Mutex<()>,
 }
 
 impl Budget {
@@ -500,14 +540,34 @@ impl Budget {
             per_min,
             capacity,
             state: Mutex::new((capacity, now)),
+            spare: tokio::sync::Mutex::default(),
         }
     }
 
-    fn reserve(&self, now: Instant) -> Duration {
+    /// What there is now, which the caller can take from. Below zero, it is promised already.
+    fn refilled(&self, now: Instant) -> MutexGuard<'_, (f64, Instant)> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let refill = now.saturating_duration_since(state.1).as_secs_f64() * self.per_min / 60.0;
         state.0 = (state.0 + refill).min(self.capacity);
         state.1 = now;
+        state
+    }
+
+    /// Takes one request for an import if that leaves half a burst to everything else, or says
+    /// when it can. It promises itself nothing meanwhile, so nobody waits for an import.
+    fn reserve_spare(&self, now: Instant) -> Result<(), Duration> {
+        let least = (self.capacity / 2.0 + 1.0).min(self.capacity);
+        let mut state = self.refilled(now);
+        if state.0 >= least {
+            state.0 -= 1.0;
+            return Ok(());
+        }
+        let wait = Duration::from_secs_f64((least - state.0) * 60.0 / self.per_min);
+        Err(wait.max(Duration::from_millis(1)))
+    }
+
+    fn reserve(&self, now: Instant) -> Duration {
+        let mut state = self.refilled(now);
         state.0 -= 1.0;
         if state.0 >= 0.0 {
             Duration::ZERO
@@ -519,6 +579,13 @@ impl Budget {
     async fn take(&self) {
         let wait = self.reserve(Instant::now());
         if !wait.is_zero() {
+            tokio::time::sleep(wait).await;
+        }
+    }
+
+    async fn take_spare(&self) {
+        let _turn = self.spare.lock().await;
+        while let Err(wait) = self.reserve_spare(Instant::now()) {
             tokio::time::sleep(wait).await;
         }
     }
@@ -574,5 +641,32 @@ mod tests {
             assert_eq!(budget.reserve(idle), Duration::ZERO);
         }
         assert_eq!(budget.reserve(idle), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn an_import_takes_only_what_the_scans_leave() {
+        let start = Instant::now();
+        let budget = Budget::at(60, start);
+        for _ in 0..5 {
+            assert_eq!(budget.reserve_spare(start), Ok(()));
+        }
+        // Half a burst is left. It waits, and a scan gets that at once.
+        assert_eq!(
+            budget.reserve_spare(start),
+            Err(Duration::from_millis(1000))
+        );
+        for _ in 0..5 {
+            assert_eq!(budget.reserve(start), Duration::ZERO);
+        }
+        assert_eq!(budget.reserve(start), Duration::from_secs(1));
+        // It goes on once that is paid for and half a burst is there again.
+        assert_eq!(budget.reserve_spare(start), Err(Duration::from_secs(7)));
+        let later = start + Duration::from_secs(7);
+        assert_eq!(budget.reserve_spare(later), Ok(()));
+
+        // The smallest budget has room for one request, for whoever comes.
+        let least = Budget::at(1, start);
+        assert_eq!(least.reserve_spare(start), Ok(()));
+        assert!(least.reserve_spare(start).is_err());
     }
 }

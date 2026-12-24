@@ -3,11 +3,72 @@ use super::*;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::BufWriter;
-const WIDTH: usize = 1220;
-const HEIGHT: usize = 850;
+
+mod first_run;
+
+const SIZE: [usize; 2] = [1220, 850];
+/// The smallest that the window gets.
+const SMALL: [usize; 2] = [960, 650];
 const SCALE: usize = 2;
 
-pub fn generate() -> Result<(), Box<dyn std::error::Error>> {
+/// What somebody does on a page before its picture is taken.
+enum Act {
+    Click(&'static str),
+    Write(String),
+    /// To the end of the page.
+    Scroll,
+}
+
+impl Act {
+    /// One takes four frames, so that the page can follow.
+    fn events(&self, frame: usize, shapes: &[(String, Pos2)]) -> Vec<Event> {
+        let middle = pos2(740., 500.);
+        match (self, frame) {
+            (Self::Click(name), 0 | 1) => {
+                let shown = shapes.iter().find(|(text, _)| text == name);
+                let Some((_, pos)) = shown else {
+                    return vec![];
+                };
+                vec![
+                    Event::PointerMoved(*pos),
+                    Event::PointerButton {
+                        pos: *pos,
+                        button: PointerButton::Primary,
+                        pressed: frame == 0,
+                        modifiers: Modifiers::NONE,
+                    },
+                ]
+            }
+            (Self::Click(_), 2) => vec![Event::PointerGone],
+            (Self::Write(text), 0) => vec![Event::Text(text.clone())],
+            (Self::Scroll, 0) => vec![Event::PointerMoved(middle)],
+            (Self::Scroll, 1) => vec![Event::MouseWheel {
+                source: MouseWheelSource::Wheel,
+                unit: MouseWheelUnit::Point,
+                delta: vec2(0., -5000.),
+                phase: TouchPhase::Move,
+                modifiers: Modifiers::NONE,
+            }],
+            _ => vec![],
+        }
+    }
+}
+
+/// The demo after a few seconds of an import.
+fn importing() -> Result<State, Box<dyn std::error::Error>> {
+    use crate::{backend::demo::Demo, history::Lookback};
+    let mut demo = Demo::new()?;
+    let bridges = demo.state().connections.iter();
+    let mut gitlab = bridges.filter(|c| c.source == Source::GitLab);
+    let id = gitlab.next().ok_or("Missing preview bridge")?.id;
+    let at = domain::now();
+    demo.submit(Command::Import(id, Lookback::Days(90)));
+    (0..8).for_each(|second| demo.tick(at + second));
+    Ok(demo.state().clone())
+}
+
+/// Draws every page in both themes, or only those that have `only` in their names.
+pub fn generate(only: &str) -> Result<(), Box<dyn std::error::Error>> {
     use crate::backend::{demo::Demo, start::Phase};
     use bridge::Tab;
     std::fs::create_dir_all("previews")?;
@@ -48,6 +109,10 @@ pub fn generate() -> Result<(), Box<dyn std::error::Error>> {
         .iter()
         .find(|p| matches!(p.change, Change::Action(_)))
         .ok_or("Missing preview reply")?;
+    let mut found = searches()?;
+    let first_run = first_run::states(&found)?;
+    let setups: Vec<_> = first_run.iter().map(|(name, _)| (*name, Home)).collect();
+    found.extend(first_run);
     for dark in [false, true] {
         state.settings.dark = dark;
         let ctx = Context::default();
@@ -55,7 +120,7 @@ pub fn generate() -> Result<(), Box<dyn std::error::Error>> {
         let mut app = Live::new(&ctx);
         app.sync(&state);
         let mut textures = HashMap::new();
-        for (name, screen) in [
+        let pages = [
             ("workstream", Chat(checkout)),
             ("workstream-settings", Workspace(checkout)),
             ("sorting-hat", Chat(0)),
@@ -82,9 +147,17 @@ pub fn generate() -> Result<(), Box<dyn std::error::Error>> {
             ("bridge-jira", Bridge(0)),
             ("bridge-sentry", Bridge(0)),
             ("bridge-splunk", Bridge(0)),
+            ("bridge-period", Bridge(0)),
+            ("bridge-date", Bridge(0)),
+            ("bridge-date-error", Bridge(0)),
             ("mcp-tools", Tools),
             ("models-sessions", Models),
             ("bridge-coverage", connection(Source::GitLab)?),
+            ("history", connection(Source::GitLab)?),
+            ("history-running", connection(Source::GitLab)?),
+            ("history-gap", connection(Source::Jira)?),
+            ("history-older", connection(Source::GitLab)?),
+            ("bridges-importing", Bridges),
             ("bridge-settings", connection(Source::Slack)?),
             ("bridge-projects", connection(Source::GitLab)?),
             ("bridge-actions", connection(Source::GitLab)?),
@@ -105,14 +178,74 @@ pub fn generate() -> Result<(), Box<dyn std::error::Error>> {
             ("edit", Chat(checkout)),
             ("sidebar-wide", Chat(checkout)),
             ("sidebar-min", Chat(checkout)),
+            ("home", Home),
+            ("discover", Discover),
+            ("discover-checking", Discover),
+            ("discover-signed-out", Discover),
+            ("discovering", Drafts(0)),
+            ("review", Drafts(0)),
+            ("review-open", Drafts(0)),
+            ("review-matches", Drafts(0)),
+            ("review-refined", Drafts(0)),
+            ("review-mixed", Drafts(0)),
+            ("review-working", Drafts(0)),
+            ("review-nothing", Drafts(0)),
+            ("review-left-out", Drafts(0)),
+            ("review-lookup", Drafts(0)),
+            ("review-saved", Drafts(0)),
+            ("review-open-proposals", Queue),
+            ("related-field", Events(Some(sdk))),
+            ("related-searching", Chat(sdk)),
+            ("related-lookup", Chat(sdk)),
+            ("related-nothing", Chat(sdk)),
+            ("related-events", Drafts(0)),
+            ("related-card", Chat(0)),
+            ("related-done", Chat(0)),
             ("start-error", Home),
-        ] {
+        ];
+        for (name, screen) in pages.into_iter().chain(setups.iter().copied()) {
+            if !name.contains(only) {
+                continue;
+            }
+            let size = if name.ends_with("-small") {
+                SMALL
+            } else {
+                SIZE
+            };
             app.go(screen);
+            // What the last picture had open stays there.
+            Popup::close_all(&ctx);
             let start = (name == "start-error").then(|| {
                 let why = "This workspace is already open. Close the other window first.";
                 Phase::Failed(why.into())
             });
-            let mut preview = state.clone();
+            let mut preview = match name {
+                "history-running" | "bridges-importing" => importing()?,
+                _ => state.clone(),
+            };
+            preview.settings.dark = dark;
+            if let Some((_, state)) = found.iter().find(|(of, _)| *of == name) {
+                preview = state.clone();
+                preview.settings.dark = dark;
+            }
+            if screen == Drafts(0) {
+                app.go(Drafts(preview.reviews.last().map_or(0, |d| d.id)));
+            }
+            let acts = match name {
+                "bridge-period" => vec![Act::Click("From now on")],
+                "bridge-date" => vec![Act::Click("From now on"), Act::Click("Custom date")],
+                "bridge-date-error" => vec![
+                    Act::Click("From now on"),
+                    Act::Click("Custom date"),
+                    Act::Write("2126-11-01".into()),
+                ],
+                "history-older" => vec![Act::Scroll, Act::Click("Import older events")],
+                "review-left-out" => vec![Act::Click("Slack has nothing from before Dec 9.")],
+                _ if name.starts_with("history") => vec![Act::Scroll],
+                "setup-tools" => ["GitLab", "Slack", "Jira"].map(Act::Click).into(),
+                "setup-connect" => vec![Act::Click("From now on"), Act::Click("Last 30 days")],
+                _ => vec![],
+            };
             app.small = name == "waiting-narrow";
             app.side = match name {
                 "sidebar-wide" => SIDE_MAX,
@@ -174,6 +307,9 @@ pub fn generate() -> Result<(), Box<dyn std::error::Error>> {
                     "bridge-jira" => BridgeEdit::create(Source::Jira),
                     "bridge-sentry" => BridgeEdit::create(Source::Sentry),
                     "bridge-splunk" => BridgeEdit::create(Source::Splunk),
+                    _ if name.starts_with("bridge-period") || name.starts_with("bridge-date") => {
+                        BridgeEdit::create(Source::GitLab)
+                    }
                     _ => BridgeEdit::protocol(),
                 };
             } else if let Bridge(id) = screen {
@@ -257,7 +393,7 @@ pub fn generate() -> Result<(), Box<dyn std::error::Error>> {
                             }
                         }),
                         ..Default::default()
-                    },
+                    }.into(),
                     ..Default::default()
                 };
                 let cause = state.events.iter().find(|e| e.links.contains(&checkout));
@@ -397,7 +533,7 @@ pub fn generate() -> Result<(), Box<dyn std::error::Error>> {
                             }
                         }),
                         ..Default::default()
-                    },
+                    }.into(),
                     ..Default::default()
                 };
                 let (kind, body) = if name == "slack-react" {
@@ -458,10 +594,36 @@ pub fn generate() -> Result<(), Box<dyn std::error::Error>> {
                     },
                 );
             }
-            let last = if name == "relink" { 18 } else { 2 };
-            for round in 0..=last {
+            if name == "discover" {
+                preview.readiness = crate::setup::Readiness::Ready;
+            }
+            if name == "discover-checking" {
+                preview.readiness = crate::setup::Readiness::Checking;
+            }
+            if name == "discover-signed-out" {
+                let why = "Claude Code isn’t signed in. Run `claude` in a terminal and sign in.";
+                preview.readiness = crate::setup::Readiness::Not(why.into());
+            }
+            if name == "related-field" {
+                app.finding = Some(Default::default());
+            }
+            app.shape = Default::default();
+            app.wizard = Default::default();
+            if name.starts_with("related") {
+                app.tray_collapsed.insert(0);
+            }
+            if matches!(name, "review-open" | "review-matches" | "review-refined") {
+                app.shape.show(&preview, name == "review-refined");
+            }
+            let last = match name {
+                "relink" | "review-matches" => 18,
+                _ if !acts.is_empty() => 20,
+                _ => 2,
+            };
+            let mut labels = vec![];
+            for round in 0..=last as usize {
                 let mut input = RawInput {
-                    screen_rect: Some(rect(0., 0., WIDTH as f32, HEIGHT as f32)),
+                    screen_rect: Some(rect(0., 0., size[0] as f32, size[1] as f32)),
                     ..Default::default()
                 };
                 input
@@ -474,6 +636,18 @@ pub fn generate() -> Result<(), Box<dyn std::error::Error>> {
                 } else if round == 0 {
                     input.events.push(Event::PointerGone);
                 }
+                if name == "review-matches" && round == 1 {
+                    input.events = vec![
+                        Event::PointerMoved(pos2(740., 400.)),
+                        Event::MouseWheel {
+                            unit: MouseWheelUnit::Point,
+                            delta: vec2(0., -760.),
+                            phase: TouchPhase::Move,
+                            source: MouseWheelSource::Unknown,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ];
+                }
                 if name == "relink" && (round == 1 || round == 2) {
                     let pos = pos2(1040., 333.);
                     input.events = vec![
@@ -485,6 +659,9 @@ pub fn generate() -> Result<(), Box<dyn std::error::Error>> {
                             modifiers: Modifiers::NONE,
                         },
                     ];
+                }
+                if let Some(act) = round.checked_sub(2).and_then(|n| acts.get(n / 4)) {
+                    input.events = act.events((round - 2) % 4, &labels);
                 }
                 let mut out = ctx.run_ui(input, |ui| match &start {
                     Some(phase) => _ = start::page(ui, phase, dark),
@@ -508,10 +685,18 @@ pub fn generate() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 out.textures_delta.clear();
+                let texts = out.shapes.iter().filter_map(|s| match &s.shape {
+                    Shape::Text(t) => {
+                        Some((t.galley.text().to_owned(), t.pos + t.galley.size() / 2.))
+                    }
+                    _ => None,
+                });
+                labels = texts.collect();
                 if round == last {
                     let primitives = ctx.tessellate(out.shapes, out.pixels_per_point);
                     let theme = if dark { "-dark" } else { "" };
                     paint(
+                        size,
                         &textures,
                         primitives,
                         &format!("previews/{name}{theme}.png"),
@@ -521,6 +706,136 @@ pub fn generate() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     Ok(())
+}
+
+/// The first draft of the demo with a possible match taken in, and an event of another workstream.
+fn matches(demo: &crate::backend::demo::Demo) -> Result<State, Box<dyn std::error::Error>> {
+    let mut s = demo.state().clone();
+    let stream = s.streams.first().map(|w| w.id);
+    let d = s.reviews.last_mut().ok_or("Missing preview review")?;
+    let rows = d.drafts.first_mut().map(|d| &mut d.evidence);
+    for row in rows.into_iter().flatten().rev().take(3) {
+        row.included = true;
+        if row.sure {
+            row.moves = row.event % 2 == 0;
+        }
+        row.links = stream.into_iter().collect();
+    }
+    Ok(s)
+}
+
+/// A search that has ended without a draft, with what the Sorting Hat says about that.
+fn nothing(mut s: State) -> State {
+    if let Some(d) = s.reviews.last_mut() {
+        d.stage = crate::discovery::Stage::Ready;
+        d.drafts.clear();
+        d.talk = vec![crate::discovery::Remark {
+            at: domain::now(),
+            mine: false,
+            text: "I looked in **#payments** and at your merge requests. Do you remember who you talked to, or in which channel?".into(),
+        }];
+        d.missing = [
+            "Slack has nothing from before Dec 9.",
+            "Jira has a gap from Dec 12 to Dec 14 in PAY: The server didn't answer.",
+            "You declined to look up the discussion of acme/web!298 in GitLab.",
+        ]
+        .map(Into::into)
+        .into();
+    }
+    s
+}
+
+/// The demo at each step of a search, by the picture that shows it.
+fn searches() -> Result<Vec<(&'static str, State)>, Box<dyn std::error::Error>> {
+    use crate::{backend::demo::Demo, discovery::Change as Edit};
+    let now = domain::now();
+    let mut found = vec![];
+    let mut keep = |name, state: &State| found.push((name, state.clone()));
+    let mut demo = Demo::new()?;
+    let sources: Vec<_> = demo.state().connections.iter().map(|c| c.id).collect();
+    let from = now - 14 * 86_400;
+    demo.submit(Command::FindWork {
+        sources: sources.clone(),
+        from,
+    });
+    demo.tick(now + 3);
+    keep("discovering", demo.state());
+    demo.tick(now + 10);
+    keep("review", demo.state());
+    keep("review-lookup", &first_run::lookup(demo.state().clone())?);
+    keep("review-open", demo.state());
+    keep("review-open-proposals", demo.state());
+    keep("review-matches", &matches(&demo)?);
+    let last = |demo: &Demo| {
+        let d = demo.state().reviews.last();
+        d.map(|d| (d.id, d.revision)).unwrap_or_default()
+    };
+    let (id, _) = last(&demo);
+    let text = "Always call other people’s merge requests “Review !298 for Jon”.";
+    demo.submit(Command::AskReview {
+        id,
+        text: text.into(),
+    });
+    keep("review-working", demo.state());
+    demo.tick(now + 20);
+    keep("review-refined", demo.state());
+    let d = demo
+        .state()
+        .reviews
+        .last()
+        .ok_or("Missing preview review")?;
+    let rule = d.rules.first().map(|r| Edit::SelectRule {
+        rule: r.id,
+        on: true,
+    });
+    let (id, revision) = last(&demo);
+    demo.submit(Command::EditReview {
+        id,
+        revision,
+        changes: rule.into_iter().collect(),
+    });
+    keep("review-mixed", demo.state());
+    let (id, revision) = last(&demo);
+    demo.submit(Command::ConfirmReview { id, revision });
+    keep("review-saved", demo.state());
+
+    let mut demo = Demo::new()?;
+    demo.submit(Command::FindWork {
+        sources: sources.into_iter().rev().take(1).collect(),
+        from: now - 86_400,
+    });
+    demo.tick(now + 10);
+    keep("review-nothing", &nothing(demo.state().clone()));
+    keep("review-left-out", &nothing(demo.state().clone()));
+
+    let mut demo = Demo::new()?;
+    let streams = &demo.state().streams;
+    let sdk = streams.iter().find(|w| w.name == "SDK release 2.4");
+    let sdk = sdk.map(|w| w.id);
+    demo.submit(Command::FindRelated {
+        stream: sdk,
+        text: "PAY-448 double charges".into(),
+    });
+    demo.tick(now + 2);
+    keep("related-searching", demo.state());
+    keep("related-lookup", &first_run::lookup(demo.state().clone())?);
+    let mut empty = demo.state().clone();
+    empty.tasks.retain(|t| t.review.is_none());
+    keep("related-nothing", &nothing(empty));
+    demo.tick(now + 10);
+    keep("related-events", demo.state());
+
+    let mut demo = Demo::new()?;
+    demo.submit(Command::FindRelated {
+        stream: None,
+        text: "Customers were charged twice, I talked about it with Maya".into(),
+    });
+    demo.tick(now + 10);
+    keep("related-card", demo.state());
+    let (id, revision) = last(&demo);
+    demo.submit(Command::ConfirmReview { id, revision });
+    keep("related-done", demo.state());
+    Ok(found)
 }
 
 fn offline(c: &mut Connection) {
@@ -597,7 +912,8 @@ fn discussion(s: &mut State, stream: Id) -> Id {
                 url: "https://gitlab.example.com/pay/api/-/merge_requests/118".into(),
                 target: json!({"v1":v1}),
                 ..Default::default()
-            },
+            }
+            .into(),
             ..Default::default()
         });
         s.next
@@ -646,12 +962,13 @@ fn discussion(s: &mut State, stream: Id) -> Id {
 }
 
 fn paint(
+    [width, height]: [usize; 2],
     textures: &HashMap<TextureId, ColorImage>,
     shapes: Vec<epaint::ClippedPrimitive>,
     file: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let w = WIDTH * SCALE;
-    let h = HEIGHT * SCALE;
+    let w = width * SCALE;
+    let h = height * SCALE;
     let mut canvas = vec![0_u8; w * h * 3];
     for shape in shapes {
         let epaint::Primitive::Mesh(m) = shape.primitive else {
@@ -662,7 +979,7 @@ fn paint(
             .ok_or("Missing preview texture")?;
         let clip = shape
             .clip_rect
-            .intersect(rect(0., 0., WIDTH as f32, HEIGHT as f32));
+            .intersect(rect(0., 0., width as f32, height as f32));
         for tri in m.indices.as_chunks::<3>().0 {
             let [a, b, c] = [0, 1, 2].map(|j| m.vertices[tri[j] as usize]);
             let u = b.pos - a.pos;

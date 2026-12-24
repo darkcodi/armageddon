@@ -328,6 +328,8 @@ standard_kinds! {
     /// The standard request kinds (SPEC §13.4), each with its params in [`crate::requests`].
     StandardRequestKind for RequestKind {
         Scan = "scan",
+        /// One past window of one scope, for an import. Leaves the normal scans as they are.
+        History = "history",
         Thread = "thread",
         Object = "object",
         ChangeDiff = "change.diff",

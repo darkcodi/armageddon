@@ -12,6 +12,7 @@ impl State {
         name: String,
         previous: Option<(Id, u64)>,
         mut settings: p::SettingsPut,
+        history: crate::history::Lookback,
     ) -> Result<(), String> {
         workspace::text(&name, 128)?;
         if self.demo || root.is_symlink() {
@@ -75,10 +76,15 @@ impl State {
             let _ = bridges::forget(&key);
             return Err("Could not save settings. Check the bridge folder and unlock your credential store.".into());
         }
+        if let Some(c) = self.connections.last_mut() {
+            c.history.wanted = history;
+        }
         if let Some((id, _)) = previous {
             self.invalidate(id);
             self.connections.retain(|c| c.id != id);
         }
+        self.setup.skipped.retain(|s| *s != source);
+        self.follow_setup();
         Ok(())
     }
 }

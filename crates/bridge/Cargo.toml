@@ -79,6 +79,10 @@ name = "sdk_ask"
 required-features = ["sdk"]
 
 [[test]]
+name = "sdk_history"
+required-features = ["sdk"]
+
+[[test]]
 name = "sdk_lock"
 required-features = ["sdk"]
 

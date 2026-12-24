@@ -37,6 +37,9 @@ fn input_schema(tool: McpTool) -> Value {
         McpTool::ProposeGuideline => "name",
         McpTool::ProposePromise => "text",
         McpTool::ProposeGitPush => "branch",
+        McpTool::FindRelatedEvents | McpTool::FindRelated => "text",
+        McpTool::ReviewGet => "draft",
+        McpTool::ReviewEdit => "operations",
         McpTool::ProposeArchiveWorkstream
         | McpTool::ProposeUnlinkEvents
         | McpTool::ProposeRouting

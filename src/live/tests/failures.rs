@@ -201,6 +201,27 @@ fn a_failed_turn_is_told_in_one_place() {
     assert_eq!(told(&mut h, Chat(5)), [BANNER]);
 }
 
+/// Its review says how the search went.
+#[test]
+fn the_turns_of_a_review_have_no_row_in_the_chat_of_the_sorting_hat() {
+    let mut s = state();
+    for (status, review) in [("Failed", Some(4)), ("Running", Some(4)), ("Running", None)] {
+        let turn = start(&mut s, 0, "Hat");
+        let t = s.tasks.iter_mut().find(|t| t.id == turn).unwrap();
+        (t.status, t.review) = (status.into(), review);
+        if review.is_some() {
+            (t.role, t.result) = ("Discover".into(), WHY.into());
+        }
+    }
+    let mut h = Harness::new(s);
+    for screen in [Chat(0), Agents(0)] {
+        let texts = open(&mut h, screen);
+        assert_eq!(texts.count("Discover"), 0, "{texts:?}");
+        assert_eq!(texts.count(WHY), 0, "{texts:?}");
+        assert_eq!(texts.count("Running"), 1, "{texts:?}");
+    }
+}
+
 #[test]
 fn another_error_still_shows_beside_a_failed_turn() {
     let mut s = state();

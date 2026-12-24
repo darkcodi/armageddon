@@ -1,8 +1,10 @@
 use super::*;
 mod builtin;
 mod coverage;
+mod history;
 mod protocol;
-use crate::scans::Window;
+use crate::{history::Lookback, scans::Window, setup::Move};
+pub(super) use history::glance;
 use zeroize::Zeroizing;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -12,6 +14,17 @@ pub(super) enum Tab {
     Settings,
     Actions,
     Requests,
+}
+
+/// The page that a connection form is on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Host {
+    Settings,
+    /// The first steps of a new profile, whose sorting waits for their end. Or the same again from
+    /// Settings.
+    Setup {
+        first: bool,
+    },
 }
 
 #[derive(Default)]
@@ -27,10 +40,17 @@ pub(super) struct BridgeEdit {
     base: Option<armageddon_proto::Revision>,
     values: BTreeMap<String, String>,
     pub(super) secrets: BTreeMap<String, Zeroizing<String>>,
+    /// The bridge has a token already, so the field for it can stay empty.
+    stored: bool,
     copied: bool,
     advanced: bool,
     problem: Option<String>,
     queries: Vec<builtin::Query>,
+    /// How far back to import once it is connected.
+    history: Lookback,
+    /// The same for a bridge that is connected, while the person chooses. `Some(None)` until
+    /// there is a date.
+    older: Option<Option<Lookback>>,
 }
 
 impl BridgeEdit {
@@ -39,6 +59,7 @@ impl BridgeEdit {
             connection: c.clone(),
             scopes: c.scopes.join("\n"),
             interval: c.interval.to_string(),
+            history: c.history.wanted,
             ..Self::default()
         };
         if c.wire.is_none() {
@@ -67,6 +88,12 @@ impl BridgeEdit {
         edit
     }
 
+    /// Typed secrets don't outlive the page.
+    pub(super) fn forget_secrets(&mut self) {
+        zeroize::Zeroize::zeroize(&mut *self.secret);
+        self.secrets.clear();
+    }
+
     fn tabs(&mut self, a: &mut Page) {
         let (p, t) = (a.ui.painter(), a.t);
         let mut left = a.x;
@@ -82,6 +109,7 @@ impl BridgeEdit {
                 self.tab = tab;
                 self.disconnect = false;
                 self.permission = None;
+                self.older = None;
             }
             let selected = self.tab == tab;
             label(
@@ -131,6 +159,7 @@ impl BridgeEdit {
 
 impl Desktop<'_> {
     pub(super) fn bridges(&mut self, a: &mut Page) {
+        let t = a.t;
         a.ui.ctx().request_repaint_after(Duration::from_secs(1));
         a.heading("Bridges", "");
         for source in Source::BUILT_INS {
@@ -199,6 +228,11 @@ impl Desktop<'_> {
                 self.v.bridge = BridgeEdit::protocol();
                 self.v.go(Bridge(0));
             }
+            a.rule();
+            if t.ghost_button(a.ui, a.x, a.y + 14., BTN_MD, "Run setup again", None) {
+                (self.send)(Command::Setup(Move::Open));
+            }
+            a.y += 64.;
         }
     }
 
@@ -207,6 +241,8 @@ impl Desktop<'_> {
         let reconnect = !self.s.demo && c.wire.is_none();
         let (status, color) = if reconnect {
             ("Reconnect", a.t.orange)
+        } else if history::running(c) {
+            ("Importing…", a.t.muted)
         } else {
             connection_status(c, a.t)
         };
@@ -343,9 +379,8 @@ impl Desktop<'_> {
             return;
         }
         let command = if self.v.bridge.connection.builtin().is_some() {
-            self.v
-                .bridge
-                .edit(a, saved, self.v.pending.is_some(), self.s.demo)
+            let busy = self.v.pending.is_some();
+            self.v.bridge.edit(a, saved, busy, self.s.demo)
         } else if let Some(c) = saved {
             self.v.bridge.settings(a, c)
         } else {
@@ -527,7 +562,7 @@ fn description(source: Source) -> &'static str {
     }
 }
 
-fn bridge_detail(c: &Connection) -> String {
+pub(super) fn bridge_detail(c: &Connection) -> String {
     let Some(w) = c.wire.as_ref() else {
         return c.address.clone();
     };
@@ -571,7 +606,7 @@ fn signs_in(c: &Connection) -> bool {
     c.builtin().is_some_and(Source::needs_token)
 }
 
-fn connection_status(c: &Connection, t: &Theme) -> (&'static str, Color32) {
+pub(super) fn connection_status(c: &Connection, t: &Theme) -> (&'static str, Color32) {
     match c.condition(domain::now()) {
         Condition::Paused => ("Paused", t.subtle),
         Condition::Starting => ("Starting…", t.muted),

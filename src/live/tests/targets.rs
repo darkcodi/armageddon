@@ -135,7 +135,7 @@ fn reply_link_goes_to_the_merge_request_not_the_note() {
             url: format!("{url}#note_902"),
             target: serde_json::json!({"v1":{"subject":"gitlab:mr:pay/api!118","subject_title":"!118 Fix login"}}),
             ..Default::default()
-        },
+        }.into(),
         ..Default::default()
     });
     s.proposals.push(Proposal {

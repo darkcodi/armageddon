@@ -1,5 +1,8 @@
 use super::*;
-use crate::event;
+use crate::{
+    discovery::{Discovery, Purpose},
+    event,
+};
 use domain::{Batch, Message, Task};
 
 fn draft<'a>(v: &'a mut Live, s: &State, id: Id) -> &'a mut Composer {
@@ -326,6 +329,7 @@ impl Desktop<'_> {
             Msg(&'a Message),
             Sort(&'a Batch),
             Task(&'a Task),
+            Find(&'a Discovery),
         }
         let mut log = Vec::new();
         let mut delegated = BTreeSet::new();
@@ -334,8 +338,14 @@ impl Desktop<'_> {
         for b in self.s.batches.iter().filter(|_| id == 0) {
             log.push((b.id, Entry::Sort(b)));
         }
+        // A search for related events belongs to one chat. Its turns show in its card.
+        let its = Purpose::Related((id != 0).then_some(id));
+        for d in self.s.reviews.iter().filter(|d| d.purpose == its) {
+            log.push((d.id, Entry::Find(d)));
+        }
         for task in self.s.tasks.iter().filter(|t| {
             t.stream == id
+                && t.review.is_none()
                 && (t.status != "Completed" || !matches!(t.role.as_str(), "Hat" | "Lead" | "Sort"))
         }) {
             if task.status == "Completed" {
@@ -366,6 +376,14 @@ impl Desktop<'_> {
                     "The Sorting Hat",
                     "I group incoming events and suggest where they belong.",
                 );
+                if !self.s.connections.is_empty() {
+                    let name = "Discover my work";
+                    let width = a.action_width(name, None);
+                    let r = rect(mid - width / 2., a.y - 10., width, BTN_LG);
+                    if a.t.button(a.ui, r, name, None, ButtonStyle::Secondary) {
+                        self.discover_work();
+                    }
+                }
             } else {
                 sprite(a.ui.painter(), id as usize, pos2(mid, a.y), 5., a.t.dark);
                 a.y += 66.;
@@ -393,6 +411,7 @@ impl Desktop<'_> {
                 Entry::Msg(m) => self.message(a, m),
                 Entry::Sort(b) => self.batch(a, b),
                 Entry::Task(t) => self.task(a, t),
+                Entry::Find(d) => self.find_card(a, d),
             }
         }
         if waiting {
@@ -786,7 +805,7 @@ impl Desktop<'_> {
             .tasks
             .iter()
             .rev()
-            .filter(|t| t.stream == id)
+            .filter(|t| t.stream == id && t.review.is_none())
             .peekable();
         if tasks.peek().is_none() {
             a.note("No tasks yet.");

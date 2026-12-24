@@ -45,6 +45,7 @@ can use it without a resolver.
 | [`action-payload/change.open.json`](action-payload/change.open.json) | §15.2 | The payload of a `change.open` action |
 | [`action-payload/test.echo.json`](action-payload/test.echo.json) | §15.2 | The payload of a `test.echo` action |
 | [`request-params/scan.json`](request-params/scan.json) | §13.4 | The params of a `scan` request |
+| [`request-params/history.json`](request-params/history.json) | §13.4 | The params of a `history` request |
 | [`request-params/thread.json`](request-params/thread.json) | §13.4 | The params of a `thread` request |
 | [`request-params/object.json`](request-params/object.json) | §13.4 | The params of an `object` request |
 | [`request-params/change.diff.json`](request-params/change.diff.json) | §13.4 | The params of a `change.diff` request |

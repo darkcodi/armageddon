@@ -1,13 +1,17 @@
 #![allow(clippy::too_many_arguments)]
 mod art;
 mod backend;
+mod discovery;
 mod domain;
 mod event;
+mod history;
 mod live;
 mod providers;
+mod related;
 mod runtime;
 mod scans;
 mod schedule;
+mod setup;
 mod splunk;
 mod ui;
 
@@ -109,8 +113,10 @@ fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     ) {
         return backend::claude::helper();
     }
-    if std::env::args().any(|a| a == "--previews") {
-        return live::render::generate().map(|()| std::process::ExitCode::SUCCESS);
+    let mut previews = std::env::args().skip_while(|a| a != "--previews");
+    if previews.next().is_some() {
+        let only = previews.next().unwrap_or_default();
+        return live::render::generate(&only).map(|()| std::process::ExitCode::SUCCESS);
     }
     let demo = std::env::args().any(|a| a == "--demo");
     eframe::run_native(

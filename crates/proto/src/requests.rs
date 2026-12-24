@@ -12,6 +12,7 @@ use crate::error::{ErrorCode, ErrorDetail, ItemError, Problem, from_value};
 use crate::events::Fields;
 use crate::ids::{CommitSha, Link, Ref, RepoPath, RequestId, ScopeId};
 use crate::payloads::TextFormat;
+use crate::scans::Window;
 use crate::serde_util::{allow_null, is_default, or_default};
 use crate::text::{RequestResult, Text};
 use crate::time::Timestamp;
@@ -43,6 +44,7 @@ impl RequestCall {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StandardParams {
     Scan(ScanParams),
+    History(HistoryParams),
     Thread(RefParams),
     Object(RefParams),
     ChangeDiff(RefParams),
@@ -69,6 +71,7 @@ impl StandardParams {
         }
         Ok(match kind {
             StandardRequestKind::Scan => Self::Scan(read(params)?),
+            StandardRequestKind::History => Self::History(read(params)?),
             StandardRequestKind::Thread => Self::Thread(read(params)?),
             StandardRequestKind::Object => Self::Object(read(params)?),
             StandardRequestKind::ChangeDiff => Self::ChangeDiff(read(params)?),
@@ -88,6 +91,13 @@ pub struct ScanParams {
     )]
     #[schemars(transform = allow_null)]
     pub scopes: Vec<ScopeId>,
+}
+
+/// `history`: one past window of one scope, for an import (SPEC §11.5).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct HistoryParams {
+    pub scope: ScopeId,
+    pub window: Window,
 }
 
 /// `thread`, `object` and `change.diff`: the thing asked about.
@@ -246,6 +256,18 @@ mod tests {
                 .unwrap(),
             StandardParams::TestPing
         );
+        let window = json!({"from": "2026-11-14T00:00:00Z", "to": "2026-11-15T00:00:00Z"});
+        let history = call("history", json!({"scope": "mentions", "window": window}))
+            .standard_params()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            history,
+            StandardParams::History(HistoryParams {
+                scope: "mentions".parse().unwrap(),
+                window: from_value(window).unwrap(),
+            })
+        );
         let thread = call("thread", json!({"ref": "slack:msg:C1:1.2"}))
             .standard_params()
             .unwrap()
@@ -287,6 +309,23 @@ mod tests {
             .unwrap()
             .unwrap_err();
         assert_eq!(err.field.as_deref(), Some("params.ref"));
+        let backwards = json!({"from": "2026-11-15T00:00:00Z", "to": "2026-11-14T00:00:00Z"});
+        for (params, field) in [
+            (json!({"scope": "mentions"}), "params.window"),
+            (
+                json!({"scope": "mentions", "window": backwards}),
+                "params.window",
+            ),
+        ] {
+            let err = call("history", params)
+                .standard_params()
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(
+                (err.code, err.field.as_deref()),
+                (ErrorCode::InvalidParams, Some(field))
+            );
+        }
     }
 
     #[test]

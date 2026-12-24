@@ -128,7 +128,7 @@ impl Theme {
             name
         };
         let tip = match glyph {
-            Some(Icon::Back) => "Back to conversation",
+            Some(Icon::Back) => "Back",
             Some(Icon::Attach) => "Reference an event",
             Some(Icon::Plus) => "New workstream",
             Some(Icon::Sidebar) => "Toggle sidebar",

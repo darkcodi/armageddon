@@ -377,6 +377,9 @@ async fn every_endpoint_round_trips_spec_examples() {
                 Reply::Json(200, final_reply(KEY))
             }
             ("POST", "/v1/requests") => Reply::Json(202, json!({ "status": "accepted" })),
+            ("DELETE", path) if path == format!("/v1/requests/{REQUEST_ID}") => {
+                Reply::Text(204, "")
+            }
             _ => Reply::Json(404, error("not_found")),
         },
     )
@@ -419,13 +422,14 @@ async fn every_endpoint_round_trips_spec_examples() {
         client.post_request(&request).await.unwrap(),
         armageddon_proto::RequestReply::Accepted
     ));
+    assert!(client.cancel_request(request.id()).await.unwrap());
 
     // The action and the request went out exactly as built.
     let seen = fake.record.seen();
     assert_eq!(seen[3].body, action.body());
     assert_eq!(seen[5].body, request.body());
     // Every call carried the token and the protocol version (SPEC §4, §5).
-    assert_eq!(seen.len(), 6);
+    assert_eq!(seen.len(), 7);
     for call in &seen {
         assert_eq!(
             call.authorization.as_deref(),
@@ -946,6 +950,34 @@ async fn a_refused_request_is_not_retried() {
         RequestDelivery::Refused(CallError::Status { status: 422, .. })
     ));
     assert_eq!(fake.record.calls().len(), 1);
+}
+
+/// Only §9.8's `404` with the error `not_found` says that there is nothing to cancel. Anything
+/// else is an error, and nothing is sent twice.
+#[tokio::test]
+async fn cancelling_an_unknown_request_is_no_error_and_any_other_answer_is() {
+    let fake = Fake::start(|index, _, _| match index {
+        0 => Reply::Json(404, error("not_found")),
+        1 => Reply::Text(404, "nothing here"),
+        2 => Reply::Json(405, error("not_found")),
+        3 => Reply::Json(500, error("internal")),
+        _ => Reply::Json(200, json!({})),
+    })
+    .await;
+    let client = fake.client();
+    let request = request();
+    assert!(!client.cancel_request(request.id()).await.unwrap());
+    for status in [404, 405, 500, 200] {
+        let error = client.cancel_request(request.id()).await.unwrap_err();
+        assert!(matches!(error, CallError::Status { .. }), "{error:?}");
+        assert_eq!(error.status(), Some(status));
+    }
+    let seen = fake.record.seen();
+    assert_eq!(seen.len(), 5);
+    assert!(
+        seen.iter()
+            .all(|s| s.method == "DELETE" && s.body.is_empty())
+    );
 }
 
 #[tokio::test]

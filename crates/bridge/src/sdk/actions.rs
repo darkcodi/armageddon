@@ -272,7 +272,7 @@ async fn watched<B: Bridge>(
     starts: u32,
     now: Timestamp,
 ) -> Result<Acted, Panicked> {
-    let ctx = Ctx(shared.clone());
+    let ctx = Ctx::new(shared.clone());
     let acting = async {
         if action.kind == StandardActionKind::TestEcho {
             Ok(echo(starts))

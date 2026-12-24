@@ -3,23 +3,30 @@
 //! Every event of an MR bumps its `updated_at`, so the MRs updated at or after the window's
 //! start hold every MR event in the window. A pipeline that finishes does not, so the
 //! pipelines of the person's own MRs are read apart.
+//!
+//! An import asks for windows of weeks, months ago ([`history`]). Whatever changed since then is
+//! in their lists too, so those leave out the MRs that were opened later, and go further.
 
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use armageddon_bridge::sdk::Scanned;
+use armageddon_bridge::sdk::{Past, Scanned};
 use armageddon_proto::{ErrorCode, Timestamp, Window};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
+use tokio::time::timeout_at;
 
 use crate::bridge::{MINE, PROJECT_PREFIX, REVIEWS, Session};
-use crate::client::{self, GitLab, MR_PIPELINES, MrFilter, User};
+use crate::client::{self, GitLab, MrFilter, User};
 use crate::events::{self, Found, MrView, Origin};
 use crate::model::{Discussion, MergeRequest, Pipeline, PipelineSummary, Version};
 
 const MAX_MESSAGE: usize = 200;
 const CONCURRENCY: usize = 8;
+/// Why an import has read only a part. It says no number, so that gaps side by side are one.
+const TOO_MANY: &str = "too many merge requests changed since then to read them in time";
 const CACHE_MAX_ENTRIES: usize = 512;
 const CACHE_TTL: Duration = Duration::from_secs(10 * 60);
 const CACHE_SAFETY_MARGIN: Duration = Duration::from_secs(2);
@@ -225,14 +232,13 @@ impl ScanCache {
     }
 }
 
-/// Only cache objects whose timestamp is at least 2 seconds before `window.to()`, so writes
-/// landing in the same second as the window boundary can never race with a cached snapshot.
-fn cacheable_at(timestamp: &str, window: Window) -> bool {
+/// Only cache objects whose timestamp is at least 2 seconds before `read_at`, so writes landing
+/// in the same second as the read can never race with a cached snapshot.
+fn cacheable_at(timestamp: &str, read_at: Timestamp) -> bool {
     let Some(at) = events::time(timestamp) else {
         return false;
     };
-    window
-        .to()
+    read_at
         .as_jiff()
         .checked_sub(CACHE_SAFETY_MARGIN)
         .is_ok_and(|cutoff| at.as_jiff() <= cutoff)
@@ -249,6 +255,37 @@ pub struct ScanResult {
 impl ScanResult {
     /// The truth about the window (SPEC §11.2).
     pub fn into_scanned(self) -> Scanned {
+        self.report(|error| match error {
+            client::Error::Unauthorized => ErrorCode::Unauthorized,
+            client::Error::RateLimited { .. } => ErrorCode::RateLimited,
+            _ => ErrorCode::UpstreamError,
+        })
+    }
+
+    /// The same for a window of an import, which is asked for again after an outage, and in
+    /// shorter ones after other errors. Neither helps with a project that is out of reach.
+    pub fn into_past(self, scope: &str) -> Past {
+        if let Some(client::Error::Status {
+            status: 403 | 404, ..
+        }) = self.stopped
+            && let Some(project) = scope.strip_prefix(PROJECT_PREFIX)
+        {
+            let why = format!("GitLab doesn't show you {project}. You may have lost access to it.");
+            return Scanned::failed(ErrorCode::NotFound, short(why)).into();
+        }
+        self.report(|error| match error {
+            client::Error::Unauthorized => ErrorCode::Unauthorized,
+            client::Error::RateLimited { .. } => ErrorCode::RateLimited,
+            client::Error::Network(_)
+            | client::Error::Status {
+                status: 502 | 503, ..
+            } => ErrorCode::Unavailable,
+            _ => ErrorCode::UpstreamError,
+        })
+        .into()
+    }
+
+    fn report(self, code: impl Fn(&client::Error) -> ErrorCode) -> Scanned {
         let ScanResult {
             found,
             mut missed,
@@ -257,11 +294,7 @@ impl ScanResult {
         missed.extend(found.problems);
         let events = found.events;
         if let Some(error) = stopped {
-            let code = match error {
-                client::Error::Unauthorized => ErrorCode::Unauthorized,
-                client::Error::RateLimited { .. } => ErrorCode::RateLimited,
-                _ => ErrorCode::UpstreamError,
-            };
+            let code = code(&error);
             let message = short(error.to_string());
             return if events.is_empty() {
                 Scanned::failed(code, message)
@@ -282,6 +315,31 @@ impl ScanResult {
 }
 
 pub async fn scan(session: &Session, scope: &str, window: Window) -> ScanResult {
+    run(session, scope, window, None).await
+}
+
+/// One window of an import, up to weeks long and long ago. It finds what [`scan`] would, on
+/// what is left of the request budget, and gives what it has once `time` is up.
+///
+/// Only a pipeline that was over before its MR was opened isn't in it: whether that MR is in
+/// the list depends on where the window ends.
+pub async fn history(
+    session: &Session,
+    scope: &str,
+    window: Window,
+    now: Timestamp,
+    time: Duration,
+) -> ScanResult {
+    let until = tokio::time::Instant::now() + time;
+    run(session, scope, window, Some((now, until))).await
+}
+
+async fn run(
+    session: &Session,
+    scope: &str,
+    window: Window,
+    past: Option<(Timestamp, tokio::time::Instant)>,
+) -> ScanResult {
     let me = session.me.id;
     let filter = match scope {
         MINE => MrFilter::Author(me),
@@ -297,13 +355,19 @@ pub async fn scan(session: &Session, scope: &str, window: Window) -> ScanResult 
             }
         },
     };
+    let gitlab = match past {
+        Some(_) => session.gitlab.in_background(),
+        None => session.gitlab.clone(),
+    };
     let mut run = Run {
         ctx: Arc::new(ScanCtx {
-            gitlab: session.gitlab.clone(),
+            gitlab,
             me: session.me.clone(),
             cache: session.cache.clone(),
             scope: scope.to_owned(),
             window,
+            read_at: past.map_or(window.to(), |(now, _)| now),
+            until: past.map(|(_, until)| until),
         }),
         sem: Arc::new(Semaphore::new(CONCURRENCY)),
         found: Found::default(),
@@ -323,6 +387,24 @@ struct ScanCtx {
     cache: ScanCache,
     scope: String,
     window: Window,
+    /// Now, or a little before: what GitLab says has been so since.
+    read_at: Timestamp,
+    /// When an import has to be done with the window. `None` for a live scan.
+    until: Option<tokio::time::Instant>,
+}
+
+impl ScanCtx {
+    fn is_past(&self) -> bool {
+        self.until.is_some()
+    }
+
+    /// `None` once the time is up.
+    async fn in_time<T>(&self, work: impl Future<Output = T>) -> Option<T> {
+        match self.until {
+            Some(until) => timeout_at(until, work).await.ok(),
+            None => Some(work.await),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -348,27 +430,34 @@ struct Run {
 
 impl Run {
     async fn merge_requests(&mut self, filter: MrFilter<'_>) -> Result<(), client::Error> {
-        let (changed, open) = if self.ctx.scope == MINE {
-            let (changed_res, open_res) = tokio::join!(
-                self.ctx
-                    .gitlab
-                    .merge_requests(filter, Some(self.ctx.window.from()), false),
-                self.ctx
-                    .gitlab
-                    .merge_requests(MrFilter::Author(self.ctx.me.id), None, true,),
-            );
-            (changed_res?, Some(open_res?))
-        } else {
-            let changed = self
-                .ctx
+        let ctx = self.ctx.clone();
+        let created_before = ctx.is_past().then(|| ctx.window.to());
+        let changed =
+            ctx.gitlab
+                .merge_requests(filter, Some(ctx.window.from()), created_before, false);
+        let lists = async {
+            if ctx.scope != MINE {
+                return (changed.await, None);
+            }
+            let open = ctx
                 .gitlab
-                .merge_requests(filter, Some(self.ctx.window.from()), false)
-                .await?;
-            (changed, None)
+                .merge_requests(filter, None, created_before, true);
+            let (changed, open) = tokio::join!(changed, open);
+            (changed, Some(open))
         };
+        let Some((changed, open)) = ctx.in_time(lists).await else {
+            self.missed.push(TOO_MANY.to_owned());
+            return Ok(());
+        };
+        let (changed, open) = (changed?, open.transpose()?);
         if !changed.complete {
+            let when = if ctx.is_past() {
+                "since then"
+            } else {
+                "in the window"
+            };
             self.missed.push(format!(
-                "more than {} merge requests changed in the window",
+                "more than {} merge requests changed {when}",
                 changed.items.len()
             ));
         }
@@ -388,47 +477,62 @@ impl Run {
         Ok(())
     }
 
-    async fn scan_changed_mrs(&mut self, changed: &[MergeRequest]) -> Result<(), client::Error> {
-        let count = changed.len();
-        if count == 0 {
-            return Ok(());
-        }
-        let mut set: JoinSet<(usize, Result<TaskOutput, client::Error>)> = JoinSet::new();
-        for (idx, mr) in changed.iter().cloned().enumerate() {
-            let ctx = self.ctx.clone();
+    /// Does `work` on every item, a few at a time, and gives what came of each in their order.
+    /// An error that every call would get ends it, and so does the end of an import's time:
+    /// there is `None` for what wasn't done by then.
+    async fn each<T, R, F>(
+        &mut self,
+        items: Vec<T>,
+        work: impl Fn(Arc<ScanCtx>, T) -> F,
+    ) -> (Vec<Option<R>>, Option<client::Error>)
+    where
+        R: Send + 'static,
+        F: Future<Output = Result<R, client::Error>> + Send + 'static,
+    {
+        let mut done: Vec<Option<R>> = items.iter().map(|_| None).collect();
+        // Dropped on the way out, it aborts what still runs.
+        let mut set: JoinSet<Option<(usize, Result<R, client::Error>)>> = JoinSet::new();
+        for (idx, item) in items.into_iter().enumerate() {
             let sem = self.sem.clone();
+            let task = work(self.ctx.clone(), item);
             set.spawn(async move {
-                let Ok(_permit) = sem.acquire_owned().await else {
-                    return (idx, Ok(TaskOutput::default()));
-                };
-                let res = scan_one_mr(&ctx, &mr).await;
-                (idx, res)
+                let _permit = sem.acquire_owned().await.ok()?;
+                Some((idx, task.await))
             });
         }
-        let mut outputs: Vec<Option<TaskOutput>> = (0..count).map(|_| None).collect();
-        let mut fatal: Option<client::Error> = None;
-        while let Some(joined) = set.join_next().await {
+        while let Some(Some(joined)) = self.ctx.in_time(set.join_next()).await {
             match joined {
-                Ok((idx, Ok(out))) => {
-                    if let Some(slot) = outputs.get_mut(idx) {
+                Ok(Some((idx, Ok(out)))) => {
+                    if let Some(slot) = done.get_mut(idx) {
                         *slot = Some(out);
                     }
                 }
-                Ok((_, Err(err))) => {
-                    fatal = Some(err);
-                    set.abort_all();
-                    break;
-                }
-                Err(_) => {}
+                Ok(Some((_, Err(err)))) => return (done, Some(err)),
+                Ok(None) | Err(_) => {}
             }
         }
-        for out in outputs.into_iter().flatten() {
-            out.merge_into(&mut self.found, &mut self.missed);
+        let cut = self.ctx.is_past() && done.iter().any(Option::is_none);
+        if cut && !self.missed.iter().any(|m| m == TOO_MANY) {
+            self.missed.insert(0, TOO_MANY.to_owned());
         }
-        if let Some(err) = fatal {
-            return Err(err);
+        (done, None)
+    }
+
+    async fn scan_changed_mrs(&mut self, changed: &[MergeRequest]) -> Result<(), client::Error> {
+        let work =
+            |ctx: Arc<ScanCtx>, mr: MergeRequest| async move { scan_one_mr(&ctx, &mr).await };
+        let (outputs, fatal) = self.each(changed.to_vec(), work).await;
+        for (mr, out) in changed.iter().zip(outputs) {
+            if let Some(out) = out {
+                out.merge_into(&mut self.found, &mut self.missed);
+            } else if self.ctx.is_past()
+                && let Some(view) = MrView::new(mr, &self.ctx.me, Origin::Scope(&self.ctx.scope))
+            {
+                // The list alone says when it was opened, merged or closed.
+                events::mr_events(&view, self.ctx.window, &mut self.found);
+            }
         }
-        Ok(())
+        fatal.map_or(Ok(()), Err)
     }
 
     /// The pipelines that finished in the window, of the person's open MRs and of their MRs
@@ -439,47 +543,17 @@ impl Run {
         changed: &[MergeRequest],
     ) -> Result<(), client::Error> {
         let mut seen = HashSet::new();
-        let mut mrs: Vec<Arc<MergeRequest>> = Vec::new();
-        for mr in open.iter().chain(changed) {
-            if seen.insert((mr.project_id, mr.iid)) {
-                mrs.push(Arc::new(mr.clone()));
-            }
-        }
-        let mr_count = mrs.len();
-        if mr_count == 0 {
-            return Ok(());
-        }
+        let mrs: Vec<Arc<MergeRequest>> = open
+            .iter()
+            .chain(changed)
+            .filter(|mr| seen.insert((mr.project_id, mr.iid)))
+            .cloned()
+            .map(Arc::new)
+            .collect();
 
         // Phase 1: list pipelines for every open/changed MR concurrently.
-        let mut list_set: JoinSet<(usize, Result<MrPipelinesList, client::Error>)> = JoinSet::new();
-        for (idx, mr) in mrs.iter().cloned().enumerate() {
-            let ctx = self.ctx.clone();
-            let sem = self.sem.clone();
-            list_set.spawn(async move {
-                let Ok(_permit) = sem.acquire_owned().await else {
-                    return (idx, Ok(MrPipelinesList::default()));
-                };
-                let res = list_mr_pipelines(&ctx, mr).await;
-                (idx, res)
-            });
-        }
-        let mut listed: Vec<Option<MrPipelinesList>> = (0..mr_count).map(|_| None).collect();
-        let mut fatal: Option<client::Error> = None;
-        while let Some(joined) = list_set.join_next().await {
-            match joined {
-                Ok((idx, Ok(out))) => {
-                    if let Some(slot) = listed.get_mut(idx) {
-                        *slot = Some(out);
-                    }
-                }
-                Ok((_, Err(err))) => {
-                    fatal = Some(err);
-                    list_set.abort_all();
-                    break;
-                }
-                Err(_) => {}
-            }
-        }
+        let list = |ctx: Arc<ScanCtx>, mr| async move { list_mr_pipelines(&ctx, mr).await };
+        let (listed, fatal) = self.each(mrs, list).await;
         let mut candidates: Vec<(Arc<MergeRequest>, PipelineSummary)> = Vec::new();
         for item in listed.into_iter().flatten() {
             self.missed.extend(item.missed);
@@ -490,46 +564,14 @@ impl Run {
         }
 
         // Phase 2: fetch terminal pipeline details (+ failed jobs) concurrently.
-        let candidate_count = candidates.len();
-        if candidate_count == 0 {
-            return Ok(());
-        }
-        let mut detail_set: JoinSet<(usize, Result<TaskOutput, client::Error>)> = JoinSet::new();
-        for (idx, (mr, summary)) in candidates.into_iter().enumerate() {
-            let ctx = self.ctx.clone();
-            let sem = self.sem.clone();
-            detail_set.spawn(async move {
-                let Ok(_permit) = sem.acquire_owned().await else {
-                    return (idx, Ok(TaskOutput::default()));
-                };
-                let res = scan_one_pipeline(&ctx, &mr, &summary).await;
-                (idx, res)
-            });
-        }
-        let mut outputs: Vec<Option<TaskOutput>> = (0..candidate_count).map(|_| None).collect();
-        let mut fatal: Option<client::Error> = None;
-        while let Some(joined) = detail_set.join_next().await {
-            match joined {
-                Ok((idx, Ok(out))) => {
-                    if let Some(slot) = outputs.get_mut(idx) {
-                        *slot = Some(out);
-                    }
-                }
-                Ok((_, Err(err))) => {
-                    fatal = Some(err);
-                    detail_set.abort_all();
-                    break;
-                }
-                Err(_) => {}
-            }
-        }
+        let read = |ctx: Arc<ScanCtx>, (mr, summary): (Arc<MergeRequest>, PipelineSummary)| async move {
+            scan_one_pipeline(&ctx, &mr, &summary).await
+        };
+        let (outputs, fatal) = self.each(candidates, read).await;
         for out in outputs.into_iter().flatten() {
             out.merge_into(&mut self.found, &mut self.missed);
         }
-        if let Some(err) = fatal {
-            return Err(err);
-        }
-        Ok(())
+        fatal.map_or(Ok(()), Err)
     }
 }
 
@@ -542,7 +584,7 @@ async fn scan_one_mr(ctx: &ScanCtx, mr: &MergeRequest) -> Result<TaskOutput, cli
     };
     events::mr_events(&view, ctx.window, &mut out.found);
     let what = format!("{}!{}", view.path, mr.iid);
-    let cacheable = cacheable_at(&mr.updated_at, ctx.window);
+    let cacheable = cacheable_at(&mr.updated_at, ctx.read_at);
     let key = (mr.project_id, mr.iid, mr.updated_at.clone());
     let cached = if cacheable {
         ctx.cache.get_mr(&key, ctx.window.from())
@@ -698,17 +740,21 @@ async fn list_mr_pipelines(
         Err(e) => return Err(e),
     };
     let from = ctx.window.from();
+    let listed = pipelines.items.len();
     let recent: Vec<PipelineSummary> = pipelines
-        .iter()
+        .items
+        .into_iter()
         .filter(|p| events::time(&p.updated_at).is_some_and(|t| t >= from))
-        .cloned()
         .collect();
-    if pipelines.len() >= MR_PIPELINES && recent.len() == pipelines.len() {
+    if !pipelines.complete && recent.len() == listed {
         out.missed
             .push(format!("{what} has too many new pipelines"));
     }
     for summary in recent {
-        if matches!(summary.status.as_str(), "failed" | "success") {
+        // One that began after the window can't have finished in it.
+        let begun = summary.created_at.as_deref().and_then(events::time);
+        let in_time = begun.is_none_or(|t| t < ctx.window.to());
+        if in_time && matches!(summary.status.as_str(), "failed" | "success") {
             out.candidates.push((mr.clone(), summary));
         }
     }
@@ -725,7 +771,7 @@ async fn scan_one_pipeline(
         return Ok(out);
     };
     let what = format!("{}!{}", view.path, mr.iid);
-    let summary_cacheable = cacheable_at(&summary.updated_at, ctx.window);
+    let summary_cacheable = cacheable_at(&summary.updated_at, ctx.read_at);
     let key = (
         mr.project_id,
         summary.id,
@@ -756,8 +802,9 @@ async fn scan_one_pipeline(
         && pipeline
             .finished_at
             .as_deref()
-            .is_some_and(|f| cacheable_at(f, ctx.window));
-    if !ctx.window.contains(finished) {
+            .is_some_and(|f| cacheable_at(f, ctx.read_at));
+    let early = ctx.is_past() && events::time(&mr.created_at).is_some_and(|t| finished < t);
+    if early || !ctx.window.contains(finished) {
         if pipeline_cacheable && !had_cache {
             let jobs = (pipeline.status == "success").then(Vec::new);
             ctx.cache.put_pipeline(key, pipeline, jobs);

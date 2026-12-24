@@ -15,7 +15,8 @@
 //!
 //! Up to [`Options::max_concurrent_scans`](super::Options::max_concurrent_scans) distinct scopes
 //! may scan at once (default 1), scheduled or asked for (a `scan` request, SPEC §13.4); the same
-//! scope is never scanned concurrently with itself.
+//! scope is never scanned concurrently with itself. The past windows of an import run beside all
+//! of this and touch none of it ([`super::history`]).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{BuildHasher, RandomState};
@@ -53,7 +54,7 @@ const FILE: &str = "scans.json";
 const LOOK_AGAIN: Duration = Duration::from_secs(30);
 
 /// The report of a `scan` that panicked: fixed words, never the panic's own.
-const SCAN_PANICKED: &str = "the bridge failed while scanning";
+pub(super) const SCAN_PANICKED: &str = "the bridge failed while scanning";
 
 /// What the bridge's [`scan`](Bridge::scan) found in one window.
 #[derive(Clone, Debug, PartialEq)]
@@ -78,6 +79,32 @@ impl Scanned {
 
     pub fn failed(code: ErrorCode, message: impl Into<String>) -> Self {
         Self::Failed(ErrorDetail::new(code, message))
+    }
+}
+
+/// What the bridge's [`history`](Bridge::history) found in one past window.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Past {
+    pub scanned: Scanned,
+    /// Where what the source still has begins, if that is inside the window, and why there is
+    /// nothing before it. In a few words for the person.
+    pub since: Option<(Timestamp, String)>,
+}
+
+impl Past {
+    /// Nothing before `at` can be had any more, or ever could.
+    pub fn since(mut self, at: Timestamp, why: impl Into<String>) -> Self {
+        self.since = Some((at, why.into()));
+        self
+    }
+}
+
+impl From<Scanned> for Past {
+    fn from(scanned: Scanned) -> Self {
+        Self {
+            scanned,
+            since: None,
+        }
     }
 }
 
@@ -764,7 +791,7 @@ async fn step<B: Bridge>(
     let limit = left.map_or(timeout, |left| left.min(timeout));
     let name = scope.id.as_str();
     let mut cut = false;
-    let ctx = Ctx(shared.clone());
+    let ctx = Ctx::new(shared.clone());
     let scanned = tokio::select! {
         biased;
         scanned = guarded(bridge.scan(scope, window, &ctx)) => match scanned {
@@ -808,7 +835,7 @@ async fn step<B: Bridge>(
 }
 
 /// `10 min`, or `90 s`.
-fn span(duration: Duration) -> String {
+pub(super) fn span(duration: Duration) -> String {
     let seconds = duration.as_secs();
     if seconds.is_multiple_of(60) {
         format!("{} min", seconds / 60)
@@ -818,7 +845,8 @@ fn span(duration: Duration) -> String {
 }
 
 /// Pushes a scan's events and its report. At the outbox's cap the report goes `failed`,
-/// without the events, and the window comes again.
+/// without the events, and the window comes again. Only a complete one, once it is in the outbox,
+/// moves the point that its scope resumes from.
 async fn report(
     shared: &Arc<Shared>,
     scope: &Scope,
@@ -828,6 +856,56 @@ async fn report(
     request: Option<&RequestId>,
     run: Option<&OpaqueId>,
 ) -> Stepped {
+    let nothing = Stepped {
+        pushed: 0,
+        complete: false,
+        cut: false,
+    };
+    let name = scope.id.as_str();
+    let scan_id = match ScanId::try_from(new_id("s")) {
+        Ok(scan_id) => scan_id,
+        Err(e) => {
+            shared
+                .log
+                .error(format!("scans: {name}'s scan can't be queued: {e}"));
+            return nothing;
+        }
+    };
+    let (events, mut report) =
+        reported(shared, scan_id, scope, window, scanned, started_at, request);
+    report.run_id = run.cloned();
+    let (pushed, complete) = (report.events, report.status == ScanStatus::Complete);
+    match push(shared, events, report).await {
+        Ok(Pushed::Whole) => {
+            if complete {
+                shared.scans.queued(&scope.id, window.to());
+            }
+            Stepped {
+                pushed,
+                complete,
+                cut: false,
+            }
+        }
+        Ok(Pushed::Failed | Pushed::Cancelled) => nothing,
+        Err(e) => {
+            shared
+                .log
+                .error(format!("scans: {name}'s scan can't be queued: {e}"));
+            nothing
+        }
+    }
+}
+
+/// What a scan that ended now found, and its report.
+pub(super) fn reported(
+    shared: &Shared,
+    scan_id: ScanId,
+    scope: &Scope,
+    window: Window,
+    scanned: Scanned,
+    started_at: Timestamp,
+    request: Option<&RequestId>,
+) -> (Vec<Event>, ScanReport) {
     let (status, mut events, error) = match scanned {
         Scanned::Complete(events) => (ScanStatus::Complete, events, None),
         Scanned::Partial(events, error) => (ScanStatus::Partial, events, Some(error)),
@@ -836,66 +914,80 @@ async fn report(
     for event in &mut events {
         event.request_id = request.cloned();
     }
-    let found = u32::try_from(events.len()).unwrap_or(u32::MAX);
-    let finished_at = shared.clock.now();
-    let make = |status, error| {
-        Ok::<_, String>(ScanReport {
-            scan_id: ScanId::try_from(new_id("s")).map_err(|e| e.to_string())?,
-            run_id: run.cloned(),
-            scope: scope.id.clone(),
-            window,
-            status,
-            events: found,
-            started_at,
-            finished_at,
-            error,
-            note: None,
-            request_id: request.cloned(),
-        })
+    let report = ScanReport {
+        scan_id,
+        run_id: None,
+        scope: scope.id.clone(),
+        window,
+        status,
+        events: u32::try_from(events.len()).unwrap_or(u32::MAX),
+        started_at,
+        finished_at: shared.clock.now(),
+        error,
+        note: None,
+        request_id: request.cloned(),
     };
-    let ctx = Ctx(shared.clone());
-    let pushed = match make(status, error) {
-        Ok(report) => ctx.push_scan(events, report).await,
-        Err(e) => Err(PushError::Encode(e)),
-    };
-    match pushed {
-        Ok(()) => Stepped {
-            pushed: found,
-            complete: status == ScanStatus::Complete,
-            cut: false,
-        },
+    (events, report)
+}
+
+/// What became of a scan's events and report.
+pub(super) enum Pushed {
+    /// They are in the outbox, as they were.
+    Whole,
+    /// The outbox had no room for the events: the report is in it alone, as `failed`.
+    Failed,
+    /// Its request was cancelled meanwhile: nothing of it is kept.
+    Cancelled,
+}
+
+/// Puts a scan's events in the outbox, then its report.
+pub(super) async fn push(
+    shared: &Shared,
+    events: Vec<Event>,
+    mut report: ScanReport,
+) -> Result<Pushed, PushError> {
+    match push_once(shared, &events, &report).await {
+        Ok(true) => Ok(Pushed::Whole),
+        Ok(false) => Ok(Pushed::Cancelled),
         Err(PushError::Full) => {
-            let full = ErrorDetail::new(
+            report.status = ScanStatus::Failed;
+            report.error = Some(ErrorDetail::new(
                 ErrorCode::Unavailable,
-                "the bridge's outbox is full: this window is scanned again",
-            );
-            let failed = match make(ScanStatus::Failed, Some(full)) {
-                Ok(report) => ctx.push_scan(Vec::new(), report).await,
-                Err(e) => Err(PushError::Encode(e)),
-            };
-            if let Err(e) = failed {
-                shared.log.error(format!(
-                    "scans: {}'s report can't be queued: {e}",
-                    scope.id.as_str()
-                ));
-            }
-            Stepped {
-                pushed: 0,
-                complete: false,
-                cut: false,
-            }
-        }
-        Err(e) => {
-            shared.log.error(format!(
-                "scans: {}'s scan can't be queued: {e}",
-                scope.id.as_str()
+                "the bridge's outbox is full: this window has to be scanned again",
             ));
-            Stepped {
-                pushed: 0,
-                complete: false,
-                cut: false,
-            }
+            let kept = push_once(shared, &[], &report).await?;
+            Ok(if kept {
+                Pushed::Failed
+            } else {
+                Pushed::Cancelled
+            })
         }
+        Err(e) => Err(e),
+    }
+}
+
+/// Whether they were taken: a request's aren't once it is cancelled.
+async fn push_once(
+    shared: &Shared,
+    events: &[Event],
+    report: &ScanReport,
+) -> Result<bool, PushError> {
+    let items = shared.scan_items(events, report)?;
+    match &report.request_id {
+        Some(request) => shared.push_answer(request, items).await,
+        None => shared.push(items).await.map(|()| true),
+    }
+}
+
+/// The scope `wanted` of `scopes`, if it is one that is scanned, or why it isn't.
+pub(super) fn scanned<'a>(scopes: &'a [Scope], wanted: &ScopeId) -> Result<&'a Scope, String> {
+    match scopes.iter().find(|s| &s.id == wanted) {
+        None => Err(format!("this bridge has no scope {}", wanted.as_str())),
+        Some(scope) if scope.interval_seconds.is_none() => Err(format!(
+            "{} is watched by events alone: it isn't scanned",
+            wanted.as_str()
+        )),
+        Some(scope) => Ok(scope),
     }
 }
 

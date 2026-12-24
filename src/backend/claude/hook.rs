@@ -16,7 +16,7 @@ const READ_TIME: Duration = Duration::from_secs(10);
 
 #[derive(Debug, clap::Args)]
 pub struct Args {
-    /// The agent's kind (`lead` or `subagent`), as the daemon recorded it.
+    /// The agent's kind (`hat`, `discovery`, `lead` or `subagent`), as the daemon recorded it.
     #[arg(long)]
     kind: String,
     /// The subagent's capability (`read_only` or `write_folders`).
@@ -61,6 +61,7 @@ fn read_input() -> Result<Vec<u8>, Unreadable> {
 fn verdict(args: &Args) -> Verdict {
     let kind = match args.kind.as_str() {
         "hat" => AgentKind::Hat,
+        "discovery" => AgentKind::Discovery,
         "lead" => AgentKind::Lead,
         "subagent" => AgentKind::Subagent,
         _ => {

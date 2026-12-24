@@ -58,6 +58,13 @@ pub struct ProjectRef {
     pub key: String,
 }
 
+/// A project, as `GET /project/{key}` gives it.
+#[derive(Clone, Debug, Deserialize)]
+pub struct Project {
+    #[serde(default)]
+    pub archived: bool,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct ParentRef {
     pub key: String,

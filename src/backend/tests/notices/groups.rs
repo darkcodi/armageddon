@@ -195,6 +195,8 @@ fn the_lead_reads_your_answer_and_the_report_with_the_real_tools() {
         })
     };
     let calls = |all: serde_json::Value| format!("calls {all}");
+    // The window shows the setup of a new profile until then.
+    submit(Command::Setup(crate::setup::Move::Skip));
     submit(Command::Create {
         name: "Release".into(),
         first: String::new(),

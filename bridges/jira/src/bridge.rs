@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use armageddon_bridge::sdk::{
-    Acted, Answered, Bridge, CheckOutcome, Configured, Ctx, Describe, Level, Options, Scanned,
-    Settings,
+    Acted, Answered, Bridge, CheckOutcome, Configured, Ctx, Describe, Level, Options, Past,
+    Scanned, Settings,
 };
 use armageddon_proto::actions::ActionRequest;
 use armageddon_proto::check::CheckRequest;
@@ -32,6 +32,12 @@ pub const PROJECT_PREFIX: &str = "project:";
 const RETRY_CONFIGURE: Duration = Duration::from_secs(60);
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(3600);
 const MAX_ACCOUNT_NAME: usize = 100;
+/// How much an import reads at once. A search goes from its window's start until now, so a short
+/// window costs nearly as much as a long one. Two weeks are quick to read all the same, and are
+/// what the person looks at first.
+const HISTORY_STEP: Duration = Duration::from_secs(14 * 24 * 60 * 60);
+/// How long one of these may take: less than the SDK's ten minutes, which would drop it all.
+const HISTORY_TIME: Duration = Duration::from_secs(9 * 60);
 const JIRA_ACTIONS: [&str; 3] = ["ticket.comment", "ticket.transition", "ticket.assign"];
 const JIRA_PRECONDITIONS: [&str; 4] = [
     "exists",
@@ -146,6 +152,28 @@ impl JiraBridge {
         }));
     }
 
+    /// Notes what a scan ran into, for the log and for the bridge's state.
+    fn scanned(&self, scope: &Scope, result: &scan::ScanResult, ctx: &Ctx) {
+        for missed in &result.missed {
+            ctx.log(Level::Warn, format!("scan {}: {missed}", scope.id));
+        }
+        match &result.stopped {
+            Some(client::Error::Unauthorized) => ctx.reconfigure(),
+            Some(client::Error::RateLimited { retry_after }) => {
+                self.limited.store(true, Ordering::SeqCst);
+                let message = "Rate-limited by Jira".to_owned();
+                let until = rate_limit_until(ctx.now(), *retry_after);
+                ctx.set_status(BridgeState::Degraded, Some(message), until);
+            }
+            Some(_) => {}
+            None => {
+                if self.limited.swap(false, Ordering::SeqCst) {
+                    ctx.set_status(BridgeState::Ok, None, None);
+                }
+            }
+        }
+    }
+
     fn not_configured(&self, error: client::Error, ctx: &Ctx) -> Configured {
         match error {
             client::Error::Unauthorized => Configured::needs_settings(
@@ -170,6 +198,7 @@ impl Bridge for JiraBridge {
     fn options(&self) -> Options {
         Options {
             max_concurrent_scans: 3,
+            history_step: HISTORY_STEP,
             ..Options::default()
         }
     }
@@ -310,25 +339,18 @@ impl Bridge for JiraBridge {
             return Scanned::failed(ErrorCode::Unavailable, "the bridge is not configured");
         };
         let result = scan::scan(&session, scope.id.as_str(), window, ctx.now()).await;
-        for missed in &result.missed {
-            ctx.log(Level::Warn, format!("scan {}: {missed}", scope.id));
-        }
-        match &result.stopped {
-            Some(client::Error::Unauthorized) => ctx.reconfigure(),
-            Some(client::Error::RateLimited { retry_after }) => {
-                self.limited.store(true, Ordering::SeqCst);
-                let message = "Rate-limited by Jira".to_owned();
-                let until = rate_limit_until(ctx.now(), *retry_after);
-                ctx.set_status(BridgeState::Degraded, Some(message), until);
-            }
-            Some(_) => {}
-            None => {
-                if self.limited.swap(false, Ordering::SeqCst) {
-                    ctx.set_status(BridgeState::Ok, None, None);
-                }
-            }
-        }
+        self.scanned(scope, &result, ctx);
         result.into_scanned()
+    }
+
+    async fn history(&self, scope: &Scope, window: Window, ctx: &Ctx) -> Past {
+        let Some(session) = self.session() else {
+            return Scanned::failed(ErrorCode::Unavailable, "the bridge is not configured").into();
+        };
+        let id = scope.id.as_str();
+        let result = scan::history(&session, id, window, ctx.now(), HISTORY_TIME).await;
+        self.scanned(scope, &result, ctx);
+        result.into_past()
     }
 
     fn check_payload(&self, action: &ActionRequest) -> Vec<Problem> {

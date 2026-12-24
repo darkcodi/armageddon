@@ -4,7 +4,7 @@ Open **Settings → Bridges**. Armageddon runs each enabled built-in bridge in a
 
 ## Built-in bridges
 
-Choose GitLab, Slack, Jira, Sentry or Splunk. Fill in the provider's settings, choose what to watch and select **Connect and scan**. You can change the connection name during setup under **Advanced settings**.
+The first launch walks you through this, and **Run setup again** at the end of the page brings it back. Choose GitLab, Slack, Jira, Sentry or Splunk. Fill in the provider's settings, choose what to watch and select **Connect and scan**. You can change the connection name during setup under **Advanced settings**.
 
 - **GitLab** watches your merge requests and reviews. Add project paths such as `group/project` for additional activity.
 - **Slack** uses the Slack connector in Claude Code. Choose mentions, direct messages or channel IDs. Advanced settings let you specify the Claude Code executable.
@@ -15,6 +15,19 @@ Choose GitLab, Slack, Jira, Sentry or Splunk. Fill in the provider's settings, c
 Use **Coverage** to inspect scans and gaps. **Settings** edits the connection. Review **Actions** and **Requests** before changing permissions. Saving settings resets permissions and invalidates pending approvals. Pausing stops a managed process and blocks incoming deliveries.
 
 A bridge that cannot sign in, for example without a network, keeps its places, permissions and pending approvals. You can approve a draft that it would send, or that cites one of its items, once it is back. Until then, **Countdown** and **Always allow** leave such drafts for your review. Once it signs in, it catches up on everything since its last complete scan. When an update changes what an action does, its pending approvals are invalidated, and it goes back to **Ask** unless you set it to **Never**.
+
+## Import history
+
+A new connection starts with what happens from now on. Choose a period or a date under **Import history** to bring in older events as well, or select **Import older events** under **Coverage** later. The import runs in the background beside the normal scans, and goes on where it was after a restart. Imported events are searchable, and you can link them or send them to the Sorting Hat. Nothing sorts them automatically, and no Lead is woken. Use [Discover my work](claude-code.md#searches-for-your-work) to turn them into workstreams.
+
+**Coverage** shows how far back the events go and which dates are missing, with the reason. Some of the past can't be had:
+
+- **GitLab and Jira** import from the merge requests and issues that a place has today. Work that has moved to another person or project since isn't among them, and a pipeline that ran again counts as of its last run.
+- **Slack** shows only what your plan keeps.
+- **Sentry** goes back 90 days at most.
+- **Splunk** keeps most triggered alerts for a day. An import brings about 10,000 log events for each search, and **Try again** goes on from there.
+
+A [custom bridge](#custom-bridges) can import if it declares [`history`](../protocol/v1/SPEC.md#115-importing-the-past).
 
 ## Existing connections
 

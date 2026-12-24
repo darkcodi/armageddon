@@ -61,16 +61,26 @@ pub(super) fn detail(data: &Delivery, field: usize) -> Option<&str> {
     }
     v1["fields"][BASIS[field]].as_str()
 }
+// Its place in the workspace sequence. What an import has brought was so long before any of it,
+// however high its number is.
+fn since(e: &Event) -> Id {
+    if e.imported { 0 } else { e.id }
+}
 // What was known of it at `until`, and since when.
 pub(super) fn known(e: &Event, field: usize, until: Id) -> Option<(Id, &str)> {
     let (since, value) = match &e.moved[field] {
-        Some((at, before)) if *at > until => (e.id, Some(before.as_str())),
+        Some((at, before)) if *at > until => (since(e), Some(before.as_str())),
         Some((at, _)) => (*at, detail(&e.data, field)),
-        None => (e.id, detail(&e.data, field)),
+        None => (since(e), detail(&e.data, field)),
     };
     (e.id <= until)
         .then_some(since)
         .zip(value.filter(|v| !v.is_empty()))
+}
+// Which of two imported events tells more of how their item was when it was read. A push only
+// tells the commit of its own time.
+pub(super) fn rank(e: &Event) -> (bool, Time) {
+    (push(e).is_none(), e.data.at)
 }
 // GitLab's number for a push, when this is the event of a commit itself.
 pub(super) fn push(e: &Event) -> Option<u64> {
@@ -84,6 +94,7 @@ pub(super) fn is_news(e: &Event, field: usize) -> bool {
     let to = &v1["fields"]["to_status"];
     let resolved = detail(&e.data, field) == Some("resolved");
     e.moved[field].is_none()
+        && !e.imported
         && match (field, v1["kind"].as_str()) {
             // GitLab has the same kind for a new description.
             (COMMIT, Some("change.updated")) => {
@@ -111,13 +122,13 @@ pub(super) fn newest<'a>(
         .filter(|e| push(e).is_none())
         .chain(last)
         .filter_map(|e| known(e, field, Id::MAX).map(|(since, value)| (since, value, e)))
-        .max_by_key(|(since, ..)| *since)?;
+        .max_by_key(|(since, _, e)| (*since, rank(e)))?;
     let last = last.filter(|e| detail(&e.data, field) == Some(value));
     Some((since, value, last.unwrap_or(event)))
 }
-// The last time that it arrived or was edited.
+// The last time that it arrived or was edited. An import is no arrival.
 pub(super) fn changed(e: &Event) -> Id {
-    e.id.max(e.changed)
+    since(e).max(e.changed)
 }
 
 // A lookup brings an event without the watched place that it was found in, and a log line without
@@ -145,7 +156,7 @@ pub(super) fn keep_place(old: &Delivery, new: &mut Delivery) {
 // Takes over what a bridge says about an event by now. True if that can outdate a draft: there
 // is another commit, or somebody has edited an earlier comment.
 pub(super) fn refresh(event: &mut Event, data: Delivery, next: &mut Id) -> bool {
-    let old = std::mem::replace(&mut event.data, data);
+    let old = std::mem::replace(&mut event.data, data.into());
     let moved = [COMMIT, STATUS].map(|field| {
         let before = detail(&old, field);
         let moved = before != detail(&event.data, field);

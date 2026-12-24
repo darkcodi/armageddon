@@ -14,7 +14,7 @@ mod trouble;
 use super::*;
 use armageddon_bridge::client::BridgeClient;
 use armageddon_proto as p;
-pub(super) use calls::ready;
+pub(super) use calls::{ready, request_id, trouble};
 use error::ApiError;
 use ingest::Push;
 #[cfg(test)]
@@ -120,6 +120,8 @@ pub(super) struct Manager {
     retry: HashMap<Id, Time>,
     reconcile: HashMap<Id, Time>,
     trouble: HashMap<Id, trouble::Trouble>,
+    /// The window of the past that each bridge has been asked for since it said hello.
+    asked: HashMap<Id, p::RequestId>,
     /// Ends the bridges that a crash left. No bridge starts before that.
     leftovers: Option<JoinHandle<()>>,
 }
@@ -155,6 +157,7 @@ impl Manager {
             retry: HashMap::new(),
             reconcile: HashMap::new(),
             trouble: HashMap::new(),
+            asked: HashMap::new(),
         }
     }
     pub(super) fn retire(&mut self, next: &State) {
@@ -164,6 +167,7 @@ impl Manager {
         });
         self.retry
             .retain(|id, _| next.connection(*id).is_some_and(|c| c.enabled));
+        self.asked.retain(|id, _| next.connection(*id).is_some());
     }
     fn start(&mut self, c: &Connection) -> Result<(), String> {
         if self.server.is_none() {
@@ -329,6 +333,9 @@ impl Engine {
             }
             let _ = reply.send(Ok(Value::Null));
             return;
+        }
+        if matches!(push, Push::Hello(_)) {
+            self.protocol.asked.remove(&id);
         }
         let refresh = matches!(push, Push::Hello(_) | Push::Configured(..));
         let restart = matches!(&push,Push::Configured(_,Ok(answer)) if answer.restart_required)

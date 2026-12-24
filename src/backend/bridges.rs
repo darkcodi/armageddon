@@ -83,6 +83,14 @@ fn check(c: &Connection) -> Result<(), String> {
     }
     Ok(())
 }
+/// Where the events are that a connection delivers once more, by their keys.
+pub(super) fn again(events: &[Event], id: Id, found: &[Delivery]) -> HashMap<String, usize> {
+    let keys: HashSet<_> = found.iter().map(|d| d.key.as_str()).collect();
+    let events = events.iter().enumerate();
+    let again = events.filter(|(_, e)| e.connection == id && keys.contains(e.data.key.as_str()));
+    again.map(|(i, e)| (e.data.key.clone(), i)).collect()
+}
+
 impl State {
     // A direct connection has no SDK state. Keep its settings and credential
     // until the user confirms the replacement. Never run it or reuse approvals.
@@ -164,6 +172,7 @@ impl State {
                     c.policies.clone_from(&old.policies);
                     resumed = !old.enabled && c.enabled;
                     c.coverage.clone_from(&old.coverage);
+                    c.history.clone_from(&old.history);
                     c.watches.clone_from(&old.watches);
                 }
                 c.prepare_scans(now(), resumed);
@@ -235,6 +244,18 @@ impl State {
                 self.invalidate(id);
                 self.connections.retain(|c| c.id != id);
             }
+            Command::Import(id, back) => {
+                let demo = self.demo;
+                let mut all = self.connections.iter_mut();
+                let c = all.find(|c| c.id == id && (demo || c.wire.is_some()));
+                let c = c.ok_or("Connection removed")?;
+                c.import(back, now())?;
+            }
+            // The coordinator also tells the bridge, see `Engine::cancel_import`.
+            Command::CancelImport(id) => {
+                let c = self.connections.iter_mut().find(|c| c.id == id);
+                c.ok_or("Connection removed")?.history.cancel();
+            }
             Command::Scan(id) => {
                 let c = self
                     .connections
@@ -288,13 +309,7 @@ impl State {
         if c.wire.is_none() || !scan.coverage.is_empty() {
             c.record_scans(scan.coverage, at);
         }
-        let mut keys: HashMap<_, _> = self
-            .events
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| e.connection == id)
-            .map(|(idx, e)| (e.data.key.clone(), idx))
-            .collect();
+        let mut keys = again(&self.events, id, &scan.deliveries);
         let mut arrivals = vec![];
         let mut added = 0;
         for mut data in scan.deliveries {
@@ -306,8 +321,9 @@ impl State {
                 // An answer to a lookup belongs to the agent that asked. Once a scan finds the
                 // same item, it is sorted like any other.
                 let e = &self.events[idx];
-                let first_scan = e.data.target["requested"] == true
-                    && data.target["requested"] != true
+                let live = data.target["requested"] != true && !c.is_history(&data);
+                let first_scan = live
+                    && (e.imported || e.data.target["requested"] == true)
                     && data.target["own"] != true
                     && data.target["deleted"] != true
                     && e.links.is_empty()
@@ -315,12 +331,17 @@ impl State {
                     && !self
                         .batches
                         .iter()
-                        .any(|b| b.decisions.iter().any(|d| d.event == e.id))
-                    && !c.is_history(&data);
+                        .any(|b| b.decisions.iter().any(|d| d.event == e.id));
                 if first_scan {
                     self.events[idx].pending = true;
                 }
                 let event = &mut self.events[idx];
+                if live && event.imported {
+                    // An import was quicker, but this is new activity all the same.
+                    event.imported = false;
+                    event.received = at;
+                    arrivals.push(idx);
+                }
                 if stale::edited(event, &data) {
                     self.next += 1;
                     if data.target["deleted"] == true {
@@ -347,7 +368,7 @@ impl State {
                 id: self.next,
                 source: c.builtin().unwrap_or(c.source),
                 connection: id,
-                data,
+                data: data.into(),
                 received: at,
                 changed: 0,
                 moved: [None, None],
@@ -356,6 +377,7 @@ impl State {
                 revision: 1,
                 links: vec![],
                 removed_links: vec![],
+                imported: false,
             });
             added += 1;
         }
@@ -402,7 +424,12 @@ impl State {
         })
     }
     pub(super) fn check_dispatch(&self, p: &Proposal) -> Result<(), String> {
-        if !self.stream(p.stream).is_some_and(|s| !s.archived) {
+        // The Sorting Hat has no workstream. It may only look things up.
+        let lookup = matches!(p.change, Change::Read(_)) && p.requester.is_some();
+        if p.stream == 0 && !lookup {
+            return Err(discover::READS_ONLY.into());
+        }
+        if p.stream != 0 && !self.stream(p.stream).is_some_and(|s| !s.archived) {
             return Err("Workstream archived".into());
         }
         if self.unresolved(p) {
@@ -534,6 +561,11 @@ impl State {
     pub(super) fn same_agent(&self, a: Option<Id>, b: Option<Id>) -> bool {
         let task = |id: Option<Id>| self.tasks.iter().find(|t| Some(t.id) == id);
         let sub = |id| task(id).filter(|t| t.role == "Subagent");
+        // Each review has an agent of its own, beside that of the Sorting Hat's chat.
+        let review = |id| task(id).and_then(|t| t.review);
+        if review(a) != review(b) {
+            return false;
+        }
         match (sub(a), sub(b)) {
             (Some(x), Some(y)) => {
                 x.id == y.id
@@ -642,6 +674,9 @@ impl State {
         read: bool,
         force_review: bool,
     ) -> Result<(), String> {
+        if stream == 0 && !(read && action.aim.requester.is_some()) {
+            return Err(discover::READS_ONLY.into());
+        }
         let mut draft = self.outline(stream, &action, read);
         let id = self.carrier(&draft).ok_or("Missing action target")?;
         let c = self.connection(id).ok_or("Connection removed")?;

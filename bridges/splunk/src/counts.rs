@@ -15,7 +15,7 @@ use reqwest::Url;
 use serde_json::{Value, json};
 
 use crate::bridge::Session;
-use crate::client::{self, Search};
+use crate::client::{self, Search, Splunk};
 use crate::events::{self, from_millis, millis};
 use crate::scan::ScanResult;
 use crate::settings::{Breach, Count, Query};
@@ -72,6 +72,7 @@ pub fn count_spl(spl: &str, span: i64) -> String {
 
 pub async fn scan(
     session: &Session,
+    splunk: &Splunk,
     scope: &str,
     query: &Query,
     count: Count,
@@ -100,7 +101,7 @@ pub async fn scan(
         count: buckets.starts().count() + 2,
         fields: &[BUCKET, "count"],
     };
-    let results = match session.splunk.search(&search).await {
+    let results = match splunk.search(&search).await {
         Ok(results) => results,
         Err(e) => {
             result.stopped = Some(e);

@@ -40,7 +40,8 @@ fn workspace() -> (State, Task) {
                 at: DAY + id as Time,
                 target: json!({"object":v1["subject"],"v1":v1}),
                 ..Default::default()
-            },
+            }
+            .into(),
             links: if id == 4 { vec![] } else { vec![1] },
             ..Default::default()
         });
@@ -183,7 +184,8 @@ fn hat_state() -> State {
                 body: format!("Body {id}"),
                 at: DAY + id as Time,
                 ..Default::default()
-            },
+            }
+            .into(),
             ..Default::default()
         });
     }

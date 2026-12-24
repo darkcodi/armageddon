@@ -6,10 +6,10 @@
 //! - pushes through a durable outbox, at least once and in order (§17.1);
 //! - performs actions at most once per key, across restarts too, never after their deadline,
 //!   and `test.echo` itself (§9.4, §9.5, §12);
-//! - answers requests, up to `max_in_flight` at once, and `scan` and `test.ping` itself (§9.6,
-//!   §13);
+//! - answers requests, up to `max_in_flight` at once, and `scan` and `test.ping` itself, and
+//!   stops one that is cancelled (§9.6, §9.8, §13);
 //! - scans each scope on its interval, picking the windows and resuming where the last
-//!   complete one ended (§11, §21.6).
+//!   complete one ended (§11, §21.6), and past windows beside that, for an import (§11.5).
 //!
 //! ```no_run
 //! use armageddon_bridge::sdk::{self, Bridge, Configured, Ctx, Describe, Settings};
@@ -56,6 +56,7 @@ mod faults;
 mod fsutil;
 mod guard;
 mod hello;
+mod history;
 mod journal;
 mod keys;
 mod lock;
@@ -93,7 +94,7 @@ pub use log::{Level, Log};
 pub use outbox::{DEFAULT_CAP, MAX_ITEM_BYTES, PushError};
 pub use points::{CrashPoint, PAUSE_VAR};
 pub use requests::Answered;
-pub use scans::Scanned;
+pub use scans::{Past, Scanned};
 pub use settings::{FileSecrets, SecretStore, Settings};
 
 use auth::TokenCheck;
@@ -427,7 +428,7 @@ impl<B: Bridge> Sdk<B> {
         ];
         Ok(Running {
             base_url,
-            ctx: Ctx(shared),
+            ctx: Ctx::new(shared),
             server: Some(server),
             stop_serving: Some(stop_serving),
             draining,
@@ -471,13 +472,13 @@ impl Running {
     /// Stops serving, and begins no new action, request or scan. Within `drain`, those running
     /// finish and what waits in the outbox is pushed; then it stops. What still runs then is
     /// cut off: an action is `unknown` at the next start, a request runs again, a scan's
-    /// window comes again. Actions and requests not begun, and what the outbox still holds,
+    /// window comes again. A `history` request isn't waited for: it runs again. Actions and requests not begun, and what the outbox still holds,
     /// wait for the next start.
     pub async fn stop(mut self, drain: Duration) {
         if let Some(stop) = self.stop_serving.take() {
             let _ = stop.send(());
         }
-        let shared = &self.ctx.0;
+        let shared = &self.ctx.shared;
         let deadline = tokio::time::Instant::now() + drain;
         shared.stopping.send_replace(true);
         for worker in &mut self.draining {

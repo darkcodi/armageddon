@@ -80,7 +80,10 @@ when events linked to this workstream are unrelated (for example, if the categor
 by mistake), and call `propose_archive_workstream` with a concise summary once everything in the \
 workstream is genuinely complete (all linked threads, tickets, or changes resolved, no open \
 promises, no unresolved proposals, and no active subagents).\n\
-6. **Concise updates.** End each turn with a brief, factual status summary naming what you \
+6. **Earlier history.** When the person asks for earlier work that belongs here, call \
+`find_related_events` with their clue. The result shows up as a card in this chat for them to \
+review, and you get a briefing once they confirm it.\n\
+7. **Concise updates.** End each turn with a brief, factual status summary naming what you \
 checked, proposed, spawned, or are waiting on.";
 
 /// One open promise/commitment on the workstream.

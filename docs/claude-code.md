@@ -25,7 +25,17 @@ New profiles set every built-in tool to **Allow**. Each tool has three settings.
 
 A one-time approval applies only to the waiting call. Stopping a turn or restarting the desktop invalidates that approval request. Direct edits take effect immediately. Git push proposals have a separate review that checks the commit again before dispatch.
 
-Armageddon supplies its own MCP tools for workstream context, event lookup, notes, questions, pins, proposals and delegation. Agents get the permitted requests and actions of every connected bridge, also for items that aren't linked to the workstream. Returned data is treated as untrusted. Approval of a tool call does not approve a resulting external change.
+Armageddon supplies its own MCP tools for workstream context, event lookup, notes, questions, pins, proposals and delegation. Leads and subagents get the permitted requests and actions of every connected bridge, also for items that aren't linked to the workstream. The Sorting Hat gets only the requests. Returned data is treated as untrusted. Approval of a tool call does not approve a resulting external change.
+
+## Searches for your work
+
+**Discover my work** and **Find related events** search the stored events in the app first. If that finds something, a session of the Sorting Hat turns it into drafts, with the Sorting Hat's model and guidelines. Each message that you send about the drafts is another turn of that session. It runs beside sorting, chats and Leads, and none of them waits for the other: up to three such sessions don't count toward the limit for parallel sessions. You can also ask the Sorting Hat or a Lead to find earlier work. The result shows up as a card in that chat.
+
+This session has no built-in tools and no MCP servers. It can read the events that the search covers, change its drafts and ask your bridges to look something up. It can't act on a service, create a workstream, link an event or save a guideline. Only your confirmation does that.
+
+Lookups follow the permissions of each bridge. **Never** withholds them, **Ask** puts a card in **Proposals** and in the review, and **Always allow** runs them. A search, or a message about its drafts, can make up to 30 lookups within 15 minutes and stops asking after about 600 KB of answers. The time that a card waits for you doesn't count. The review lists what it couldn't look at. What a lookup brings is stored and searchable, and leaves the bridge's coverage and dates as they are.
+
+Before an analysis, Armageddon runs `claude auth status --json` to see whether you are signed in. That uses no model, and the app keeps nothing else from the answer. It can't tell whether you have reached a usage limit. If a search fails or a restart interrupts it, its drafts stay and you can try again.
 
 ## Subagents and limits
 

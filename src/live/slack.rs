@@ -631,7 +631,7 @@ mod tests {
                     }
                 }),
                 ..Default::default()
-            },
+            }.into(),
             ..Default::default()
         });
         let q = Proposal {
@@ -681,7 +681,8 @@ mod tests {
                     }
                 }),
                 ..Default::default()
-            },
+            }
+            .into(),
             ..Default::default()
         });
 

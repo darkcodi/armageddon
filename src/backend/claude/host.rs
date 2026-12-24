@@ -19,18 +19,34 @@ pub(in crate::backend) fn proposal_id(id: Id) -> String {
 pub(super) fn bridge(id: Id) -> String {
     format!("connection-{id}")
 }
+/// A service as references of events have it.
+pub(in crate::backend) fn service(source: Source) -> String {
+    source.name().to_ascii_lowercase().replace(' ', "-")
+}
 pub(in crate::backend) fn reference(e: &Event) -> Value {
-    let source = e.source.name().to_ascii_lowercase().replace(' ', "-");
-    json!({"bridge":bridge(e.connection),"id":format!("{source}:event:{}",e.id)})
+    json!({"bridge":bridge(e.connection),"id":format!("{}:event:{}",service(e.source),e.id)})
+}
+/// Whether an agent may read this event: those of its workstream or review, and in the chat of the
+/// Sorting Hat every stored one.
+fn visible(s: &State, t: &Task, e: &Event) -> bool {
+    match t.review {
+        Some(id) => s.discovery(id).is_some_and(|d| d.covers(e)),
+        None => t.stream == 0 || e.links.contains(&t.stream),
+    }
+}
+/// The event with this reference. Its number is in there, so nothing has to be searched for.
+fn referred<'a>(s: &'a State, r: &EventRef) -> Option<&'a Event> {
+    let id = r.id.as_str().rsplit(':').next()?.parse().ok()?;
+    crate::splunk::event(&s.events, id).filter(|e| reference(e) == json!(r))
 }
 fn resolve(s: &State, t: &Task, r: &EventRef) -> Result<Id, String> {
-    let needle = json!(r);
-    s.events
-        .iter()
-        .find(|e| (t.stream == 0 || e.links.contains(&t.stream)) && reference(e) == needle)
+    referred(s, r)
+        .filter(|e| visible(s, t, e))
         .map(|e| e.id)
         .ok_or_else(|| {
-            if t.stream == 0 {
+            if t.review.is_some() {
+                format!("{} isn't among the events that this search looks at.", r.id)
+            } else if t.stream == 0 {
                 format!("{} isn't a stored event. Use an event's reference as events_search shows it.", r.id)
             } else {
                 format!("{} isn't a linked event of this workstream. Use an event's reference as events_search shows it, and the bridge_read tools for other items.", r.id)
@@ -39,17 +55,14 @@ fn resolve(s: &State, t: &Task, r: &EventRef) -> Result<Id, String> {
 }
 /// The event behind a source: as Armageddon names it, or the newest one about an item.
 fn source(s: &State, r: &EventRef) -> Result<Id, String> {
-    let (needle, id) = (json!(r), r.id.as_str());
-    let mut events = s.events.iter().rev();
-    let on = |e: &&Event| bridge(e.connection) == r.bridge.as_str();
-    events
-        .clone()
-        .filter(on)
-        .find(|e| reference(e) == needle)
-        .or_else(|| {
-            events
-                .find(|e| on(e) && (e.data.key == id || e.data.target["object"] == id))
-        })
+    let id = r.id.as_str();
+    let number = r.bridge.as_str().strip_prefix("connection-");
+    let on = number.and_then(|n| n.parse::<Id>().ok());
+    let about = |e: &&Event| {
+        Some(e.connection) == on && (e.data.key == id || e.data.target["object"] == id)
+    };
+    referred(s, r)
+        .or_else(|| s.events.iter().rev().find(about))
         .map(|e| e.id)
         .ok_or_else(|| {
             format!("No stored event matches the source {id}. Use the reference of an event you were given.")
@@ -83,8 +96,10 @@ fn label(e: &Event) -> String {
 fn search(s: &State, t: &Task, a: &EventsSearch) -> Value {
     let q = a.query.to_lowercase();
     let by_id = q.trim().trim_start_matches('#').parse::<Id>().ok();
-    let found = s.events.iter().rev().filter(|e| {
-        (t.stream == 0 || e.links.contains(&t.stream))
+    // An agent names what it knows, "payment retries Alex", and no event has just these words.
+    let words: Vec<_> = q.split_whitespace().collect();
+    let found = s.newest_events().into_iter().filter(|e| {
+        visible(s, t, e)
             && a.bridge
                 .as_ref()
                 .is_none_or(|b| b.as_str() == bridge(e.connection))
@@ -97,7 +112,7 @@ fn search(s: &State, t: &Task, a: &EventsSearch) -> Value {
             && a.kind
                 .as_ref()
                 .is_none_or(|k| k.as_str() == "event" || e.data.target["v1"]["kind"] == k.as_str())
-            && (by_id == Some(e.id) || event::mentions(e, &q))
+            && (by_id == Some(e.id) || event::mentions(e, &words))
     });
     let limit = a.limit.unwrap_or(20) as usize;
     let mut found: Vec<_> = found.take(limit + 1).collect();
@@ -118,6 +133,8 @@ fn refused(reason: String) -> ToolError {
 
 pub(super) struct Host {
     client: Client,
+    /// Whether it may propose actions of bridges.
+    acts: bool,
     pub record: RunRecord,
     sources: Records<Connection>,
     observed: Id,
@@ -148,13 +165,21 @@ impl Host {
             proposes: Proposes::Any,
             workstream: Some(ws(task.stream).parse().map_err(|_| "Invalid workstream")?),
         };
+        let role = spec.role_spec();
+        let acts = role.proposes_actions();
+        let sources = input.sources.iter().filter(|c| {
+            // A review asks only the bridges that the person has chosen for it.
+            let chosen = &input.chosen;
+            chosen.is_empty() || chosen.contains(&c.id)
+        });
         Ok(Self {
             client,
+            acts,
             record,
             sources: input.sources.clone(),
             observed: input.observed,
-            tools: if spec.role_spec().allows_dynamic_tools() {
-                tools::specs(&input.sources)
+            tools: if role.reads_bridges() {
+                tools::specs(sources, acts)
             } else {
                 vec![]
             },
@@ -197,18 +222,39 @@ impl Host {
                 .map_err(refused)
         })
     }
-    /// The same for events, which tell the agent how their items are.
+    /// The workspace as it is now, for what takes a while. The coordinator goes on meanwhile.
+    async fn snapshot(&self) -> ToolResult<(State, Task)> {
+        let (tx, rx) = oneshot::channel();
+        let copy = self.client.call(move |s, t| {
+            let _ = tx.send((s.clone(), t.clone()));
+            Ok(Value::Null)
+        });
+        copy.await.map_err(refused)?;
+        rx.await.map_err(|_| ToolError::Unavailable)
+    }
+    /// The same for events, which tell the agent how their items are. There can be very many to
+    /// look through.
     fn events(
         &self,
         f: impl FnOnce(&State, &Task) -> Result<Value, String> + Send + 'static,
     ) -> BoxFuture<'_, ToolResult<Data>> {
-        self.read(|s, t| {
-            let answer = f(s, t)?;
-            let rows = answer["events"].as_array().into_iter().flatten();
-            let shown = rows.filter_map(|row| s.event(row["id"].as_u64()?));
-            let told: Vec<_> = shown.flat_map(told::says).collect();
-            s.tell(t.id, told);
-            Ok(answer)
+        Box::pin(async move {
+            let (s, t) = self.snapshot().await?;
+            let read = tokio::task::spawn_blocking(move || {
+                let answer = f(&s, &t)?;
+                let rows = answer["events"].as_array().into_iter().flatten();
+                let shown =
+                    rows.filter_map(|row| crate::splunk::event(&s.events, row["id"].as_u64()?));
+                let told: Vec<_> = shown.flat_map(told::says).collect();
+                Ok((answer, told))
+            });
+            let read = read.await.map_err(|_| ToolError::Unavailable)?;
+            let (answer, told) = read.map_err(refused)?;
+            let tell = self.client.call(move |s, t| {
+                s.tell(t.id, told);
+                Ok(answer)
+            });
+            tell.await.map(Data::from).map_err(refused)
         })
     }
     fn write(
@@ -222,7 +268,14 @@ impl Host {
             if let Some(prior) = done.get(&key) {
                 return Ok(prior.clone());
             }
-            let data = self.client.call(f).await.map_err(refused)?;
+            let lookup = words == DoneWords::RequestSent;
+            let data = self.client.call(move |s, t| {
+                if !lookup {
+                    discover::drafts_only(t)?;
+                }
+                f(s, t)
+            });
+            let data = data.await.map_err(refused)?;
             if let Some(why) = data["refused"].as_str() {
                 return Err(refused(why.into()));
             }
@@ -251,6 +304,9 @@ impl Host {
         let accounts = self.sources.clone();
         let observed = self.observed;
         let read = matches!(change, Change::Read(_));
+        if !read && !self.acts {
+            return Box::pin(async { Err(refused(discover::READS_ONLY.into())) });
+        }
         self.write(
             key,
             if read {
@@ -259,24 +315,27 @@ impl Host {
                 DoneWords::ProposalSaved
             },
             move |s, t| {
+                if !read && t.stream == 0 {
+                    return Err(discover::READS_ONLY.into());
+                }
                 let c = s.connections.iter().find(|c| bridge(c.id) == conn);
                 let c = c
                     .ok_or_else(|| format!("There is no bridge {conn}."))?
                     .clone();
-                if let Some(why) = State::withheld(&c, &change) {
-                    return Err(why);
-                }
-                if !protocol::ready(&c) {
-                    return Err(format!(
-                        "{} is offline or signed out. Try again later.",
-                        c.name
-                    ));
+                let away = || {
+                    let why = format!("{} is offline or signed out. Try again later.", c.name);
+                    (!protocol::ready(&c)).then_some(why)
+                };
+                if let Some(why) = State::withheld(&c, &change).or_else(away) {
+                    s.lookup_withheld(t, &c);
+                    return Ok(json!({"refused":why}));
                 }
                 let cited = sources
                     .iter()
                     .filter(|r| args["item"] != r.id.as_str())
                     .map(|r| source(s, r))
                     .collect::<Result<_, _>>()?;
+                let by_event = !args["event"].is_null();
                 let a = s.aim(t, &c, &change, observed, args, cited)?;
                 s.check_permissions(
                     &accounts,
@@ -287,8 +346,9 @@ impl Host {
                 )
                 .map_err(|_| "The person changed the settings of a bridge that this uses while you were at work. Your next turn has the current ones.")?;
                 let row = s.outline(t.stream, &a, read);
-                // An error would drop what the agent is told by this.
-                if let Some(why) = s.refuse(t.id, &row, &a) {
+                // An error would drop what the agent is told by this, and what the review says.
+                let limit = s.lookup_refused(t, &c, &a, &row, by_event);
+                if let Some(why) = limit.or_else(|| s.refuse(t.id, &row, &a)) {
                     return Ok(json!({"refused":why}));
                 }
                 s.repeats(&row, observed)?;
@@ -297,6 +357,7 @@ impl Host {
                 s.suggest_action(t.stream, a, read, !t.recheck.is_empty())?;
                 let p = s.proposals.get_mut(n).ok_or("Tool disabled")?;
                 p.recheck.extend(&t.recheck);
+                s.lookup_made(t, n);
                 let p = &s.proposals[n];
                 s.check_call(p)?;
                 let there = |id| s.event(id).is_some();
@@ -510,6 +571,11 @@ impl ToolHost for Host {
         ProposeGuideline,
         GuidelineProposed,
         |s, t, a| {
+            if t.stream == 0
+                && let Some(why) = s.guideline_from_hat(&a)?
+            {
+                return Ok(json!({"refused": why}));
+            }
             let mut p = Proposal {
                 change: Change::Guideline(0),
                 target: format!("{} · {}", a.scope.as_str(), a.name),
@@ -522,7 +588,7 @@ impl ToolHost for Host {
                 let g = s
                     .guidelines
                     .iter()
-                    .find(|g| format!("gl_{:026}", g.id) == id.as_str())
+                    .find(|g| discover::guideline_id(g.id) == id.as_str())
                     .ok_or("Unknown guideline")?;
                 p.change = Change::Guideline(g.id);
                 p.base = g.revision;
@@ -753,6 +819,52 @@ impl ToolHost for Host {
             }))
         }
     );
+    write_tool!(
+        find_related_events,
+        FindRelatedEvents,
+        SearchStarted,
+        |s, t, a| s.search_from_chat(t, a.text)
+    );
+    fn find_related(&self, _: &RunRef, a: FindRelated) -> BoxFuture<'_, ToolResult<Data>> {
+        Box::pin(async move {
+            let (state, task) = self.snapshot().await?;
+            let id = task.review.ok_or("This agent has no review.");
+            let id = id.map_err(|why| refused(why.into()))?;
+            let look = tokio::task::spawn_blocking(move || discover::find(&state, id, &a.text));
+            let look = look.await.map_err(|_| ToolError::Unavailable)?;
+            let look = look.map_err(refused)?;
+            let keep = self.client.call(move |s, _| s.review_found(id, look));
+            keep.await.map(Data::from).map_err(refused)
+        })
+    }
+    fn review_get(&self, _: &RunRef, a: ReviewGet) -> BoxFuture<'_, ToolResult<Data>> {
+        self.read(move |s, t| {
+            let id = t.review.ok_or("This agent has no review.")?;
+            s.review_data(s.discovery(id).ok_or("This review is gone.")?, a.draft)
+        })
+    }
+    /// The revision tells a repeated call from a new one, so nothing is remembered here: after an
+    /// undo of the person, the same edit again isn't done.
+    fn review_edit(
+        &self,
+        _: &RunRef,
+        _: CallKey,
+        a: ReviewEdit,
+    ) -> BoxFuture<'_, ToolResult<Done>> {
+        Box::pin(async move {
+            let edit = self
+                .client
+                .call(move |s, t| s.review_tool(t.review.ok_or("This agent has no review.")?, a));
+            let data = edit.await.map_err(refused)?;
+            if data["refused"].is_string() {
+                return Err(ToolError::Refused(data.into()));
+            }
+            Ok(Done {
+                words: DoneWords::ReviewEdited,
+                data: data.into(),
+            })
+        })
+    }
 }
 
 #[cfg(test)]

@@ -436,6 +436,8 @@ fn a_lead_that_fails_after_its_drafts_says_why_below_them() {
     }
     let dir = tempfile::tempdir().unwrap();
     let (backend, _) = Backend::open(Context::default(), dir.path()).unwrap();
+    // The window shows the setup of a new profile until then.
+    submit(&backend, Command::Setup(crate::setup::Move::Skip));
     submit(
         &backend,
         Command::Create {

@@ -14,13 +14,23 @@ static KEYS: std::sync::LazyLock<Mutex<HashMap<(String, String), String>>> =
     std::sync::LazyLock::new(Default::default);
 pub(super) enum Entry {
     Private(keyring::Entry),
+    /// For a test whose bridges are processes of their own.
+    File(std::path::PathBuf),
     Mock((String, String)),
+}
+/// Where the bridges of such a test find their secrets. It makes this folder in its temporary home,
+/// which is all that a bridge gets to know of it.
+pub(super) fn shared_keys() -> Option<std::path::PathBuf> {
+    let home = std::path::PathBuf::from(std::env::var_os("HOME")?);
+    Some(home.join("armageddon-test-keys")).filter(|dir| dir.is_dir())
 }
 
 impl Entry {
     pub(super) fn new(service: &str, key: &str) -> keyring::Result<Self> {
         if std::env::var_os("ARMAGEDDON_TEST_PRIVATE_KEYRING").is_some() {
             keyring::Entry::new(service, key).map(Self::Private)
+        } else if let Some(dir) = shared_keys() {
+            Ok(Self::File(dir.join(format!("{service} {key}"))))
         } else {
             Ok(Self::Mock((service.into(), key.into())))
         }
@@ -28,6 +38,7 @@ impl Entry {
     pub(super) fn get_password(&self) -> keyring::Result<String> {
         match self {
             Self::Private(e) => e.get_password(),
+            Self::File(path) => std::fs::read_to_string(path).map_err(|_| keyring::Error::NoEntry),
             Self::Mock(k) => KEYS
                 .lock()
                 .unwrap()
@@ -39,6 +50,10 @@ impl Entry {
     pub(super) fn set_password(&self, v: &str) -> keyring::Result<()> {
         match self {
             Self::Private(e) => e.set_password(v),
+            Self::File(path) => {
+                std::fs::write(path, v).unwrap();
+                Ok(())
+            }
             Self::Mock(k) => {
                 KEYS.lock().unwrap().insert(k.clone(), v.into());
                 Ok(())
@@ -48,6 +63,7 @@ impl Entry {
     pub(super) fn delete_credential(&self) -> keyring::Result<()> {
         match self {
             Self::Private(e) => e.delete_credential(),
+            Self::File(path) => std::fs::remove_file(path).map_err(|_| keyring::Error::NoEntry),
             Self::Mock(k) => KEYS
                 .lock()
                 .unwrap()
@@ -645,6 +661,7 @@ fn slack_connection() -> Command {
         name: "Slack".into(),
         previous: None,
         settings: Box::new(slack_settings()),
+        history: Default::default(),
     }
 }
 
@@ -652,6 +669,8 @@ fn slack_connection() -> Command {
 fn reopen_slack(dir: &std::path::Path, stream: &str) -> Backend {
     let (mut db, old) = Store::open(dir).unwrap();
     let mut s = old.clone();
+    // Somebody who has done the setup.
+    s.setup = Default::default();
     s.recover();
     s.command(Command::Create {
         name: stream.into(),
@@ -664,6 +683,7 @@ fn reopen_slack(dir: &std::path::Path, stream: &str) -> Backend {
         "Slack".into(),
         None,
         slack_settings(),
+        Default::default(),
     )
     .unwrap();
     let c = &mut s.connections[0];
@@ -720,6 +740,37 @@ print(json.dumps(dict(num_turns=0,modelUsage={},result="armageddon-slack: "+json
     isolated_cli(test, &mock, agent)
 }
 
+/// Does what a page asks for as the coordinator does, for tests of the window. Nothing runs, so
+/// what a bridge or the Sorting Hat says is for the test to add.
+pub(crate) fn obey(s: &mut State, c: Command, root: &std::path::Path) {
+    let mut next = s.clone();
+    let done = match c {
+        Command::ConnectBuiltin {
+            source,
+            name,
+            previous,
+            settings,
+            history,
+        } => match next.setup.connection(source) {
+            None => next.connect_builtin(root, source, name, previous, *settings, history),
+            Some(id) => {
+                let mut all = next.connections.iter_mut();
+                let c = all.find(|c| c.id == id).unwrap();
+                let w = c.wire.as_mut().unwrap();
+                (w.settings, w.edited) = (None, true);
+                c.status = "Saving settings…".into();
+                c.revision += 1;
+                Ok(())
+            }
+        },
+        c => next.command(c),
+    };
+    match done {
+        Ok(()) => *s = next,
+        Err(why) => s.notice = why,
+    }
+}
+
 pub(super) fn isolated_cli(test: &str, script: &str, agent: &str) -> bool {
     // Keep changes to PATH and HOME in a new process. No model credentials,
     // MCP configuration or shell startup files from the developer's account.
@@ -738,7 +789,7 @@ pub(super) fn isolated_cli(test: &str, script: &str, agent: &str) -> bool {
         .env("HOME", dir.path())
         .env(MARKER, &ran)
         .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
-        .args(["--exact", test, "--nocapture"])
+        .args(["--exact", test, "--include-ignored", "--nocapture"])
         .status()
         .unwrap();
     assert!(status.success());
@@ -1172,7 +1223,8 @@ fn isolated_secret_service_token_lifecycle() {
                 source: Source::GitLab,
                 name: "GitLab".into(),
                 previous: Some((before.id, 0)),
-                settings
+                settings,
+                history: Default::default()
             })
             .is_ok()
     );
@@ -1736,6 +1788,7 @@ fn direct_connections_are_refused_and_slack_has_only_a_bridge_token() {
             "Slack".into(),
             None,
             slack_settings(),
+            Default::default(),
         )
         .unwrap();
     let c = &state.connections[0];

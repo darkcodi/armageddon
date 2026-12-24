@@ -21,7 +21,8 @@ fn event(id: Id, title: Option<&str>, item: &str, body: &str, more: Value) -> do
             scope: "reviews".into(),
             target: json!({"v1":v1}),
             ..Default::default()
-        },
+        }
+        .into(),
         ..Default::default()
     }
 }
@@ -463,6 +464,9 @@ fn what_an_agent_looked_up_is_listed_by_its_own_time() {
     // In a workstream it counts from when it came.
     s.events.iter_mut().find(|e| e.id == 22).unwrap().links = vec![5];
     assert_eq!(list(&s), [24, 22, 25, 21, 23]);
+    // What an import has brought stays where it was, also there.
+    s.events.iter_mut().find(|e| e.id == 22).unwrap().imported = true;
+    assert_eq!(list(&s), [24, 25, 21, 23, 22]);
 }
 
 /// Events 11, 10 and 9 from the top, of which only 11 is linked, and a second workstream.
@@ -481,7 +485,8 @@ fn bulk() -> Harness {
             data: Delivery {
                 title: format!("Sample {id}"),
                 ..Default::default()
-            },
+            }
+            .into(),
             ..Default::default()
         });
     }

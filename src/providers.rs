@@ -146,6 +146,18 @@ pub fn address(source: Source) -> &'static [&'static str] {
     }
 }
 
+/// Whether a place of a built-in bridge has something else in it with the new settings, though
+/// its name and the service are the same.
+pub fn reads_anew(source: Source, place: &str, saved: &SettingsGet, put: &SettingsPut) -> bool {
+    let old = saved.values.iter().map(|(k, v)| (k.to_string(), v.clone()));
+    let (old, new) = (old.collect(), values(put));
+    match source {
+        Source::Sentry => sentry_bridge::settings::reads_anew(place, &old, &new),
+        Source::Splunk => splunk_bridge::settings::reads_anew(place, &old, &new),
+        _ => false,
+    }
+}
+
 pub fn same_destination(c: &Connection, values: &Map<String, Value>) -> bool {
     let matches = |k: &str, v: &str| values.get(k).and_then(Value::as_str) == Some(v);
     match c.source {

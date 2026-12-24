@@ -11,8 +11,8 @@ use serde_json::{Value, json};
 use crate::error::Problem;
 use crate::ids::{BridgeId, LoopbackUrl, OpaqueId, ProtocolVersion, ScopeId, System};
 use crate::limits::{
-    DEFAULT_MAX_IN_FLIGHT, MAX_HELLO_SCHEMA_BYTES, MAX_KINDS, MAX_LABEL_CHARS, MAX_MESSAGE_CHARS,
-    MAX_PRECONDITIONS, MAX_SCOPES,
+    DEFAULT_HISTORY_SECONDS, DEFAULT_MAX_IN_FLIGHT, MAX_HELLO_SCHEMA_BYTES, MAX_KINDS,
+    MAX_LABEL_CHARS, MAX_MESSAGE_CHARS, MAX_PRECONDITIONS, MAX_SCOPES,
 };
 use crate::serde_util::{allow_null, is_default, or_default};
 use crate::text::{Bounded, cleaned_message, cleaned_version, short_text_problem};
@@ -69,6 +69,21 @@ impl Hello {
             .as_ref()
             .and_then(|l| l.max_in_flight)
             .unwrap_or(DEFAULT_MAX_IN_FLIGHT)
+    }
+
+    /// The longest window one `history` request takes, in seconds (SPEC §11.5). `None` when the
+    /// bridge doesn't declare `history`: it can't import the past.
+    pub fn history_seconds(&self) -> Option<u32> {
+        self.request_kinds
+            .iter()
+            .any(|r| r.kind == StandardRequestKind::History)
+            .then(|| {
+                self.limits
+                    .as_ref()
+                    .and_then(|l| l.history_seconds)
+                    .filter(|seconds| *seconds > 0)
+                    .unwrap_or(DEFAULT_HISTORY_SECONDS)
+            })
     }
 
     /// Each schema the hello carries, with its path: settings, then each action kind's payload,
@@ -522,6 +537,9 @@ pub struct HelloLimits {
     /// How many daemon calls the bridge accepts at once; 4 when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_in_flight: Option<u32>,
+    /// The longest window that one `history` request takes, in seconds; a day when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_seconds: Option<u32>,
 }
 
 /// The daemon's answer to a hello (SPEC §8.1).
@@ -713,6 +731,28 @@ mod tests {
         let parsed: Hello = from_value(hello()).unwrap();
         assert!(parsed.check().is_empty(), "{:?}", parsed.check());
         assert_eq!(parsed.max_in_flight(), 4);
+    }
+
+    #[test]
+    fn history_seconds_are_those_of_a_bridge_that_declares_history() {
+        let read = |kinds: Value, limits: Value| {
+            let mut value = hello();
+            value["request_kinds"] = kinds;
+            value["limits"] = limits;
+            from_value::<Hello>(value).unwrap().history_seconds()
+        };
+        let without = json!([{"kind": "scan"}, {"kind": "test.ping"}]);
+        let with = json!([{"kind": "history"}, {"kind": "test.ping"}]);
+        assert_eq!(read(without, json!({"history_seconds": 60})), None);
+        assert_eq!(
+            read(with.clone(), json!({"history_seconds": 604_800})),
+            Some(604_800)
+        );
+        assert_eq!(
+            read(with.clone(), json!({"max_in_flight": 2})),
+            Some(86_400)
+        );
+        assert_eq!(read(with, Value::Null), Some(86_400));
     }
 
     #[test]

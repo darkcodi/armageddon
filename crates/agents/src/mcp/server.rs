@@ -35,6 +35,8 @@ pub const BAD_ARGUMENTS: &str = "The arguments don't fit this tool. The problem:
 pub const EVENTS_FOUND: &str = "Events that match your search.";
 pub const EVENTS: &str = "The events you asked for.";
 pub const WORKSTREAM: &str = "The workstream.";
+pub const RELATED: &str = "Stored events that may belong together. Nothing was changed.";
+pub const REVIEW: &str = "The review as it is now. Its drafts are only suggestions.";
 
 /// A run's limits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -444,10 +446,13 @@ fn role_dynamic_tools<H: ToolHost + ?Sized>(
     kind: AgentKind,
     capability: SubagentCapability,
 ) -> Vec<DynamicToolSpec> {
-    if !RoleSpec::of(kind, capability).allows_dynamic_tools() {
+    let spec = RoleSpec::of(kind, capability);
+    if !spec.reads_bridges() {
         return Vec::new();
     }
-    host.dynamic_tools()
+    let mut tools = host.dynamic_tools();
+    tools.retain(|tool| spec.serves(&tool.kind));
+    tools
 }
 
 #[derive(Deserialize)]
@@ -696,6 +701,10 @@ async fn dispatch<H: ToolHost + ?Sized>(
             catalogue::MergeWorkstreamProposals,
             merge_workstream_proposals
         ),
+        McpTool::FindRelatedEvents => writing!(catalogue::FindRelatedEvents, find_related_events),
+        McpTool::FindRelated => reading!(catalogue::FindRelated, find_related, RELATED),
+        McpTool::ReviewGet => reading!(catalogue::ReviewGet, review_get, REVIEW),
+        McpTool::ReviewEdit => writing!(catalogue::ReviewEdit, review_edit),
     }
 }
 
@@ -711,6 +720,8 @@ pub fn sentences() -> Vec<&'static str> {
         EVENTS_FOUND,
         EVENTS,
         WORKSTREAM,
+        RELATED,
+        REVIEW,
         DATA_NOTE,
         PERSON_NOTE,
     ];
@@ -738,6 +749,8 @@ pub fn sentences() -> Vec<&'static str> {
             W::RoutingProposed,
             W::WorkstreamProposalUpdated,
             W::WorkstreamProposalsMerged,
+            W::SearchStarted,
+            W::ReviewEdited,
         ]
         .map(W::text),
     );

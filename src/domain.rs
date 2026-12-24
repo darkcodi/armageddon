@@ -109,6 +109,8 @@ pub struct Connection {
     pub credential: String, // opaque keyring reference only
     pub watches: BTreeMap<String, crate::scans::Watch>,
     pub coverage: Vec<Coverage>,
+    /// What it brings from before it was connected.
+    pub history: crate::history::History,
     pub actions: Vec<String>,
     pub reads: Vec<String>,
 }
@@ -246,7 +248,7 @@ pub struct Event {
     pub id: Id,
     pub connection: Id,
     pub source: Source,
-    pub data: Delivery,
+    pub data: Shared<Delivery>,
     pub received: Time,
     /// Workspace sequence of the last provider replacement of this key.
     #[serde(default)]
@@ -265,6 +267,20 @@ pub struct Event {
     /// Manual removals are exclusions for this delivery, not global routing rules.
     #[serde(default)]
     pub removed_links: Vec<Id>,
+    /// Only an import has brought this. It is old, however late it came.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub imported: bool,
+}
+impl Event {
+    /// Its time in lists of the newest: when it came, or when it happened if an import has
+    /// brought it.
+    pub fn arrived(&self) -> Time {
+        if self.imported {
+            self.data.at.min(self.received)
+        } else {
+            self.received
+        }
+    }
 }
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Workspace {
@@ -426,7 +442,7 @@ impl GuidelineScope {
         match role {
             "Lead" => self.lead,
             "Subagent" => self.subagents,
-            "Sort" | "Hat" => self.sorting_hat,
+            "Sort" | "Hat" | "Discover" => self.sorting_hat,
             _ => false,
         }
     }
@@ -658,6 +674,9 @@ pub struct Proposal {
     /// The message that brings the answer to the agent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub answer: Option<Id>,
+    /// When the person decided on this lookup, if they had to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decided: Option<Time>,
     pub change: Change,
     pub target: String,
     pub body: String,
@@ -723,6 +742,9 @@ pub struct Task {
     pub recheck: Vec<Id>,
     pub stream: Id,
     pub role: String,
+    /// The discovery that this turn works on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<Id>,
     #[serde(default)]
     pub session: Option<LeadSession>,
     /// Model reported by the runtime for this turn. Launches use the role's settings.
@@ -859,6 +881,47 @@ impl<'a, T: Clone> IntoIterator for &'a mut Records<T> {
     }
 }
 
+/// A part of a record that all copies of it share until one of them changes it. Every new state
+/// has a copy of each event, and nearly all of an event is what its service says.
+#[derive(Debug, Default)]
+pub struct Shared<T>(std::sync::Arc<T>);
+impl<T> From<T> for Shared<T> {
+    fn from(value: T) -> Self {
+        Self(value.into())
+    }
+}
+impl<T> Clone for Shared<T> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+impl<T: PartialEq> PartialEq for Shared<T> {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0) || self.0 == other.0
+    }
+}
+impl<T> std::ops::Deref for Shared<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+impl<T: Clone> std::ops::DerefMut for Shared<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        std::sync::Arc::make_mut(&mut self.0)
+    }
+}
+impl<T: Serialize> Serialize for Shared<T> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Shared<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        T::deserialize(deserializer).map(Into::into)
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct State {
@@ -897,6 +960,13 @@ pub struct State {
     #[serde(skip)]
     pub log_wakes: Records<crate::splunk::Wake>,
     pub settings: Settings,
+    /// The first steps of a new profile, until they are done.
+    pub setup: crate::setup::Setup,
+    /// Whether Claude Code can be used, for the pages that start an analysis.
+    #[serde(skip)]
+    pub readiness: crate::setup::Readiness,
+    #[serde(skip)]
+    pub reviews: Records<crate::discovery::Discovery>,
     #[serde(skip)]
     pub sort_at: Option<Time>,
     #[serde(skip)]
@@ -910,7 +980,10 @@ pub struct State {
 impl State {
     // Keep first-run permissions separate from serde defaults for saved profiles.
     pub fn new_profile() -> Self {
-        let mut state = Self::default();
+        let mut state = Self {
+            setup: crate::setup::Setup::first(),
+            ..Default::default()
+        };
         for name in ["Read", "Edit", "Write", "Bash", "WebFetch", "WebSearch"] {
             state.settings.tools.insert(name.into(), Policy::Always);
         }
@@ -921,13 +994,31 @@ impl State {
         self.streams.iter().find(|s| s.id == id)
     }
     pub fn event(&self, id: Id) -> Option<&Event> {
-        self.events.iter().find(|e| e.id == id)
+        let at = self.events.binary_search_by_key(&id, |e| e.id).ok()?;
+        self.events.get(at)
+    }
+    /// They are stored by their numbers, so that a bulk command doesn't go through all of them for
+    /// each one.
+    pub fn event_mut(&mut self, id: Id) -> Option<&mut Event> {
+        let at = self.events.binary_search_by_key(&id, |e| e.id).ok()?;
+        self.events.get_mut(at)
+    }
+    /// All events, the newest first. Those of an import are where they belong by their own time.
+    pub fn newest_events(&self) -> Vec<&Event> {
+        let mut events: Vec<_> = self.events.iter().rev().collect();
+        if events.iter().any(|e| e.imported) {
+            events.sort_by_cached_key(|e| std::cmp::Reverse(e.arrived()));
+        }
+        events
     }
     pub fn connection(&self, id: Id) -> Option<&Connection> {
         self.connections.iter().find(|c| c.id == id)
     }
     pub fn proposal(&self, id: Id) -> Option<&Proposal> {
         self.proposals.iter().find(|p| p.id == id)
+    }
+    pub fn discovery(&self, id: Id) -> Option<&crate::discovery::Discovery> {
+        self.reviews.iter().find(|r| r.id == id)
     }
     /// Where a turn stands in its chat. A failed one takes the place of the
     /// message about it, below everything that it did before.
@@ -1075,7 +1166,53 @@ pub enum Command {
         name: String,
         previous: Option<(Id, u64)>,
         settings: Box<armageddon_proto::SettingsPut>,
+        history: crate::history::Lookback,
     },
+    /// Import what is missing of a connection's past since then, or since the date it has.
+    Import(Id, crate::history::Lookback),
+    CancelImport(Id),
+    /// Look for the person's work in these connections (all, if empty) since `from`.
+    FindWork {
+        sources: Vec<Id>,
+        from: Time,
+    },
+    /// Look for what belongs to something they describe, maybe for one workstream.
+    FindRelated {
+        stream: Option<Id>,
+        text: String,
+    },
+    /// Change the drafts of a discovery, as one edit that can be undone.
+    EditReview {
+        id: Id,
+        revision: u64,
+        changes: Vec<crate::discovery::Change>,
+    },
+    UndoReview {
+        id: Id,
+        revision: u64,
+    },
+    /// Ask the Sorting Hat for changes to the drafts.
+    AskReview {
+        id: Id,
+        text: String,
+    },
+    /// Look at the events that arrived since the search began, too.
+    WidenReview {
+        id: Id,
+        revision: u64,
+        from: Time,
+    },
+    RetryReview(Id),
+    StopReview(Id),
+    CloseReview(Id),
+    /// Save what is selected, all of it or nothing.
+    ConfirmReview {
+        id: Id,
+        revision: u64,
+    },
+    Setup(crate::setup::Move),
+    /// Look again whether Claude Code can be used.
+    CheckAgent,
     BridgeSettings(Id, u64, Box<armageddon_proto::SettingsPut>),
     Create {
         name: String,
@@ -1172,8 +1309,15 @@ pub struct AgentInput {
     pub sources: Records<Connection>,
     #[serde(skip)]
     pub observed: Id,
+    /// That of the Sorting Hat's chat, or of the review that it works on.
     #[serde(skip)]
     pub hat_session: Option<LeadSession>,
+    /// What only a turn for a review gets: its drafts, and what a search has found.
+    #[serde(skip)]
+    pub review: serde_json::Value,
+    /// The connections that this review may ask. Empty for all.
+    #[serde(skip)]
+    pub chosen: Vec<Id>,
     /// Linked events that `events` leaves out.
     #[serde(skip)]
     pub older: usize,
@@ -1183,7 +1327,7 @@ pub struct AgentInput {
     #[serde(skip)]
     pub told: Vec<Told>,
     pub files: BTreeMap<String, String>,
-    pub role: String, // "Sort", "Hat", "Lead", or "Subagent"
+    pub role: String, // "Sort", "Hat", "Discover", "Lead", or "Subagent"
     pub label: String,
     pub capability: SubagentCapability,
     pub prompt: String,

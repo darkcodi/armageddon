@@ -1,6 +1,6 @@
 //! The Sentry web API (`/api/0/`), as far as the bridge uses it.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use armageddon_proto::Secret;
@@ -41,6 +41,8 @@ pub struct IssueSearch<'a> {
     pub environments: &'a [String],
     pub per_page: usize,
     pub max_pages: u32,
+    /// No page after the first is asked for after this.
+    pub until: Option<Instant>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -95,6 +97,8 @@ pub struct Sentry {
     api: Url,
     token: Secret,
     budget: Arc<Budget>,
+    /// Its calls wait until the budget has enough left for the others.
+    patient: bool,
 }
 
 impl Sentry {
@@ -115,7 +119,16 @@ impl Sentry {
             api,
             token,
             budget: Arc::new(Budget::new(budget_per_min)),
+            patient: false,
         })
+    }
+
+    /// The same Sentry and the same budget, for work that takes only what the live scans leave.
+    pub fn patient(&self) -> Self {
+        Self {
+            patient: true,
+            ..self.clone()
+        }
     }
 
     pub async fn current_user(&self) -> Result<User, Error> {
@@ -152,7 +165,10 @@ impl Sentry {
         }
         let mut items = Vec::new();
         let mut cursor: Option<String> = None;
-        for _ in 0..search.max_pages.max(1) {
+        for page in 0..search.max_pages.max(1) {
+            if page > 0 && search.until.is_some_and(|until| Instant::now() >= until) {
+                break;
+            }
             let mut paged = query.clone();
             if let Some(cursor) = cursor.take() {
                 paged.push(("cursor", cursor));
@@ -255,7 +271,11 @@ impl Sentry {
                 Error::Network(why)
             }
         };
-        self.budget.take().await;
+        if self.patient {
+            self.budget.take_spare().await;
+        } else {
+            self.budget.take().await;
+        }
         // Past the connect, Sentry may have got the write and done it.
         let response = request.send().await.map_err(|e| {
             let sent = !e.is_connect() && !e.is_builder();
@@ -383,12 +403,17 @@ impl Budget {
         }
     }
 
-    fn reserve(&self, now: Instant) -> Duration {
+    fn refilled(&self, now: Instant) -> MutexGuard<'_, (f64, Instant)> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let elapsed = now.saturating_duration_since(state.1);
         let refill = elapsed.as_secs_f64() * self.per_min / 60.0;
         state.0 = (state.0 + refill).min(self.capacity);
         state.1 = now;
+        state
+    }
+
+    fn reserve(&self, now: Instant) -> Duration {
+        let mut state = self.refilled(now);
         state.0 -= 1.0;
         if state.0 >= 0.0 {
             Duration::ZERO
@@ -400,6 +425,25 @@ impl Budget {
     async fn take(&self) {
         let wait = self.reserve(Instant::now());
         if !wait.is_zero() {
+            tokio::time::sleep(wait).await;
+        }
+    }
+
+    /// A slot, if half a burst stays for others after it. Else how long that takes, if nobody
+    /// else comes.
+    fn reserve_spare(&self, now: Instant) -> Result<(), Duration> {
+        let mut state = self.refilled(now);
+        let enough = (self.capacity / 2.0 + 1.0).min(self.capacity);
+        if state.0 >= enough {
+            state.0 -= 1.0;
+            return Ok(());
+        }
+        let wait = (enough - state.0) * 60.0 / self.per_min;
+        Err(Duration::from_secs_f64(wait).max(Duration::from_millis(1)))
+    }
+
+    async fn take_spare(&self) {
+        while let Err(wait) = self.reserve_spare(Instant::now()) {
             tokio::time::sleep(wait).await;
         }
     }
@@ -502,6 +546,31 @@ mod tests {
             );
         }
         assert_eq!(budget.reserve(after_idle).as_millis(), 250);
+    }
+
+    #[test]
+    fn patient_work_leaves_half_a_burst_for_the_live_scans() {
+        let start = Instant::now();
+        // 4 a second, in bursts of 40.
+        let budget = Budget::new_at(240, start);
+        let spare = (0..100).take_while(|_| budget.reserve_spare(start).is_ok());
+        assert_eq!(spare.count(), 20);
+        let wait = budget.reserve_spare(start).unwrap_err();
+        assert_eq!(wait.as_millis(), 250);
+        // A live scan has the rest at once, and patient work waits until it is there again.
+        for i in 0..20 {
+            assert_eq!(budget.reserve(start), Duration::ZERO, "live {i}");
+        }
+        let later = start + Duration::from_secs(5);
+        assert_eq!(budget.reserve_spare(later).unwrap_err().as_millis(), 250);
+        assert_eq!(
+            budget.reserve_spare(later + Duration::from_millis(250)),
+            Ok(())
+        );
+        // The smallest budget has no half to leave.
+        let slow = Budget::new_at(1, start);
+        assert_eq!(slow.reserve_spare(start), Ok(()));
+        assert_eq!(slow.reserve_spare(start).unwrap_err().as_secs(), 60);
     }
 
     #[tokio::test]

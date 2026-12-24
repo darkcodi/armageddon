@@ -11,8 +11,8 @@ use armageddon_proto::limits::{MAX_MESSAGE_CHARS, MAX_SCOPES};
 use armageddon_proto::text::Bounded;
 use armageddon_proto::vocab::StandardRequestKind;
 use armageddon_proto::{
-    BridgeState, Event, EventKind, Hello, LoopbackUrl, ProtocolVersion, RequestKind, ScanReport,
-    StatusPush, System,
+    BridgeState, Event, EventKind, Hello, LoopbackUrl, ProtocolVersion, RequestId, RequestKind,
+    ScanReport, StatusPush, System,
 };
 use serde_json::Value;
 use tokio::sync::{Notify, watch};
@@ -27,6 +27,10 @@ use super::points::Points;
 use super::requests::RequestStore;
 use super::scans::Scans;
 use super::settings::SettingsStore;
+
+/// The request kinds that the SDK answers for a bridge that scans.
+const SCANNING: [StandardRequestKind; 2] =
+    [StandardRequestKind::Scan, StandardRequestKind::History];
 
 /// What the announcer has been asked to do: configure again (then hello), or hello alone.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -53,6 +57,7 @@ pub(crate) struct Described {
     pub(crate) scan_step: std::time::Duration,
     pub(crate) scan_timeout: std::time::Duration,
     pub(crate) max_concurrent_scans: usize,
+    pub(crate) history_step: std::time::Duration,
 }
 
 /// The bridge's own state, as health, hello and status show it.
@@ -370,10 +375,10 @@ impl Shared {
         scopes
     }
 
-    /// Whether hello declares `kind`: one the bridge described, `test.ping`, or `scan` once a
-    /// scope has an interval.
+    /// Whether hello declares `kind`: one the bridge described, `test.ping`, or `scan` and
+    /// `history` once a scope has an interval.
     pub(crate) fn declares_request(&self, kind: &RequestKind) -> bool {
-        if *kind == StandardRequestKind::Scan {
+        if SCANNING.iter().any(|scanning| kind == scanning) {
             return !self.scanned_scopes().is_empty();
         }
         self.described.request_kinds.iter().any(|d| &d.kind == kind)
@@ -397,26 +402,24 @@ impl Shared {
             (own.configured.clone(), Self::own_status(&own))
         };
         let configured = configured.unwrap_or_else(Configured::ok);
-        // `scan` is the SDK's: declared when the bridge scans, whatever the bridge described,
-        // and first, as SPEC §8.1's example has it.
+        // `scan` and `history` are the SDK's: declared when the bridge scans, whatever the
+        // bridge described, and first, as SPEC §8.1's example has it.
         let mut request_kinds = self.described.request_kinds.clone();
-        request_kinds.retain(|d| d.kind != StandardRequestKind::Scan);
-        if configured
+        request_kinds.retain(|d| !SCANNING.iter().any(|kind| d.kind == *kind));
+        let scans = configured
             .scopes
             .iter()
-            .any(|s| s.interval_seconds.is_some())
-        {
-            request_kinds.insert(
-                0,
-                RequestKindDecl {
-                    kind: StandardRequestKind::Scan.into(),
-                    label: None,
-                    description: None,
-                    sensitive: false,
-                    params_schema: None,
-                    result_schema: None,
-                },
-            );
+            .any(|s| s.interval_seconds.is_some());
+        if scans {
+            let declared = SCANNING.map(|kind| RequestKindDecl {
+                kind: kind.into(),
+                label: None,
+                description: None,
+                sensitive: false,
+                params_schema: None,
+                result_schema: None,
+            });
+            request_kinds.splice(0..0, declared);
         }
         let mut scopes = Bounded::new();
         for scope in configured.scopes {
@@ -444,6 +447,8 @@ impl Shared {
             settings_schema: d.settings_schema.clone(),
             limits: Some(HelloLimits {
                 max_in_flight: Some(d.max_in_flight),
+                history_seconds: scans
+                    .then(|| u32::try_from(d.history_step.as_secs()).unwrap_or(u32::MAX)),
             }),
         };
         let problems = hello.check();
@@ -457,15 +462,59 @@ impl Shared {
     /// Puts `items` in the outbox, durably, and wakes the pusher.
     pub(crate) async fn push(&self, items: Vec<NewItem>) -> Result<(), PushError> {
         let outbox = self.outbox.clone();
-        let pushed = tokio::task::spawn_blocking(move || outbox.push(items))
+        self.pushed(move || outbox.push(items)).await
+    }
+
+    /// [`push`](Self::push) for what the request `id` brought. `false`, with nothing kept, when
+    /// it was cancelled meanwhile.
+    pub(crate) async fn push_answer(
+        &self,
+        id: &RequestId,
+        items: Vec<NewItem>,
+    ) -> Result<bool, PushError> {
+        let (requests, id) = (self.requests.clone(), id.clone());
+        self.pushed(move || requests.push(&id, items)).await
+    }
+
+    async fn pushed<T: Send + 'static>(
+        &self,
+        push: impl FnOnce() -> Result<T, PushError> + Send + 'static,
+    ) -> Result<T, PushError> {
+        let pushed = tokio::task::spawn_blocking(push)
             .await
             .map_err(|e| PushError::Io(std::io::Error::other(e)))?;
         match &pushed {
-            Ok(()) => self.wake.notify_one(),
+            Ok(_) => self.wake.notify_one(),
             Err(PushError::Full) => self.set_outbox_full(true),
             Err(_) => {}
         }
         pushed
+    }
+
+    /// A scan's events, then its report, as one push carries them.
+    pub(crate) fn scan_items(
+        &self,
+        events: &[Event],
+        report: &ScanReport,
+    ) -> Result<Vec<NewItem>, PushError> {
+        if let Some(problem) = report.check().first() {
+            return Err(PushError::Encode(format!(
+                "{}: {}",
+                problem.path, problem.message
+            )));
+        }
+        let mut items = Self::event_items(events, Some(report))?;
+        let report_item = NewItem {
+            kind: Kind::Scan,
+            scan: Some(report.scan_id.clone()),
+            body: serde_json::to_vec(report).map_err(|e| PushError::Encode(e.to_string()))?,
+        };
+        if self.described.faults.report_before_events {
+            items.insert(0, report_item);
+        } else {
+            items.push(report_item);
+        }
+        Ok(items)
     }
 
     pub(crate) fn event_items(

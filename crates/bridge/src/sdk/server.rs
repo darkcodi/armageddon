@@ -10,8 +10,9 @@ use armageddon_proto::check::CheckRequest;
 use armageddon_proto::error::from_slice;
 use armageddon_proto::limits::MAX_CALL_BODY_BYTES;
 use armageddon_proto::requests::{RequestCall, RequestReply};
+use armageddon_proto::vocab::StandardRequestKind;
 use armageddon_proto::{
-    ErrorBody, ErrorCode, ErrorDetail, Health, Problem, SettingsPut, SettingsPutReply,
+    ErrorBody, ErrorCode, ErrorDetail, Health, Problem, RequestId, SettingsPut, SettingsPutReply,
 };
 use axum::Router;
 use axum::body::Bytes;
@@ -21,7 +22,7 @@ use axum::http::StatusCode;
 use axum::http::header::AUTHORIZATION;
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use serde::Serialize;
 
 use super::actions;
@@ -93,6 +94,7 @@ pub(crate) fn router(shared: Arc<Shared>, hooks: Arc<dyn Hooks>, token: TokenChe
         .route("/v1/actions", post(action_post))
         .route("/v1/actions/{key}", get(action_get))
         .route("/v1/requests", post(request_post))
+        .route("/v1/requests/{request_id}", delete(request_delete))
         .route("/v1/check", post(check_post))
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
@@ -471,6 +473,11 @@ async fn request_post(
     };
     let store = app.shared.requests.clone();
     let most = app.shared.described.max_in_flight;
+    let busy = if call.kind == StandardRequestKind::History {
+        "a past window is being scanned: ask again once it is done".to_owned()
+    } else {
+        format!("{most} requests are running: ask again shortly")
+    };
     let accepted =
         tokio::task::spawn_blocking(move || store.accept(call, refusal, most, now)).await;
     match accepted {
@@ -480,11 +487,7 @@ async fn request_post(
             detail(StatusCode::UNPROCESSABLE_ENTITY, refusal)
         }
         Ok(Ok(requests::Accept::Busy)) => {
-            let mut response = error(
-                StatusCode::TOO_MANY_REQUESTS,
-                ErrorCode::RateLimited,
-                format!("{most} requests are running: ask again shortly"),
-            );
+            let mut response = error(StatusCode::TOO_MANY_REQUESTS, ErrorCode::RateLimited, busy);
             response.headers_mut().insert(
                 axum::http::header::RETRY_AFTER,
                 axum::http::HeaderValue::from(requests::RETRY_AFTER.as_secs()),
@@ -509,6 +512,38 @@ async fn request_post(
     }
 }
 
+/// `DELETE /v1/requests/{request_id}` (SPEC §9.8).
+async fn request_delete(State(app): State<Arc<App>>, Path(id): Path<String>) -> Response {
+    let store = app.shared.requests.clone();
+    let now = app.shared.clock.now();
+    let cancelled = tokio::task::spawn_blocking(move || {
+        RequestId::try_from(id.as_str()).map_or(Ok(false), |id| store.cancel(&id, now))
+    })
+    .await
+    .unwrap_or_else(|e| Err(std::io::Error::other(e)));
+    match cancelled {
+        Ok(true) => {
+            app.shared.wake.notify_one();
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Ok(false) => error(
+            StatusCode::NOT_FOUND,
+            ErrorCode::NotFound,
+            "this request was never received",
+        ),
+        Err(e) => {
+            app.shared
+                .log
+                .error(format!("requests: a request can't be cancelled: {e}"));
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                ErrorCode::Internal,
+                "the request can't be cancelled",
+            )
+        }
+    }
+}
+
 async fn check_post(State(app): State<Arc<App>>, bytes: Result<Bytes, BytesRejection>) -> Response {
     let bytes = match body(bytes) {
         Ok(bytes) => bytes,
@@ -518,7 +553,7 @@ async fn check_post(State(app): State<Arc<App>>, bytes: Result<Bytes, BytesRejec
         Ok(req) => req,
         Err(e) => return detail(StatusCode::BAD_REQUEST, e.to_detail()),
     };
-    let ctx = Ctx(app.shared.clone());
+    let ctx = Ctx::new(app.shared.clone());
     match guarded(app.hooks.check_preconditions(req, ctx)).await {
         Ok(CheckOutcome::Reply(reply)) => json(StatusCode::OK, &reply),
         Ok(CheckOutcome::Error {

@@ -19,7 +19,8 @@ fn event(id: Id, v1: Value) -> Event {
             url: text("url"),
             target: json!({"object":v1["subject"],"v1":v1}),
             ..Default::default()
-        },
+        }
+        .into(),
         ..Default::default()
     }
 }

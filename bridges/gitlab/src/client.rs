@@ -1,7 +1,7 @@
 //! The GitLab REST API (v4), as far as the bridge uses it.
 
 use std::fmt;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use armageddon_proto::{Secret, Timestamp};
@@ -24,8 +24,11 @@ const PER_PAGE: usize = 100;
 const MAX_MR_PAGES: u32 = 10;
 const MAX_DISCUSSION_PAGES: u32 = 20;
 const MAX_JOB_PAGES: u32 = 5;
-/// How many of an MR's newest pipelines a scan reads.
-pub const MR_PIPELINES: usize = 20;
+/// An import goes back months, and nobody waits for it: 3000 MRs, and 500 pipelines of each.
+const MAX_PAST_MR_PAGES: u32 = 30;
+const MAX_PIPELINE_PAGES: u32 = 5;
+/// How many of an MR's newest pipelines a live scan reads.
+const MR_PIPELINES: usize = 20;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -106,6 +109,8 @@ pub struct GitLab {
     api: Url,
     token: Secret,
     budget: Arc<Budget>,
+    /// It works for an import, and lets everything else go first.
+    background: bool,
 }
 
 impl GitLab {
@@ -126,7 +131,17 @@ impl GitLab {
             api,
             token,
             budget: Arc::new(Budget::new(budget_per_min)),
+            background: false,
         })
+    }
+
+    /// The same GitLab for an import: on the same request budget, but only on what the scans
+    /// and the person leave of it.
+    pub fn in_background(&self) -> Self {
+        Self {
+            background: true,
+            ..self.clone()
+        }
     }
 
     pub async fn current_user(&self) -> Result<User, Error> {
@@ -135,10 +150,15 @@ impl GitLab {
 
     /// Merge requests updated at or after `updated_after`, oldest first. The order is by
     /// creation, which never changes, so an update during the paging skips nothing.
+    ///
+    /// For a window of the past, `created_before` leaves out the MRs that came later. The
+    /// newest come first then: they are the likeliest to have an event in the window, should
+    /// the limit cut the list.
     pub async fn merge_requests(
         &self,
         filter: MrFilter<'_>,
         updated_after: Option<Timestamp>,
+        created_before: Option<Timestamp>,
         opened_only: bool,
     ) -> Result<Paged<MergeRequest>, Error> {
         let (path, mut query) = match filter {
@@ -155,15 +175,28 @@ impl GitLab {
                 Vec::new(),
             ),
         };
+        let (sort, pages) = match created_before {
+            None => ("asc", MAX_MR_PAGES),
+            Some(_) => ("desc", MAX_PAST_MR_PAGES),
+        };
         query.push(("order_by", "created_at".to_owned()));
-        query.push(("sort", "asc".to_owned()));
+        query.push(("sort", sort.to_owned()));
         if let Some(after) = updated_after {
             query.push(("updated_after", after.to_string()));
+        }
+        if let Some(before) = created_before {
+            query.push(("created_before", before.to_string()));
         }
         if opened_only {
             query.push(("state", "opened".to_owned()));
         }
-        self.get_all(&path, &query, MAX_MR_PAGES).await
+        let mut found: Paged<MergeRequest> = self.get_all(&path, &query, pages).await?;
+        if let Some(before) = created_before {
+            // GitLab takes in the moment itself.
+            let earlier = |at: &str| events::time(at).is_none_or(|at| at < before);
+            found.items.retain(|mr| earlier(&mr.created_at));
+        }
+        Ok(found)
     }
 
     /// MRs whose title or description matches `query`, the latest updated first.
@@ -306,15 +339,21 @@ impl GitLab {
         }
     }
 
-    /// The newest pipelines of an MR, newest first.
+    /// The newest pipelines of an MR, newest first. For an import that is nearly always all of
+    /// them: those of an old window are at the end.
     pub async fn mr_pipelines(
         &self,
         project: u64,
         iid: u64,
-    ) -> Result<Vec<PipelineSummary>, Error> {
+    ) -> Result<Paged<PipelineSummary>, Error> {
         let path = format!("projects/{project}/merge_requests/{iid}/pipelines");
+        if self.background {
+            return self.get_all(&path, &[], MAX_PIPELINE_PAGES).await;
+        }
         let query = [("per_page", MR_PIPELINES.to_string())];
-        Ok(self.get_page(&path, &query).await?.0)
+        let items: Vec<_> = self.get_page(&path, &query).await?.0;
+        let complete = items.len() < MR_PIPELINES;
+        Ok(Paged { items, complete })
     }
 
     pub async fn pipeline(&self, project: Project<'_>, id: u64) -> Result<Pipeline, Error> {
@@ -443,7 +482,11 @@ impl GitLab {
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
                 .body(body.to_string());
         }
-        self.budget.take().await;
+        if self.background {
+            self.budget.take_spare().await;
+        } else {
+            self.budget.take().await;
+        }
         let response = request.send().await.map_err(|e| {
             let sent = !e.is_connect() && !e.is_builder();
             let why = chain(&e.without_url());
@@ -510,6 +553,8 @@ struct Budget {
     per_min: f64,
     capacity: f64,
     state: Mutex<(f64, Instant)>,
+    /// Held by the one import request that waits for its turn.
+    spare: tokio::sync::Mutex<()>,
 }
 
 impl Budget {
@@ -520,14 +565,21 @@ impl Budget {
             per_min,
             capacity,
             state: Mutex::new((capacity, Instant::now())),
+            spare: tokio::sync::Mutex::default(),
         }
     }
 
-    fn reserve(&self, now: Instant) -> Duration {
+    /// What there is now, which the caller can take from. Below zero, it is promised already.
+    fn refilled(&self, now: Instant) -> MutexGuard<'_, (f64, Instant)> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let refill = now.saturating_duration_since(state.1).as_secs_f64() * self.per_min / 60.0;
         state.0 = (state.0 + refill).min(self.capacity);
         state.1 = now;
+        state
+    }
+
+    fn reserve(&self, now: Instant) -> Duration {
+        let mut state = self.refilled(now);
         state.0 -= 1.0;
         if state.0 >= 0.0 {
             Duration::ZERO
@@ -536,9 +588,29 @@ impl Budget {
         }
     }
 
+    /// Takes one request for an import if that leaves half a burst to everything else, or says
+    /// when it can. It promises itself nothing meanwhile, so nobody waits for an import.
+    fn reserve_spare(&self, now: Instant) -> Result<(), Duration> {
+        let least = (self.capacity / 2.0 + 1.0).min(self.capacity);
+        let mut state = self.refilled(now);
+        if state.0 >= least {
+            state.0 -= 1.0;
+            return Ok(());
+        }
+        let wait = Duration::from_secs_f64((least - state.0) * 60.0 / self.per_min);
+        Err(wait.max(Duration::from_millis(1)))
+    }
+
     async fn take(&self) {
         let wait = self.reserve(Instant::now());
         if !wait.is_zero() {
+            tokio::time::sleep(wait).await;
+        }
+    }
+
+    async fn take_spare(&self) {
+        let _turn = self.spare.lock().await;
+        while let Err(wait) = self.reserve_spare(Instant::now()) {
             tokio::time::sleep(wait).await;
         }
     }
@@ -592,5 +664,33 @@ mod tests {
         }
         let next = budget.reserve(t1);
         assert!((next.as_secs_f64() - 1.0).abs() < 1e-6, "{next:?}");
+    }
+
+    #[test]
+    fn an_import_takes_only_what_the_scans_leave() {
+        let budget = Budget::new(60); // 1 req/s, burst capacity = 10
+        let t0 = Instant::now();
+        let mut taken = 0;
+        while budget.reserve_spare(t0).is_ok() {
+            taken += 1;
+        }
+        assert_eq!(taken, 5);
+        // A scan still has half a burst at once, and no import request is ahead of it.
+        for _ in 0..5 {
+            assert_eq!(budget.reserve(t0), Duration::ZERO);
+        }
+        let next = budget.reserve(t0);
+        assert!((next.as_secs_f64() - 1.0).abs() < 1e-6, "{next:?}");
+        // The import goes on once the scan's own is paid for and half a burst is there again.
+        let wait = budget.reserve_spare(t0).unwrap_err();
+        assert!((wait.as_secs_f64() - 7.0).abs() < 1e-6, "{wait:?}");
+        let later = t0 + wait + Duration::from_millis(1);
+        assert_eq!(budget.reserve_spare(later), Ok(()));
+        assert!(budget.reserve_spare(later).is_err());
+
+        // The smallest budget has room for one request, for whoever comes.
+        let least = Budget::new(1);
+        assert_eq!(least.reserve_spare(t0), Ok(()));
+        assert!(least.reserve_spare(t0).is_err());
     }
 }

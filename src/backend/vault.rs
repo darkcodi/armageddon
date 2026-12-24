@@ -71,6 +71,7 @@ fn uses_real_keyring() -> bool {
     #[cfg(test)]
     {
         std::env::var_os("ARMAGEDDON_TEST_PRIVATE_KEYRING").is_some()
+            || super::tests::shared_keys().is_some()
     }
     #[cfg(not(test))]
     {

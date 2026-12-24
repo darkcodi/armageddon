@@ -270,6 +270,10 @@ impl State {
 
     /// Whether this is for something that the workstream doesn't have.
     pub(in crate::backend) fn outside(&self, p: &Proposal, c: &Connection) -> bool {
+        // Without a workstream there is nothing to be outside of. That is only so for a lookup.
+        if p.stream == 0 && matches!(p.change, Change::Read(_)) {
+            return false;
+        }
         let event = p.target_event().and_then(|id| self.event(id));
         !event.is_some_and(|e| self.within(p.stream, kind(p), e)) || self.strays(p, c)
     }

@@ -303,7 +303,7 @@ impl Matcher {
             Self::BashPrefix { .. } | Self::Edit {} | Self::Write {} => {
                 matches!(role, AgentKind::Lead | AgentKind::Subagent)
             }
-            Self::BridgeRequest { .. } => spec.allows_dynamic_tools(),
+            Self::BridgeRequest { .. } => spec.reads_bridges(),
             Self::Tool { name } => {
                 matches!(role, AgentKind::Lead | AgentKind::Subagent)
                     && (name == BuiltinTool::WebSearch.name()

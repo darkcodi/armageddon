@@ -210,8 +210,9 @@ impl Answer {
         })
     }
 
-    /// SPEC §9.5's "never received": a `404` whose body is the error `not_found` (§16.1). A bare
-    /// `404` may come from anything else on the port, and means nothing about the key.
+    /// SPEC §9.5's and §9.8's "never received": a `404` whose body is the error `not_found`
+    /// (§16.1). A bare `404` may come from anything else on the port, and means nothing about the
+    /// key.
     fn is_not_found(&self) -> bool {
         self.status == StatusCode::NOT_FOUND
             && from_slice::<ErrorBody>(&self.body)
@@ -461,6 +462,27 @@ impl BridgeClient {
             .await?;
         match answer.status {
             StatusCode::OK | StatusCode::ACCEPTED => answer.parse(),
+            _ => Err(answer.into_error()),
+        }
+    }
+
+    /// `DELETE /v1/requests/{request_id}` (SPEC §9.8), one call: the bridge stops working on a
+    /// request, and pushes its failed outcome. `Ok(true)` when it stopped or had finished;
+    /// `Ok(false)` is `404` with the error `not_found`: it never received the request, or can't
+    /// cancel one. Safe to call again.
+    pub async fn cancel_request(&self, id: &RequestId) -> Result<bool, CallError> {
+        let answer = self
+            .call(
+                Method::DELETE,
+                &format!("/v1/requests/{id}"),
+                None,
+                self.timeouts.call,
+                MAX_ANSWER_BYTES,
+            )
+            .await?;
+        match answer.status {
+            StatusCode::NO_CONTENT => Ok(true),
+            _ if answer.is_not_found() => Ok(false),
             _ => Err(answer.into_error()),
         }
     }

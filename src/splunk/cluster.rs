@@ -1084,7 +1084,8 @@ mod tests {
                 body: text.unwrap_or_default().into(),
                 target: fields,
                 ..Default::default()
-            },
+            }
+            .into(),
             ..Default::default()
         }
     }

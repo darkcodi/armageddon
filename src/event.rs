@@ -168,7 +168,7 @@ fn actor(v: &Value) -> Option<Value> {
             row.insert(key.into(), json!(true));
         }
     }
-    (!row.is_empty()).then(|| Value::Object(row))
+    (!row.is_empty()).then_some(Value::Object(row))
 }
 /// A detail in `limit` bytes. A list keeps its first items.
 fn detail(v: &Value, limit: usize) -> (Value, bool) {
@@ -388,9 +388,9 @@ pub fn views(events: &[&Event], limit: usize, budget: usize, full: bool) -> Vec<
     }
     build(low)
 }
-/// Whether an event is about these words, given in lower case: in its texts, or by who did it,
-/// its item, other items it names, the place or the file.
-pub fn mentions(e: &Event, words: &str) -> bool {
+/// Whether an event is about all of these words, given in lower case: in its texts, or by who did
+/// it, its item, other items it names, the place or the file.
+pub fn mentions(e: &Event, words: &[&str]) -> bool {
     let v = &e.data.target["v1"];
     let parts = [
         &v["subject"],
@@ -402,8 +402,15 @@ pub fn mentions(e: &Event, words: &str) -> bool {
     ];
     let refs = v["refs"].as_array().into_iter().flatten();
     let parts = parts.into_iter().chain(refs).filter_map(Value::as_str);
-    let mut texts = parts.chain([e.data.title.as_str(), &e.data.body]);
-    texts.any(|text| text.to_lowercase().contains(words))
+    let texts = parts.chain([e.data.title.as_str(), &e.data.body]);
+    let texts: Vec<_> = texts.map(str::to_lowercase).collect();
+    let mut words = words.iter();
+    words.all(|word| texts.iter().any(|text| text.contains(word)))
+}
+
+/// Whether the source has deleted it. Such an event is kept, and it says nothing any more.
+pub fn gone(e: &Event) -> bool {
+    e.data.target["deleted"] == true
 }
 
 /// The title that an event came with. Without one its kind is stored, which doesn't name it.

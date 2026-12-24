@@ -13,7 +13,7 @@ Armageddon is an engineering assistant that monitors your tools and acts on your
 
 ## How it works
 
-1. **Bridges collect events automatically** while the app is open. Use the built-in bridges for GitLab, Jira, Sentry, Slack, and Splunk, or [connect your own](docs/bridge-v1.md).
+1. **Bridges collect events automatically** while the app is open. Use the built-in bridges for GitLab, Jira, Sentry, Slack, and Splunk, or [connect your own](docs/bridge-v1.md). Already in the middle of something? [Import the history](docs/bridge-v1.md#import-history) and let the Sorting Hat find your ongoing work.
 
 2. **Armageddon links related events to workstreams.** A timeout alert, a log entry, and a teammate’s message can all land in the same checkout investigation. Armageddon can also propose a new workstream for your approval.
 
@@ -37,4 +37,4 @@ Run it offline with Rust. No sign-in required.
 cargo run --locked -- --demo
 ```
 
-To use your own tools, sign in to [Claude Code](docs/claude-code.md), run `cargo run --locked`, and open **Settings → Bridges**. On macOS, notifications only work in the app that `cargo xtask bundle --release` builds. See [data sharing and approvals](SECURITY.md).
+To use your own tools, sign in to [Claude Code](docs/claude-code.md) and run `cargo run --locked`. The first launch helps you connect them. On macOS, notifications only work in the app that `cargo xtask bundle --release` builds. See [data sharing and approvals](SECURITY.md).

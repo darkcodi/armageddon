@@ -7,7 +7,7 @@ use workspace::{current, stale, text};
 impl State {
     pub(super) fn routing_context(&self, input: &mut AgentInput) {
         let names: BTreeSet<_> = input.events.iter().flat_map(event::names).collect();
-        let include_events = input.role == "Hat";
+        let include_events = input.role != "Sort";
         // Only show open workstream suggestions, never action drafts.
         input.pending_streams = self
             .proposals
@@ -82,7 +82,8 @@ impl State {
     fn items(&self, names: &BTreeSet<&str>) -> BTreeMap<Id, Vec<serde_json::Value>> {
         let active = self.streams.iter().filter(|w| !w.archived);
         let mut places: BTreeMap<_, _> = active.map(|w| (w.id, None)).collect();
-        let linked = self.events.iter().rev().filter(|e| !e.links.is_empty());
+        let linked = self.newest_events().into_iter();
+        let linked = linked.filter(|e| !e.links.is_empty());
         let linked: Vec<_> = linked.map(|e| (event::nearness(e, names), e)).collect();
         let mut streams = vec![];
         for close in [2, 1, 0] {
@@ -128,10 +129,9 @@ impl State {
             p.change == Change::Create && p.status == Status::Pending && p.events.contains(&event)
         }))?;
         let e = self
-            .events
-            .iter_mut()
-            .find(|e| e.id == event && e.revision == revision && e.links.is_empty() && !e.pending)
-            .ok_or("Event changed. Review the current links.")?;
+            .event_mut(event)
+            .filter(|e| e.revision == revision && e.links.is_empty() && !e.pending);
+        let e = e.ok_or("Event changed. Review the current links.")?;
         e.pending = true;
         e.revision += 1;
         self.correct_log(event);
@@ -145,7 +145,7 @@ impl State {
 
     // Keep the shared proposal and its chat reference in sync. Any change
     // to the evidence requires a fresh review, even when the name is unchanged.
-    fn update_evidence(&mut self, i: usize, ids: Vec<Id>) {
+    pub(super) fn update_evidence(&mut self, i: usize, ids: Vec<Id>) {
         let p = &mut self.proposals[i];
         p.events = ids;
         p.revision += 1;

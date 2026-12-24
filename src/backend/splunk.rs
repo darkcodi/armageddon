@@ -22,6 +22,44 @@ fn index(rules: &[Rule], at: Time) -> DrainClusterer<usize> {
     tree
 }
 
+/// The patterns that a Lead has heard of just now: when, and how many lines there were.
+fn recent(w: &mut Wake, at: Time) -> DrainClusterer<(Time, usize)> {
+    w.recent
+        .retain(|(_, t, _)| *t <= at && t.saturating_add(COOLDOWN) > at);
+    let mut recent = DrainClusterer::new();
+    for (pattern, t, n) in &w.recent {
+        recent.seed(pattern.bucket.clone(), pattern.tokens.clone(), (*t, *n));
+    }
+    recent
+}
+fn remember(
+    w: &mut Wake,
+    recent: &mut DrainClusterer<(Time, usize)>,
+    groups: &[splunk::Group],
+    at: Time,
+) {
+    for g in groups {
+        let (idx, inserted, _) = recent.match_or_insert(&g.pattern, || (at, g.occurrences));
+        if !inserted && let Some(cluster) = recent.get_mut(idx) {
+            cluster.payload = (at, g.occurrences);
+        }
+    }
+    w.recent = recent
+        .clusters()
+        .iter()
+        .map(|c| {
+            (
+                Pattern {
+                    bucket: c.bucket.clone(),
+                    tokens: c.tokens.clone(),
+                },
+                c.payload.0,
+                c.payload.1,
+            )
+        })
+        .collect();
+}
+
 impl State {
     pub(super) fn learn_logs(&mut self, rows: &mut [Routing], changed: &BTreeSet<Id>, at: Time) {
         if !rows.iter().any(|r| r.learned.is_some()) {
@@ -118,7 +156,8 @@ impl State {
     }
 
     pub(super) fn cached_logs(&mut self, at: Time) -> Result<bool, String> {
-        if self.log_rules.is_empty()
+        if self.setup.holding
+            || self.log_rules.is_empty()
             || self
                 .tasks
                 .iter()
@@ -226,12 +265,7 @@ impl State {
                 .filter(|e| e.links.contains(&stream)),
             false,
         );
-        w.recent
-            .retain(|(_, t, _)| *t <= at && t.saturating_add(COOLDOWN) > at);
-        let mut recent = DrainClusterer::new();
-        for (pattern, t, n) in &w.recent {
-            recent.seed(pattern.bucket.clone(), pattern.tokens.clone(), (*t, *n));
-        }
+        let mut recent = recent(w, at);
         let mut deliver =
             logs.groups.is_empty() || logs.selected.iter().any(|e| !splunk::is_log(e));
         let mut due = Time::MAX;
@@ -254,26 +288,7 @@ impl State {
             w.due = Some(due);
             return;
         }
-        for g in &logs.groups {
-            let (idx, inserted, _) = recent.match_or_insert(&g.pattern, || (at, g.occurrences));
-            if !inserted && let Some(cluster) = recent.get_mut(idx) {
-                cluster.payload = (at, g.occurrences);
-            }
-        }
-        w.recent = recent
-            .clusters()
-            .iter()
-            .map(|c| {
-                (
-                    Pattern {
-                        bucket: c.bucket.clone(),
-                        tokens: c.tokens.clone(),
-                    },
-                    c.payload.0,
-                    c.payload.1,
-                )
-            })
-            .collect();
+        remember(w, &mut recent, &logs.groups, at);
         w.due = None;
         let mut ids = std::mem::take(&mut w.waiting);
         ids.retain(|&id| {
@@ -297,6 +312,28 @@ impl State {
         let task = self.queue(stream, "Lead", prompt, ids);
         task.log_wake = true;
         task.recheck = recheck;
+    }
+
+    /// The Lead hears of these lines in another way. More of the same wait as after any wake.
+    pub(super) fn logs_told(&mut self, stream: Id, ids: &[Id], at: Time) {
+        let events = ids.iter().filter_map(|&id| splunk::event(&self.events, id));
+        let logs = splunk::plan(events.filter(|e| splunk::is_log(e)), false).groups;
+        if logs.is_empty() {
+            return;
+        }
+        let i = self.log_wakes.partition_point(|w| w.id < stream);
+        if self.log_wakes.get(i).is_none_or(|w| w.id != stream) {
+            self.log_wakes.insert(
+                i,
+                Wake {
+                    id: stream,
+                    ..Default::default()
+                },
+            );
+        }
+        let w = &mut self.log_wakes[i];
+        let mut recent = recent(w, at);
+        remember(w, &mut recent, &logs, at);
     }
 
     pub(super) fn flush_logs(&mut self, at: Time) {

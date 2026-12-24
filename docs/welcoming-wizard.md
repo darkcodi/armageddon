@@ -1,7 +1,7 @@
 # Welcome Wizard
 
-**Status** — Implementation handoff for Armageddon, a Rust desktop app for
-Linux and macOS. The screens and behavior below are planned work.
+**Status** — Implemented in Armageddon, a Rust desktop app for Linux and
+macOS. The text below is the handoff that the work followed.
 
 Read [Importing old work](importing-old-work.md#rollout) for the complete
 implementation order. Phase 1 imports searchable history, Phase 2 finds

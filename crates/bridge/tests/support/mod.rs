@@ -5,6 +5,7 @@
 #![allow(dead_code)]
 
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use armageddon_bridge::sdk::{
     Bridge, Configured, CrashPoint, Ctx, Describe, Options, Running, Sdk, Settings,
@@ -174,4 +175,74 @@ pub fn report(scan_id: &str, events: u32) -> armageddon_proto::ScanReport {
         "finished_at": "2026-12-15T10:00:02Z"
     }))
     .unwrap()
+}
+
+// Requests and scans.
+
+pub const WITHIN: Duration = Duration::from_secs(30);
+pub const LATER: &str = "2026-12-15T10:15:00Z";
+
+pub fn id(n: u32) -> String {
+    format!("req_01JFAX7Z9Y8X7W6V5U4T3S2R{n:02}")
+}
+
+pub fn call(n: u32, kind: &str, params: Value) -> Value {
+    json!({"request_id": id(n), "kind": kind, "params": params, "deadline": LATER})
+}
+
+/// `POST /v1/requests`: the status, the body, and `Retry-After`.
+pub async fn ask(started: &Started, body: &Value) -> (u16, Value, Option<String>) {
+    let response = http()
+        .post(started.url("/v1/requests"))
+        .bearer_auth(TOKEN)
+        .body(serde_json::to_vec(body).unwrap())
+        .send()
+        .await
+        .unwrap();
+    let after = response
+        .headers()
+        .get("retry-after")
+        .map(|v| v.to_str().unwrap().to_owned());
+    let (status, body) = read(response).await;
+    (status, body, after)
+}
+
+pub async fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !done() {
+        assert!(start.elapsed() < WITHIN, "waited for {what}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// The outcome pushed for request `n`, once it is.
+pub async fn outcome(daemon: &FakeDaemon, n: u32) -> Value {
+    let seen = daemon
+        .wait_for(WITHIN, |_| {
+            daemon
+                .outcomes()
+                .iter()
+                .any(|o| o["request_id"] == id(n).as_str())
+        })
+        .await;
+    drop(seen);
+    daemon
+        .outcomes()
+        .into_iter()
+        .find(|o| o["request_id"] == id(n).as_str())
+        .unwrap()
+}
+
+/// Every report the daemon was sent, in order.
+pub fn reports(daemon: &FakeDaemon) -> Vec<Value> {
+    daemon
+        .of("/v1/scans")
+        .iter()
+        .flat_map(|s| s.body["scans"].as_array().cloned().unwrap())
+        .collect()
+}
+
+/// Which call to the daemon was the first of its kind.
+pub fn index_of(daemon: &FakeDaemon, done: impl Fn(&Seen) -> bool) -> usize {
+    daemon.seen().iter().position(done).unwrap()
 }

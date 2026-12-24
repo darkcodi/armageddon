@@ -147,6 +147,8 @@ pub struct FileDiff {
 pub struct PipelineSummary {
     pub id: u64,
     pub status: String,
+    #[serde(default)]
+    pub created_at: Option<String>,
     pub updated_at: String,
 }
 

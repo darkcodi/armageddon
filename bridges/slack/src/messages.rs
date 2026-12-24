@@ -43,52 +43,85 @@ impl Message {
 pub struct Page {
     pub messages: Vec<Message>,
     pub cursor: Option<String>,
+    pub end: End,
+    /// Slack says that the workspace's plan hides older messages.
+    pub hidden: bool,
+}
+
+/// What an answer says about what comes after it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum End {
+    /// Nothing does, or its cursor leads there.
+    #[default]
+    Known,
+    /// It says nothing about it.
+    Silent,
+    /// It says something the bridge can't read, such as a cursor of another form.
+    Unclear,
+}
+
+impl Page {
+    /// Whether there can be more than these messages, with no cursor for it. `limit` is how many
+    /// were asked for.
+    pub fn looks_cut(&self, limit: u32) -> bool {
+        match self.end {
+            End::Known => false,
+            End::Silent => u32::try_from(self.messages.len()).map_or(true, |n| n >= limit),
+            End::Unclear => true,
+        }
+    }
 }
 
 /// A `slack_read_channel` answer: the channel's top-level messages, newest first.
 pub fn parse_history(text: &str, channel: &str) -> Result<Page, String> {
-    let (body, cursor) = wrapper(text, "messages")?;
+    let (body, mut page) = wrapper(text, "messages")?;
     let label = channel_header(&body, channel)?;
-    let mut messages = records(&body)?;
-    for message in &mut messages {
+    page.messages = records(&body)?;
+    for message in &mut page.messages {
         message.channel = channel.to_owned();
         message.channel_label.clone_from(&label);
     }
-    Ok(Page { messages, cursor })
+    Ok(page)
 }
 
 /// A `slack_read_thread` answer: the root first, then the replies, oldest first.
 /// Asked with a reply's ts, the connector gives that reply alone, as its own root.
 pub fn parse_thread(text: &str, channel: &str, asked_ts: &str) -> Result<Page, String> {
-    let (body, cursor) = wrapper(text, "messages")?;
-    let label = channel_header(&body, channel)?;
-    let mut messages = records(&body)?;
-    let Some(root_ts) = messages.first().map(|root| root.ts.clone()) else {
+    let mut page = parse_history(text, channel)?;
+    let Some(root_ts) = page.messages.first().map(|root| root.ts.clone()) else {
         return Err(format!("the thread of {asked_ts} has no messages"));
     };
-    if !messages.iter().any(|m| m.ts == asked_ts) {
+    if !page.messages.iter().any(|m| m.ts == asked_ts) {
         return Err(format!("the thread does not hold {asked_ts}"));
     }
-    for message in &mut messages {
-        message.channel = channel.to_owned();
-        message.channel_label.clone_from(&label);
+    for message in &mut page.messages {
         message.thread_ts = Some(root_ts.clone());
     }
-    Ok(Page { messages, cursor })
+    Ok(page)
+}
+
+/// A later page of the thread of `root`: more replies. It may start with the root again.
+pub fn parse_more_replies(text: &str, channel: &str, root: &str) -> Result<Page, String> {
+    let mut page = parse_history(text, channel)?;
+    page.messages.retain(|m| m.ts != root);
+    for message in &mut page.messages {
+        message.thread_ts = Some(root.to_owned());
+    }
+    Ok(page)
 }
 
 /// A `slack_search_public_and_private` answer. Each record names its own channel.
 pub fn parse_search(text: &str) -> Result<Page, String> {
-    let (body, cursor) = wrapper(text, "results")?;
-    let messages = records(&body)?;
-    if let Some(bad) = messages.iter().find(|m| m.channel.is_empty()) {
+    let (body, mut page) = wrapper(text, "results")?;
+    page.messages = records(&body)?;
+    if let Some(bad) = page.messages.iter().find(|m| m.channel.is_empty()) {
         return Err(format!("search result {} names no channel", bad.ts));
     }
-    Ok(Page { messages, cursor })
+    Ok(page)
 }
 
-/// The page text and the next cursor, from the connector's JSON.
-fn wrapper(text: &str, field: &str) -> Result<(String, Option<String>), String> {
+/// The page text, and a page with no messages yet, from the connector's JSON.
+fn wrapper(text: &str, field: &str) -> Result<(String, Page), String> {
     let value: Value =
         serde_json::from_str(text).map_err(|_| "the answer is not the connector's JSON")?;
     let Some(body) = value.get(field).and_then(Value::as_str) else {
@@ -98,7 +131,30 @@ fn wrapper(text: &str, field: &str) -> Result<(String, Option<String>), String> 
         .get("pagination_info")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    Ok((body.to_owned(), cursor(pagination)))
+    let cursor = cursor(pagination);
+    let hidden = value.get("is_limited") == Some(&Value::Bool(true)) || is_hidden(pagination);
+    let end = if cursor.is_some() || hidden || pagination.to_ascii_lowercase().contains("no more") {
+        End::Known
+    } else if pagination.trim().is_empty() {
+        End::Silent
+    } else {
+        End::Unclear
+    };
+    let page = Page {
+        messages: Vec::new(),
+        cursor,
+        end,
+        hidden,
+    };
+    Ok((body.to_owned(), page))
+}
+
+/// Whether Slack's own words, never a message's, say that the plan hides older messages.
+pub fn is_hidden(words: &str) -> bool {
+    let words = words.to_ascii_lowercase();
+    let says = |parts: &[&str]| parts.iter().any(|part| words.contains(part));
+    says(&["history_limit"])
+        || (says(&["plan"]) && says(&["hidden", "hide", "limit", "upgrade", "older"]))
 }
 
 /// "... use cursor: `bmV4dF90czox`": the text between the backticks.
@@ -633,6 +689,57 @@ Text: \n\
         );
         assert_eq!(cursor("There are no more messages available.\n"), None);
         assert_eq!(cursor("use cursor: `a b`"), None);
+    }
+
+    #[test]
+    fn a_page_that_may_have_more_looks_cut() {
+        let page =
+            |pagination: &str| parse_history(&history(HISTORY, pagination), "C0PAY00001").unwrap();
+        let last = page("There are no more messages available.\n");
+        assert!(!last.looks_cut(2) && !last.hidden);
+        assert!(!page("To view the next page, use cursor: `bmV4dA==`\n").looks_cut(2));
+        // Without a word about it, a page as full as asked for may not be the last.
+        assert!(page("").looks_cut(2));
+        assert!(!page("").looks_cut(3));
+        // A cursor of another form leads somewhere, only not for the bridge.
+        assert!(page("use cursor: `a b`").looks_cut(100));
+        assert!(page("Showing the first 2 of 340").looks_cut(100));
+    }
+
+    #[test]
+    fn only_slacks_own_words_say_that_messages_are_hidden() {
+        let says = "Older messages are hidden on your workspace's plan.\n";
+        assert!(
+            parse_history(&history(HISTORY, says), "C0PAY00001")
+                .unwrap()
+                .hidden
+        );
+        let mut limited: Value = serde_json::from_str(&history(HISTORY, "")).unwrap();
+        limited["is_limited"] = json!(true);
+        assert!(
+            parse_history(&limited.to_string(), "C0PAY00001")
+                .unwrap()
+                .hidden
+        );
+        let body = HISTORY.replace("Release is Thursday", says.trim());
+        let page = parse_history(
+            &history(&body, "There are no more messages.\n"),
+            "C0PAY00001",
+        );
+        assert!(!page.unwrap().hidden);
+        assert!(is_hidden("over_history_limit"));
+        assert!(!is_hidden("ratelimited"));
+    }
+
+    #[test]
+    fn a_later_page_of_a_thread_may_repeat_its_root() {
+        let page = parse_more_replies(&history(HISTORY, ""), "C0PAY00001", "1797333600.000100");
+        let page = page.unwrap();
+        let [reply] = page.messages.as_slice() else {
+            panic!("{:?}", page.messages);
+        };
+        assert_eq!(reply.ts, "1797333660.000200");
+        assert_eq!(reply.thread_ts.as_deref(), Some("1797333600.000100"));
     }
 
     #[test]

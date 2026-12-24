@@ -13,6 +13,7 @@ mod imports;
 mod markdown;
 mod names;
 pub(crate) mod notices;
+mod questions;
 mod resize;
 mod selection;
 mod shape;

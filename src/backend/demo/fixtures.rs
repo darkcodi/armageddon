@@ -289,6 +289,7 @@ fn message(s: &mut State, stream: Id, at: Time, author: &str, text: &str, events
         text: text.into(),
         events,
         proposal: None,
+        ask: None,
     });
 }
 

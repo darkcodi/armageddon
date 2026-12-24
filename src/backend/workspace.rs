@@ -120,6 +120,7 @@ impl State {
             text: body,
             events,
             proposal,
+            ask: None,
         })
     }
     pub(super) fn queue(
@@ -341,6 +342,51 @@ impl State {
         self.queue(stream, "Lead", prompt, recent).recheck = recheck;
     }
     fn send(&mut self, stream: Id, body: String, events: Vec<Id>) -> Result<(), String> {
+        self.say(stream, body, events)?;
+        self.drafts.remove(&stream);
+        self.draft_events.remove(&stream);
+        Ok(())
+    }
+    /// The choices reach the Lead as a message, above the words that the person adds.
+    fn answer(
+        &mut self,
+        stream: Id,
+        picks: &std::collections::BTreeMap<Id, usize>,
+        words: &str,
+        events: Vec<Id>,
+    ) -> Result<(), String> {
+        let open = self.questions(stream);
+        let alone = words.trim().is_empty();
+        // A message answers everything asked before it, so none may be left without the person
+        // knowing, and no choice may reach a question that it wasn't for.
+        current(
+            !picks.is_empty()
+                && picks.keys().all(|id| open.iter().any(|m| m.id == *id))
+                && (!alone || picks.len() == open.len()),
+        )?;
+        let mut parts = vec![];
+        for m in &open {
+            let Some(pick) = picks.get(&m.id) else {
+                continue;
+            };
+            let choice = m.choices().get(*pick).ok_or("Unknown choice")?;
+            let title = choice.title.trim();
+            parts.push(if alone && open.len() == 1 {
+                title.to_owned()
+            } else {
+                let mut lines = m.question().lines().filter(|l| !l.trim().is_empty());
+                let question = clip_text(lines.next().unwrap_or("Question"), 200);
+                format!("{question}\n→ {title}")
+            });
+        }
+        if alone {
+            // What the person is still writing stays there.
+            return self.say(stream, parts.join("\n\n"), vec![]);
+        }
+        parts.push(words.to_owned());
+        self.send(stream, parts.join("\n\n"), events)
+    }
+    fn say(&mut self, stream: Id, body: String, events: Vec<Id>) -> Result<(), String> {
         current(
             self.active(stream)
                 && events.len() <= 25
@@ -379,8 +425,6 @@ impl State {
             events,
         )
         .compact = compact;
-        self.drafts.remove(&stream);
-        self.draft_events.remove(&stream);
         Ok(())
     }
     fn archive(&mut self, id: Id) -> Result<(), String> {
@@ -675,6 +719,12 @@ impl State {
                 text,
                 events,
             } => self.send(stream, text, events)?,
+            Answer {
+                stream,
+                picks,
+                text,
+                events,
+            } => self.answer(stream, &picks, &text, events)?,
             Link {
                 event,
                 revision,

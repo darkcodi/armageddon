@@ -14,11 +14,13 @@ fn draft<'a>(v: &'a mut Live, s: &State, id: Id) -> &'a mut Composer {
 }
 
 impl Desktop<'_> {
-    pub(super) fn approval_tray(
+    /// What waits for the person in this chat, pinned above the composer.
+    pub(super) fn tray(
         &mut self,
         ui: &mut Ui,
         t: &Theme,
         stream: Id,
+        questions: &[&Message],
         r: Rect,
         max_h: f32,
     ) {
@@ -28,7 +30,8 @@ impl Desktop<'_> {
             .iter()
             .filter(|q| q.stream == stream && q.waiting())
             .collect();
-        if waiting.is_empty() {
+        let count = questions.len() + waiting.len();
+        if count == 0 {
             self.v.tray_heights.remove(&stream);
             return;
         }
@@ -48,15 +51,14 @@ impl Desktop<'_> {
             ui.ctx().request_repaint();
         }
         p.circle_filled(pos2(r.left() + 18., cy), 3.5, t.orange);
-        let heading = if waiting.len() == 1 {
-            if collapsed {
-                format!("1 approval waiting  ·  {}", review::title(waiting[0]))
-            } else {
-                "1 approval waiting".to_owned()
-            }
-        } else {
-            format!("{} approvals waiting", waiting.len())
-        };
+        let mut heading = question::heading(questions.len(), waiting.len());
+        if collapsed && count == 1 {
+            let about = match questions.first() {
+                Some(m) => question::headline(m.question()),
+                None => review::title(waiting[0]).to_owned(),
+            };
+            heading = format!("{heading}  ·  {about}");
+        }
         fit(
             &p,
             r.left() + 30.,
@@ -113,7 +115,9 @@ impl Desktop<'_> {
                     w: r.width() - 20.,
                     y: origin + 10.,
                 };
-                let count = waiting.len();
+                for m in questions {
+                    self.question(&mut page, m, questions);
+                }
                 for q in waiting {
                     let open = self.v.edits.contains_key(&q.id)
                         || self
@@ -146,6 +150,8 @@ impl Desktop<'_> {
         let p = a.ui.painter().clone();
         let box_rect = rect(x, y, w, 99.);
         t.box_at(&p, box_rect, RADIUS_XL);
+        let open = self.s.questions(id);
+        let picks = self.picks(&open);
         let d = draft(self.v, self.s, id);
         if d.sent.is_some() {
             fit(&p, x + 20., y + 28., &d.text, w - 40., 16., "R", t.muted);
@@ -159,6 +165,8 @@ impl Desktop<'_> {
             &mut d.text,
             if id == 0 {
                 "Message The Sorting Hat…"
+            } else if !open.is_empty() {
+                "Answer Lead…"
             } else {
                 "Message Lead…"
             },
@@ -186,11 +194,24 @@ impl Desktop<'_> {
         }
         if ready && (send || enter) {
             d.sent = Some(self.s.next);
-            (self.send)(Command::Send {
-                stream: id,
-                text: d.text.clone(),
-                events: d.events.clone(),
-            });
+            let (stream, text, events) = (id, d.text.clone(), d.events.clone());
+            // The message answers the other questions. Compacting answers none.
+            (self.send)(
+                if picks.is_empty() || text == armageddon_agents::host::COMPACT_CMD {
+                    Command::Send {
+                        stream,
+                        text,
+                        events,
+                    }
+                } else {
+                    Command::Answer {
+                        stream,
+                        picks,
+                        text,
+                        events,
+                    }
+                },
+            );
             field.request_focus();
         }
         let mut references = t.button(
@@ -366,6 +387,8 @@ impl Desktop<'_> {
                 log.push((m.id, Entry::Msg(m)));
             }
         }
+        // Those that wait are pinned above the composer.
+        let asking: Vec<_> = self.s.questions(id).iter().map(|m| m.id).collect();
         let waiting = id == 0 && self.s.events.iter().any(|e| e.pending);
         if log.is_empty() && !waiting {
             let mid = a.x + a.w / 2.;
@@ -409,6 +432,7 @@ impl Desktop<'_> {
         }
         for (_, entry) in log.into_iter().skip(skip) {
             match entry {
+                Entry::Msg(m) if asking.contains(&m.id) => {}
                 Entry::Msg(m) => self.message(a, m),
                 Entry::Sort(b) => self.batch(a, b),
                 Entry::Task(t) => self.task(a, t),

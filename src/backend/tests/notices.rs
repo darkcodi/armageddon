@@ -3,6 +3,7 @@ use super::*;
 use crate::live::tests::notices::{card, open, press, proposals};
 
 mod groups;
+mod questions;
 
 const REFUSED: &str = "Bridge failed or refused this action";
 const MISSED: &str = "Didn’t go through";
@@ -365,7 +366,7 @@ fn lead_asks(s: &mut State, stream: Id, question: &str) {
     let t = s
         .queue(stream, "Lead", "Look into it".into(), vec![])
         .clone();
-    s.ask(&t, question.into()).unwrap();
+    s.ask(&t, question.into(), vec![]).unwrap();
 }
 
 /// A subagent that asked and ended its turn.
@@ -374,7 +375,7 @@ fn subagent_asks(s: &mut State, stream: Id, question: &str) -> Id {
     t.label = "Reviewer".into();
     t.session = session();
     let t = t.clone();
-    s.ask(&t, question.into()).unwrap();
+    s.ask(&t, question.into(), vec![]).unwrap();
     let row = s.tasks.last_mut().unwrap();
     row.status = "Completed".into();
     row.id
@@ -403,7 +404,7 @@ fn a_question_waits_until_you_answer_in_its_workstream() {
     assert!(
         open(&s, "Reply now or wait?")
             .page()
-            .contains(&"Message Lead…")
+            .contains(&"Answer Lead…")
     );
 
     // Neither the other workstream nor the Lead itself answers it.
@@ -578,6 +579,8 @@ fn questions_asked_with_the_real_tool_show_until_they_are_answered() {
     assert_eq!(look.count(), 1);
     assert!(look.dot("Release"));
     assert_eq!(look.group("Questions")[0], "Reply now or wait?");
+    let choices = view.questions(1)[0].choices();
+    assert!(choices.len() == 2 && choices[1].title == "Wait");
 
     // Its answer also has the Lead start a subagent, which asks something itself.
     let question = call("ask_user", serde_json::json!({"question":"Which branch?"}));

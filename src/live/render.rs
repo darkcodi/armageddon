@@ -1,5 +1,6 @@
 // Headless rendering of the same egui frames as the native app.
 use super::*;
+use armageddon_agents::mcp::catalogue::Choice;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::BufWriter;
@@ -132,6 +133,8 @@ pub fn generate(only: &str) -> Result<(), Box<dyn std::error::Error>> {
             ("sorting-hat", Chat(0)),
             ("failed-turn", Chat(checkout)),
             ("lead-working", Chat(checkout)),
+            ("question", Chat(sdk)),
+            ("questions-approval", Chat(checkout)),
             ("sdk-release", Chat(sdk)),
             ("proposals", Queue),
             ("linked-events", Events(Some(checkout))),
@@ -306,6 +309,27 @@ pub fn generate(only: &str) -> Result<(), Box<dyn std::error::Error>> {
                 };
                 preview.notice = task.failure();
                 preview.tasks.push(task);
+            }
+            if name == "question" {
+                let choices = [
+                    ("Reply now", "Say that the fix is in review and lands today"),
+                    (
+                        "Wait for the fix",
+                        "Reply once !118 is merged and on staging",
+                    ),
+                ];
+                let text = "Priya asks whether 2.4 still ships today. Should I **reply in the thread** now or wait for the fix to land?";
+                asked(&mut preview, sdk, &[(text, &choices)]);
+            }
+            if name == "questions-approval" {
+                let branches = ["main", "release/2.4", "release/2.3"].map(|name| (name, ""));
+                let tests = [("Yes", ""), ("No, only the retry budget", "")];
+                let questions: [(&str, &[_]); 2] = [
+                    ("Which release branch should I compare against?", &branches),
+                    ("Should the subagent run the slow tests too?", &tests),
+                ];
+                asked(&mut preview, checkout, &questions);
+                app.picks.insert(preview.next - 1, 1);
             }
             if name == "lead-working" {
                 preview.tasks.push(domain::Task {
@@ -920,6 +944,37 @@ fn searches() -> Result<Vec<(&'static str, State)>, Box<dyn std::error::Error>> 
     Ok(found)
 }
 
+/// What a Lead asks in one turn, before it goes on writing: each question with its choices.
+fn asked(s: &mut State, stream: Id, questions: &[(&str, &[(&str, &str)])]) {
+    let mut add = |author: &str, text: String, ask| {
+        s.next += 1;
+        s.messages.push(domain::Message {
+            id: s.next,
+            stream,
+            at: domain::now(),
+            author: author.into(),
+            text,
+            events: vec![],
+            proposal: None,
+            ask,
+        });
+    };
+    add(
+        "Lead",
+        "Meanwhile I’m reading the pipeline logs.".into(),
+        None,
+    );
+    for (text, choices) in questions {
+        let choices = choices.iter().map(|(title, detail)| Choice {
+            title: (*title).into(),
+            detail: Some((*detail).into()),
+        });
+        let choices: Vec<_> = choices.collect();
+        let text = (*text).to_owned() + &domain::choice_list(&choices);
+        add("Question", text, Some(domain::Ask { turn: 0, choices }));
+    }
+}
+
 fn offline(c: &mut Connection) {
     c.wire = Some(Box::default());
 }
@@ -936,6 +991,7 @@ fn needs_you(s: &mut State, stream: Id, reply: Id) {
             text: text.into(),
             events: vec![],
             proposal: None,
+            ask: None,
         });
     };
     ask(
@@ -1038,6 +1094,7 @@ fn discussion(s: &mut State, stream: Id) -> Id {
         text: json!({"events":rows}).to_string(),
         events: vec![id],
         proposal: None,
+        ask: None,
     };
     s.messages.push(answer);
     id

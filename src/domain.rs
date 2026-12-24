@@ -1,4 +1,5 @@
 //! Value types shared across the desktop and its embedded coordinator.
+use armageddon_agents::mcp::catalogue::Choice;
 use serde::{Deserialize, Serialize};
 use std::{borrow::Cow, collections::BTreeMap};
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -321,6 +322,34 @@ pub struct Message {
     pub text: String,
     pub events: Vec<Id>,
     pub proposal: Option<Id>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask: Option<Ask>,
+}
+/// What a Lead's question has besides its text.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Ask {
+    /// The turn that asked. Its questions wait together.
+    pub turn: Id,
+    /// The text lists them too, for the agents and the chat.
+    pub choices: Vec<Choice>,
+}
+/// How the choices of a question read below it.
+pub fn choice_list(choices: &[Choice]) -> String {
+    let line = |c: &Choice| {
+        let detail = c.detail.as_deref().unwrap_or_default();
+        format!("\n• {} {detail}", c.title)
+    };
+    choices.iter().map(line).collect()
+}
+impl Message {
+    pub fn choices(&self) -> &[Choice] {
+        self.ask.as_ref().map_or(&[], |a| &a.choices)
+    }
+    /// What it asks, without the list of choices.
+    pub fn question(&self) -> &str {
+        let list = choice_list(self.choices());
+        self.text.strip_suffix(&list).unwrap_or(&self.text)
+    }
 }
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Batch {
@@ -1107,10 +1136,15 @@ impl State {
             self.stream(stream).is_some_and(|w| !w.archived)
                 && told.get(&stream).is_none_or(|last| *last < id)
         };
-        // A Lead that asks again has moved on from its earlier question.
-        let mut seen = std::collections::BTreeSet::new();
+        // A Lead that asks again in a later turn has moved on from its earlier questions.
+        let mut last = BTreeMap::new();
         let leads = asked.iter().filter(|m| {
-            !m.text.ends_with(FROM_SUBAGENT) && seen.insert(m.stream) && open(m.stream, m.id)
+            if m.text.ends_with(FROM_SUBAGENT) {
+                return false;
+            }
+            let turn = m.ask.as_ref().map(|a| a.turn);
+            let (id, same) = *last.entry(m.stream).or_insert((m.id, turn));
+            (id == m.id || turn.is_some() && turn == same) && open(m.stream, m.id)
         });
         let children = self.tasks.iter().rev().filter(|t| {
             t.question.as_ref().is_some_and(|q| {
@@ -1132,6 +1166,16 @@ impl State {
                     .map(Waiting::Decision),
             )
             .collect()
+    }
+
+    /// The questions of a workstream's Lead that wait for the person, the first one first.
+    pub fn questions(&self, stream: Id) -> Vec<&Message> {
+        let waiting = self.waiting().into_iter().rev();
+        let asked = waiting.filter_map(|w| match w {
+            Waiting::Question(m) if m.stream == stream => Some(m),
+            _ => None,
+        });
+        asked.collect()
     }
 
     /// Following up with a subagent or compacting the session tells the Lead nothing.
@@ -1276,6 +1320,14 @@ pub enum Command {
     Draft(Id, String, Vec<Id>),
     Send {
         stream: Id,
+        text: String,
+        events: Vec<Id>,
+    },
+    /// Answer a Lead's questions with the choices picked for them, by question, and maybe with
+    /// a message. Without one, every question that waits needs a choice.
+    Answer {
+        stream: Id,
+        picks: BTreeMap<Id, usize>,
         text: String,
         events: Vec<Id>,
     },

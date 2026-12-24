@@ -383,7 +383,14 @@ impl Host {
 }
 
 impl State {
-    pub(in crate::backend) fn ask(&mut self, t: &Task, mut body: String) -> Result<(), String> {
+    pub(in crate::backend) fn ask(
+        &mut self,
+        t: &Task,
+        question: String,
+        choices: Vec<Choice>,
+    ) -> Result<(), String> {
+        let mut body = question + &choice_list(&choices);
+        let mut ask = None;
         if t.role == "Subagent" {
             let row = self
                 .tasks
@@ -392,8 +399,16 @@ impl State {
                 .ok_or("Missing task")?;
             row.question = Some(body.clone());
             body = subagent_question(&t.label, &body);
+        } else {
+            ask = Some(Ask {
+                turn: t.id,
+                choices,
+            });
         }
         self.message(t.stream, "Question", body, vec![], None);
+        if let Some(m) = self.messages.last_mut() {
+            m.ask = ask;
+        }
         Ok(())
     }
 }
@@ -518,11 +533,7 @@ impl ToolHost for Host {
         })
     }
     write_tool!(ask_user, AskUser, Asked, |s, t, a| {
-        let mut body = a.question;
-        for c in a.choices.unwrap_or_default() {
-            body.push_str(&format!("\n• {} {}", c.title, c.detail.unwrap_or_default()));
-        }
-        s.ask(t, body)?;
+        s.ask(t, a.question, a.choices.unwrap_or_default())?;
         Ok(Value::Null)
     });
     write_tool!(spawn_subagent, SpawnSubagent, SubagentSpawned, |s, t, a| {

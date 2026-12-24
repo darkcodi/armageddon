@@ -18,6 +18,7 @@ mod date;
 mod discover;
 mod events;
 mod layout;
+mod question;
 pub(crate) mod render;
 mod review;
 mod settings;
@@ -143,13 +144,15 @@ pub struct Live {
     batches: BTreeSet<Id>,
     latest_batch: Option<Id>,
     tasks: BTreeSet<Id>,
-    /// Chats whose pinned approval tray is collapsed into a single header bar.
+    /// The choices picked for questions, until all that wait in their chat have one.
+    picks: BTreeMap<Id, usize>,
+    /// Chats whose pinned tray is collapsed into a single header bar.
     tray_collapsed: BTreeSet<Id>,
     /// Explicit expand/collapse state for individual pinned approval cards.
     pinned_cards: BTreeMap<Id, bool>,
     /// Inline approved/completed proposal cards explicitly expanded in a chat thread.
     expanded_cards: BTreeSet<Id>,
-    /// Last measured height of the pinned approval tray per chat.
+    /// Last measured height of the pinned tray per chat.
     tray_heights: BTreeMap<Id, f32>,
     /// The turn whose dots stood above the composer last frame.
     working: Option<Id>,
@@ -239,6 +242,7 @@ impl Live {
             batches: BTreeSet::new(),
             latest_batch: None,
             tasks: BTreeSet::new(),
+            picks: BTreeMap::new(),
             tray_collapsed: BTreeSet::new(),
             pinned_cards: BTreeMap::new(),
             expanded_cards: BTreeSet::new(),
@@ -528,12 +532,14 @@ impl Desktop<'_> {
         }
         let max_tray =
             ((composer_top - band - top - 120.).max(120.)).min((composer_top - band - top) * 0.66);
+        let questions = match screen {
+            Chat(id) if chat => self.s.questions(id),
+            _ => vec![],
+        };
         let pinned_count = if chat && let Chat(id) = screen {
-            self.s
-                .proposals
-                .iter()
-                .filter(|q| q.stream == id && q.waiting())
-                .count()
+            let approvals = self.s.proposals.iter();
+            let approvals = approvals.filter(|q| q.stream == id && q.waiting());
+            questions.len() + approvals.count()
         } else {
             0
         };
@@ -647,7 +653,7 @@ impl Desktop<'_> {
             && let Chat(id) = screen
         {
             if let Some(r) = tray_rect {
-                self.approval_tray(ui, &t, id, r, max_tray);
+                self.tray(ui, &t, id, &questions, r, max_tray);
             }
             if let Some(turn) = turn {
                 self.working(ui, &t, turn, rect(x, composer_top - band, width, band));

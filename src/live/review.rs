@@ -225,7 +225,7 @@ impl Desktop<'_> {
     fn questions(&mut self, a: &mut Page, waiting: &[Waiting]) {
         let mut first = true;
         for item in waiting {
-            let (id, question, child) = match item {
+            let (id, text, child) = match item {
                 Waiting::Question(m) => (m.id, m.text.as_str(), None),
                 Waiting::Subagent(t) => (t.id, t.question.as_deref().unwrap_or_default(), Some(t)),
                 Waiting::Decision(_) => continue,
@@ -240,20 +240,10 @@ impl Desktop<'_> {
             if let Some(task) = child {
                 detail.push_str(&format!("   ·   {}", task.label));
             }
-            let preview = plain_text(
-                question
-                    .lines()
-                    .find(|l| !l.trim().is_empty())
-                    .unwrap_or("Question"),
-            );
             if !a.row(
                 &format!("question-{id}"),
                 Icon::Question,
-                if preview.is_empty() {
-                    "Question"
-                } else {
-                    &preview
-                },
+                &question::headline(text),
                 &detail,
                 "Needs answer",
                 a.t.orange,
@@ -265,6 +255,7 @@ impl Desktop<'_> {
                 self.v.go(Agents(item.stream()));
                 self.v.expanded = Some(id);
             } else {
+                self.v.tray_collapsed.remove(&item.stream());
                 self.v.go(Chat(item.stream()));
             }
         }

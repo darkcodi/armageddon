@@ -107,3 +107,121 @@ fn a_long_name_ends_before_the_cost() {
         }
     }
 }
+
+/// What is written below the header, and where.
+fn page(h: &mut Harness) -> Vec<(String, Rect)> {
+    let input = RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, h.size)),
+        ..Default::default()
+    };
+    let mut output = h
+        .ctx
+        .run_ui(input, |ui| h.live.show(ui, &h.state, &mut |_| {}));
+    output.textures_delta.clear();
+    let left = h.live.side_width(h.size.x);
+    let texts = output.shapes.iter().filter_map(|s| match &s.shape {
+        Shape::Text(t) if t.pos.y > 68. && t.pos.x > left => {
+            Some((t.galley.text().to_owned(), t.visual_bounding_rect()))
+        }
+        _ => None,
+    });
+    texts.collect()
+}
+
+/// The texts in the row of the turn with this label, from left to right.
+fn row(h: &mut Harness, label: &str) -> Vec<(String, Rect)> {
+    let mut texts = page(h);
+    let summary = texts.iter().find(|(text, _)| text.contains(label));
+    let y = summary.unwrap_or_else(|| panic!("no {label}: {texts:?}")).1;
+    texts.retain(|(_, r)| (r.center().y - y.center().y).abs() < 8.);
+    texts.sort_by(|a, b| a.1.left().total_cmp(&b.1.left()));
+    texts
+}
+
+#[test]
+fn each_agent_is_listed_with_when_it_was_triggered_and_its_own_cost() {
+    let now = domain::now();
+    let labelled = |label: &str, at, task| Task {
+        label: label.into(),
+        at,
+        ..task
+    };
+    let mut s = state();
+    s.tasks = vec![
+        labelled("first", now - 90_000, turn(10, 5, "Lead", Some(1), 0.5)),
+        labelled("second", now - 3_700, turn(11, 5, "Lead", Some(1), 1.25)),
+        labelled("tiny", now - 60, turn(12, 5, "Subagent", Some(2), 0.004)),
+        Task {
+            cost: None,
+            status: "Running".into(),
+            ..labelled("busy", now, turn(13, 5, "Subagent", Some(3), 0.))
+        },
+    ]
+    .into();
+    let mut h = Harness::new(s);
+    h.live.go(Agents(5));
+    h.frame(vec![]);
+    for (label, at, cost) in [
+        ("first", now - 90_000, Some("$0.50")),
+        // Not that of the whole session, which is $1.25.
+        ("second", now - 3_700, Some("$0.75")),
+        ("tiny", now - 60, Some("<$0.01")),
+        ("busy", now, None),
+    ] {
+        let texts = row(&mut h, label);
+        let texts: Vec<_> = texts.iter().map(|(text, _)| &**text).collect();
+        let at = date::moment(at);
+        let end: Vec<_> = [Some(&*at), cost].into_iter().flatten().collect();
+        let shown = texts.iter().filter(|text| **text != "Stop").skip(2);
+        assert_eq!(shown.copied().collect::<Vec<_>>(), end, "{texts:?}");
+    }
+    // The times stand in line, whatever was spent.
+    let time = |h: &mut Harness, label, at| {
+        let texts = row(h, label);
+        let time = texts.iter().find(|(text, _)| *text == date::moment(at));
+        time.unwrap().1.right()
+    };
+    let first = time(&mut h, "first", now - 90_000);
+    assert!((first - time(&mut h, "tiny", now - 60)).abs() < 2.);
+
+    // An open one doesn't repeat it, and a chat goes on without.
+    h.live.tasks.insert(10);
+    let texts = page(&mut h);
+    let again = timestamp(now - 90_000);
+    assert!(texts.iter().all(|(text, _)| *text != again), "{texts:?}");
+    h.live.go(Chat(5));
+    h.frame(vec![]);
+    let texts = page(&mut h);
+    assert!(texts.iter().any(|(t, _)| t.contains("busy")), "{texts:?}");
+    let at = date::moment(now);
+    assert!(texts.iter().all(|(text, _)| *text != at), "{texts:?}");
+}
+
+#[test]
+fn a_long_task_ends_before_its_time_and_cost() {
+    let long = "Compare the retry budget on main with the one in the release branch ".repeat(3);
+    for status in ["Completed", "Failed", "Running"] {
+        let mut s = state();
+        let task = Task {
+            status: status.into(),
+            label: long.clone(),
+            // Another year takes the most room.
+            at: domain::now() - 400 * 86_400,
+            ..turn(10, 5, "Subagent", Some(1), 123.45)
+        };
+        s.tasks = vec![task].into();
+        let mut h = Harness::new(s);
+        for (width, side) in [(1220., SIDE), (960., SIDE), (960., SIDE_MAX)] {
+            h.size = vec2(width, 650.);
+            h.live.side = side;
+            h.live.go(Agents(5));
+            h.frame(vec![]);
+            let texts = row(&mut h, "$123.45");
+            assert_eq!(texts[0].0, "Subagent", "{texts:?}");
+            assert!(texts.len() >= 4, "{texts:?}");
+            for pair in texts.windows(2) {
+                assert!(pair[0].1.right() < pair[1].1.left(), "{texts:?}");
+            }
+        }
+    }
+}

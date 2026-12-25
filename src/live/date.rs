@@ -475,6 +475,11 @@ pub(super) fn clock(at: Time) -> String {
     at.unwrap_or_default()
 }
 
+/// "Nov 1, 14:05", and the year if it is another one.
+pub(super) fn moment(at: Time) -> String {
+    format!("{}, {}", short(at), clock(at))
+}
+
 /// "Nov 14 – Nov 16", both included, or "Nov 14, 09:00 – 12:00" for a part of one.
 pub(super) fn range(window: crate::scans::Window) -> String {
     let (from, to) = (window.from, window.to);
@@ -484,7 +489,7 @@ pub(super) fn range(window: crate::scans::Window) -> String {
     } else if day(from).and_then(start) == Some(from) && day(to) != day(last) {
         short(from)
     } else {
-        format!("{}, {} – {}", short(from), clock(from), clock(to))
+        format!("{} – {}", moment(from), clock(to))
     }
 }
 

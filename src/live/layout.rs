@@ -237,6 +237,15 @@ pub(super) fn primary(ready: bool) -> ButtonStyle {
     }
 }
 
+/// An amount in dollars, to the cent.
+pub(super) fn dollars(amount: f64) -> String {
+    if amount < 0.01 {
+        "<$0.01".into()
+    } else {
+        format!("${amount:.2}")
+    }
+}
+
 pub(super) fn timestamp(seconds: i64) -> String {
     chrono::DateTime::from_timestamp(seconds, 0)
         .map(|date| {

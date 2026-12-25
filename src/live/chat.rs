@@ -446,7 +446,7 @@ impl Desktop<'_> {
                 Entry::Msg(m) if asking.contains(&m.id) => {}
                 Entry::Msg(m) => self.message(a, m),
                 Entry::Sort(b) => self.batch(a, b),
-                Entry::Task(t) => self.task(a, t),
+                Entry::Task(t) => self.task(a, t, None),
                 Entry::Find(d) => self.find_card(a, d),
             }
         }
@@ -840,6 +840,8 @@ impl Desktop<'_> {
             "Agents",
             "Review Lead’s turns and delegated tasks in this workstream.",
         );
+        let costs = self.s.costs().filter(|(t, _)| t.stream == id);
+        let costs: BTreeMap<Id, f64> = costs.map(|(t, cost)| (t.id, cost)).collect();
         let mut tasks = self
             .s
             .tasks
@@ -851,11 +853,14 @@ impl Desktop<'_> {
             a.note("No tasks yet.");
         }
         for t in tasks {
-            self.task(a, t);
+            let cost = costs.get(&t.id).map(|cost| dollars(*cost));
+            self.task(a, t, Some(&cost.unwrap_or_default()));
         }
     }
 
-    fn task(&mut self, a: &mut Page, task: &Task) {
+    /// `cost` is for the list of agents, whose rows end with when each was triggered and what it
+    /// cost, or nothing if that isn't known.
+    fn task(&mut self, a: &mut Page, task: &Task, cost: Option<&str>) {
         let (t, x, y, w, p) = (a.t, a.x, a.y, a.w, a.ui.painter().clone());
         let open = self.v.tasks.contains(&task.id);
         let done = task.status == "Completed";
@@ -892,12 +897,21 @@ impl Desktop<'_> {
             format!("{status}  ·  {}", task.label)
         };
         let summary_x = x + 41. + role_w + 12.;
+        let mut end = x + width - 37.;
+        if let Some(cost) = cost {
+            right(&p, end, y + 20., cost, 13., t.subtle);
+            // Most amounts fit in this, which keeps the times in line.
+            end -= measure(&p, cost, 13., "R").max(44.) + 14.;
+            let at = date::moment(task.at);
+            right(&p, end, y + 20., &at, 13., t.subtle);
+            end -= measure(&p, &at, 13., "R") + 14.;
+        }
         fit(
             &p,
             summary_x,
             y + 20.,
             &summary,
-            (x + width - 37. - summary_x).max(0.),
+            (end - summary_x).max(0.),
             14.,
             "R",
             if retry { t.danger } else { t.muted },
@@ -934,7 +948,9 @@ impl Desktop<'_> {
         if open {
             a.x += 41.;
             a.w -= 41.;
-            a.note(&timestamp(task.at));
+            if cost.is_none() {
+                a.note(&timestamp(task.at));
+            }
             if !task.model.is_empty() {
                 let mut details = task.model.clone();
                 if !task.version.is_empty() {

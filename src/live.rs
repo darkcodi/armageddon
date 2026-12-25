@@ -28,7 +28,7 @@ mod slack;
 pub(crate) mod start;
 
 use bridge::BridgeEdit;
-use layout::{Page, primary, timestamp};
+use layout::{Page, dollars, primary, timestamp};
 
 /// The sidebar's width while it shows names, until someone drags its edge.
 const SIDE: f32 = 264.;
@@ -866,11 +866,7 @@ impl Desktop<'_> {
     /// where it begins.
     fn spent(&self, ui: &Ui, t: &Theme, x: f32, end: f32, stream: Id) -> f32 {
         let spent = self.s.spent(stream);
-        let text = if spent < 0.01 {
-            "<$0.01".to_owned()
-        } else {
-            format!("${spent:.2}")
-        };
+        let text = dollars(spent);
         let p = ui.painter();
         let width = measure(p, &text, 14., "M");
         let r = rect(end - 10. - width, 16., width, BTN_MD);

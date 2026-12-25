@@ -219,6 +219,47 @@ fn slot_clock(seconds: Time) -> String {
         .unwrap_or_default()
 }
 
+/// How often it scans, when it last did and when it will again. The countdown comes last, so
+/// its digits move nothing.
+fn schedule(c: &Connection, now: Time) -> String {
+    let mut parts = vec![match c.interval {
+        1 => "Every minute".to_owned(),
+        n => format!("Every {n} minutes"),
+    }];
+    if c.last_scan != 0 {
+        parts.push(format!("Last scan {}", scan_clock(c.last_scan, now)));
+    }
+    if let Some(next) = c.next_scan() {
+        parts.push(match next - now {
+            ..=0 => "Next scan due".to_owned(),
+            left => format!("Next in {}", countdown(left)),
+        });
+    }
+    parts.join("  ·  ")
+}
+
+/// The day is only worth its room when it isn't today.
+fn scan_clock(at: Time, now: Time) -> String {
+    let local = |seconds| {
+        chrono::DateTime::from_timestamp(seconds, 0).map(|t| t.with_timezone(&chrono::Local))
+    };
+    let (Some(at), Some(now)) = (local(at), local(now)) else {
+        return String::new();
+    };
+    let today = at.date_naive() == now.date_naive();
+    at.format(if today { "%H:%M" } else { "%b %-d, %H:%M" })
+        .to_string()
+}
+
+fn countdown(seconds: Time) -> String {
+    let (h, m, s) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+    if h == 0 {
+        format!("{m}:{s:02}")
+    } else {
+        format!("{h}:{m:02}:{s:02}")
+    }
+}
+
 fn status_note(c: &Connection) -> Option<&str> {
     let s = c.status.trim();
     if s.is_empty()
@@ -269,16 +310,7 @@ impl Desktop<'_> {
             } else if c.status == "Scanning…" {
                 "Scanning now…".into()
             } else {
-                let interval = format!(
-                    "Scanning every {} minute{}",
-                    c.interval,
-                    if c.interval == 1 { "" } else { "s" }
-                );
-                if c.last_scan == 0 {
-                    interval
-                } else {
-                    format!("{interval}  ·  Last scan {}", timestamp(c.last_scan))
-                }
+                schedule(c, domain::now())
             };
             label(&p, a.x, a.y + 47., &info, 14., "R", t.muted);
             a.y += 79.;
@@ -533,6 +565,34 @@ mod tests {
         assert_eq!(bar.notes[47], None);
         assert_eq!(bar.slots[46], Slot::Gap);
         assert_eq!(bar.events, 4);
+    }
+
+    #[test]
+    fn the_schedule_ends_with_the_time_left_until_the_next_scan() {
+        let noon = chrono::Local::now()
+            .date_naive()
+            .and_hms_opt(12, 0, 0)
+            .unwrap()
+            .and_local_timezone(chrono::Local)
+            .earliest()
+            .unwrap()
+            .timestamp();
+        let mut c = connection(2, &["errors=index=app"]);
+        assert_eq!(schedule(&c, noon), "Every 2 minutes");
+        c.last_scan = noon - 36;
+        assert_eq!(
+            schedule(&c, noon),
+            "Every 2 minutes  ·  Last scan 11:59  ·  Next in 1:24"
+        );
+        assert!(schedule(&c, noon + 83).ends_with("Next in 0:01"));
+        assert!(schedule(&c, noon + 84).ends_with("Next scan due"));
+        c.interval = 1;
+        assert!(schedule(&c, noon).starts_with("Every minute  ·  "));
+
+        // Yesterday at noon needs its day.
+        let day = scan_clock(noon - 86_400, noon);
+        assert!(day.ends_with(":00") && day.contains(", "), "{day}");
+        assert_eq!(countdown(3600 + 62), "1:01:02");
     }
 
     #[test]

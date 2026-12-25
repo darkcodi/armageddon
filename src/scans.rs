@@ -415,6 +415,48 @@ impl Connection {
         watch.health(self.interval, at)
     }
 
+    /// The bridge began a scan of `scope` by itself, and its report is recorded. The next one
+    /// begins an interval after this one began, or at once while it catches up.
+    pub fn scan_began(&mut self, scope: &str, began: Time, at: Time) {
+        let catching_up = self.watches.get(scope).is_some_and(|w| w.next_due <= at);
+        let Some(wire) = &mut self.wire else { return };
+        let interval = wire
+            .hello
+            .as_ref()
+            .and_then(|h| h.scopes.iter().find(|d| d.id.as_str() == scope))
+            .and_then(|d| d.interval_seconds);
+        if let Some(seconds) = interval {
+            let next = if catching_up {
+                at
+            } else {
+                // The bridge's clock may be wrong.
+                began.min(at).saturating_add(i64::from(seconds))
+            };
+            wire.next.insert(scope.to_owned(), next);
+        }
+    }
+
+    /// When the next scheduled scan begins, as far as anybody can tell. In the past, it is due.
+    pub fn next_scan(&self) -> Option<Time> {
+        use armageddon_proto::BridgeState;
+        if !self.enabled {
+            return None;
+        }
+        let Some(wire) = &self.wire else {
+            return (self.last_scan != 0).then(|| self.last_scan + i64::from(self.interval) * 60);
+        };
+        let hello = wire.hello.as_ref()?;
+        if !wire.online || !matches!(hello.state, BridgeState::Ok | BridgeState::Degraded) {
+            return None;
+        }
+        hello
+            .scopes
+            .iter()
+            .filter(|d| d.interval_seconds.is_some())
+            .filter_map(|d| wire.next.get(d.id.as_str()).copied())
+            .min()
+    }
+
     pub fn scan_due(&self, at: Time) -> bool {
         if self.wire.is_some() {
             return false;

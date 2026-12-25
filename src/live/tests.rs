@@ -1173,6 +1173,64 @@ fn bridge_coverage_shows_up_to_date_when_complete_report_arrives_after_window_en
 }
 
 #[test]
+fn bridge_coverage_counts_down_to_the_next_scan() {
+    let now = domain::now();
+    let hello: armageddon_proto::Hello = serde_json::from_value(serde_json::json!({
+        "protocol": "1.0",
+        "bridge": {"name": "GitLab", "version": "1"},
+        "base_url": "http://127.0.0.1:8888",
+        "system": "gitlab",
+        "state": "ok",
+        "scopes": [{"id": "mine", "kind": "author", "label": "My merge requests", "interval_seconds": 300}],
+        "event_kinds": [],
+        "action_kinds": [],
+        "request_kinds": [{"kind": "scan"}]
+    }))
+    .unwrap();
+    let mut c = Connection {
+        id: 6,
+        name: "GitLab".into(),
+        source: Source::Protocol,
+        scopes: vec!["mine".into()],
+        interval: 5,
+        enabled: true,
+        status: "Ready".into(),
+        last_scan: now,
+        wire: Some(Box::new(domain::Registration {
+            mode: domain::BridgeMode::Builtin(Source::GitLab),
+            hello: Some(hello),
+            online: true,
+            next: [("mine".into(), now + 200)].into(),
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    c.prepare_scans(now - 3, false);
+    let mut s = state();
+    s.connections.push(c);
+    let mut h = Harness::new(s);
+    h.label("Settings");
+    h.frame(vec![]);
+    h.label("GitLab");
+    let mut line = |change: &dyn Fn(&mut Connection)| {
+        change(h.state.connections.iter_mut().find(|c| c.id == 6).unwrap());
+        let labels = h.frame(vec![]);
+        let line = labels.iter().find(|(s, _)| s.starts_with("Every 5 min"));
+        line.map(|(s, _)| s.clone())
+    };
+    let shown = line(&|_| {}).unwrap();
+    assert!(shown.contains("  ·  Last scan "), "{shown}");
+    assert!(shown.contains("  ·  Next in 3:"), "{shown}");
+    let due = |c: &mut Connection| {
+        c.wire.as_mut().unwrap().next.insert("mine".into(), now);
+    };
+    assert!(line(&due).unwrap().ends_with("  ·  Next scan due"));
+    let away = |c: &mut Connection| c.wire.as_mut().unwrap().online = false;
+    assert!(!line(&away).unwrap().contains("Next"));
+    assert_eq!(line(&|c| c.enabled = false), None);
+}
+
+#[test]
 fn bridge_coverage_recent_scans_is_capped_at_ten_compact_rows() {
     let now = domain::now();
     let scope = "errors=index=app";

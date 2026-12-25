@@ -16,6 +16,10 @@ pub struct Registration {
     pub settings: Option<armageddon_proto::SettingsGet>,
     #[serde(skip)]
     pub online: bool,
+    /// When the bridge begins the next scan of each place. A bridge that starts again has
+    /// forgotten it, and scans at once.
+    #[serde(skip)]
+    pub next: BTreeMap<String, Time>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

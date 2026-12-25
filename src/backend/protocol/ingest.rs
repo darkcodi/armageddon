@@ -215,6 +215,9 @@ fn hello(s: &mut State, id: Id, mut h: p::Hello) -> Result<Value, ApiError> {
         .max(1);
     c.status = status(h.state, h.message.clone());
     w.hello = Some(h);
+    if !w.online {
+        w.next.clear();
+    }
     w.online = true;
     c.wire = Some(w);
     let at = now();
@@ -523,6 +526,7 @@ pub(super) fn apply(s: &mut State, id: Id, push: Push) -> Result<Value, ApiError
             let (c, mut w) = connection(s, id).map_err(|_| ApiError(Code::Unauthorized))?;
             let at = now();
             let mut reports = vec![];
+            let mut began = vec![];
             for r in scans {
                 let scope = r.scope.to_string();
                 response.accepted += 1;
@@ -547,6 +551,10 @@ pub(super) fn apply(s: &mut State, id: Id, push: Push) -> Result<Value, ApiError
                         .and_modify(|end| *end = (*end).max(to))
                         .or_insert(to);
                 }
+                // A scan that somebody asked for doesn't move the bridge's own schedule.
+                if r.request_id.is_none() {
+                    began.push((scope.clone(), r.started_at.as_jiff().as_second()));
+                }
                 reports.push(Coverage {
                     scope,
                     window: Some(crate::scans::Window {
@@ -570,6 +578,9 @@ pub(super) fn apply(s: &mut State, id: Id, push: Push) -> Result<Value, ApiError
             c.wire = Some(w);
             if !reports.is_empty() {
                 c.record_scans(reports, at);
+            }
+            for (scope, started) in began {
+                c.scan_began(&scope, started, at);
             }
             return Ok(json!(response));
         }

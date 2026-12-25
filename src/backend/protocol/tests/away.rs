@@ -127,6 +127,81 @@ fn starts() -> [Value; 3] {
     ]
 }
 
+/// The countdown on its page follows the bridge's own schedule.
+#[test]
+fn the_next_scan_is_an_interval_after_the_last_one_began() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = watching(dir.path());
+    let start = now();
+    let mut n = 0;
+    let mut report = |s: &mut State, scope: &str, began: Time, to: Time, request: Option<&str>| {
+        n += 1;
+        let mut report = json!({
+            "scan_id":format!("next-{n}"),"scope":scope,"window":{"from":time(to-1200),"to":time(to)},
+            "status":"complete","events":0,"started_at":time(began),"finished_at":time(began.max(now()))
+        });
+        if let Some(request) = request {
+            report["request_id"] = json!(request);
+        }
+        let answer = push(s, "/v1/scans", &json!({"scans":[report]})).unwrap();
+        assert_eq!(answer["accepted"], 1);
+    };
+    let next = |s: &State| s.connections[0].next_scan();
+
+    // The scans took a while. They count from their beginning, and the earliest place is next.
+    report(&mut s, "one", start - 40, start - 40, None);
+    report(&mut s, "two", start - 30, start - 30, None);
+    assert_eq!(next(&s), Some(start - 40 + 300));
+
+    // Scan now doesn't move the schedule.
+    let request = "req_00000000000000000000000000";
+    let request_id = request.try_into().unwrap();
+    s.connections[0].wire.as_mut().unwrap().scan = Some(request_id);
+    report(&mut s, "one", start, start, Some(request));
+    assert_eq!(next(&s), Some(start - 40 + 300));
+
+    // The same hello again changes nothing, and a clock that is ahead can't delay it for long.
+    let rooms = [room("one", "One"), room("two", "Two")];
+    greet(&mut s, &signed_in(&rooms));
+    assert_eq!(next(&s), Some(start - 40 + 300));
+    report(&mut s, "one", start + 9000, start, None);
+    report(&mut s, "two", start + 9000, start, None);
+    assert!((start + 300..=now() + 300).contains(&next(&s).unwrap()));
+
+    // Nobody knows while it is paused or can't reach its service.
+    s.connections[0].enabled = false;
+    assert_eq!(next(&s), None);
+    s.connections[0].enabled = true;
+    greet(&mut s, &offline());
+    assert_eq!(next(&s), None);
+    greet(&mut s, &signed_in(&rooms));
+    assert!(next(&s).is_some());
+
+    // It has started again, and says when it scans with its first report.
+    s.recover();
+    assert_eq!(next(&s), None);
+    greet(&mut s, &signed_in(&rooms));
+    assert_eq!(next(&s), None);
+    report(&mut s, "one", start - 5, start - 5, None);
+    assert_eq!(next(&s), Some(start - 5 + 300));
+
+    // A place without an interval is never scanned by itself.
+    let mut quiet = rooms;
+    quiet[0]["interval_seconds"] = Value::Null;
+    greet(&mut s, &signed_in(&quiet));
+    assert_eq!(next(&s), None);
+}
+
+#[test]
+fn a_bridge_that_catches_up_scans_again_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = watching(dir.path());
+    s.connections[0].watches.clear();
+    s.connections[0].prepare_scans(now() - 7200, false);
+    scanned(&mut s, "one", now() - 7200, now() - 3600);
+    assert!(s.connections[0].next_scan().unwrap() <= now());
+}
+
 #[test]
 fn permissions_outlast_an_offline_start_and_new_names() {
     let dir = tempfile::tempdir().unwrap();

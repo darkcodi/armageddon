@@ -16,6 +16,16 @@ fn draft<'a>(v: &'a mut Live, s: &State, id: Id) -> &'a mut Composer {
     })
 }
 
+/// What a turn's row shows only in the list of agents.
+struct Listed {
+    /// Counts from the oldest turn, so it stays the same when more come in.
+    number: usize,
+    /// The room for the numbers, left of the row's own content.
+    room: f32,
+    /// Empty if it isn't known.
+    cost: String,
+}
+
 impl Desktop<'_> {
     /// What waits for the person in this chat, pinned above the composer.
     pub(super) fn tray(
@@ -867,25 +877,32 @@ impl Desktop<'_> {
         );
         let costs = self.s.costs().filter(|(t, _)| t.stream == id);
         let costs: BTreeMap<Id, f64> = costs.map(|(t, cost)| (t.id, cost)).collect();
-        let mut tasks = self
-            .s
-            .tasks
-            .iter()
-            .rev()
+        let tasks = self.s.tasks.iter();
+        let tasks: Vec<_> = tasks
             .filter(|t| t.stream == id && t.review.is_none())
-            .peekable();
-        if tasks.peek().is_none() {
+            .collect();
+        if tasks.is_empty() {
             a.note("No tasks yet.");
         }
-        for t in tasks {
+        let widest = "0".repeat(tasks.len().to_string().len());
+        let room = measure(a.ui.painter(), &widest, 13., "R") + 11.;
+        a.x += room;
+        a.w -= room;
+        for (i, t) in tasks.into_iter().enumerate().rev() {
             let cost = costs.get(&t.id).map(|cost| dollars(*cost));
-            self.task(a, t, Some(&cost.unwrap_or_default()));
+            let listed = Listed {
+                number: i + 1,
+                room,
+                cost: cost.unwrap_or_default(),
+            };
+            self.task(a, t, Some(&listed));
         }
+        a.x -= room;
+        a.w += room;
     }
 
-    /// `cost` is for the list of agents, whose rows end with when each was triggered and what it
-    /// cost, or nothing if that isn't known.
-    fn task(&mut self, a: &mut Page, task: &Task, cost: Option<&str>) {
+    /// In the list of agents a row also has its number, when it was triggered and what it cost.
+    fn task(&mut self, a: &mut Page, task: &Task, listed: Option<&Listed>) {
         let (t, x, y, w, p) = (a.t, a.x, a.y, a.w, a.ui.painter().clone());
         let open = self.v.tasks.contains(&task.id);
         let done = task.status == "Completed";
@@ -894,12 +911,17 @@ impl Desktop<'_> {
             && (!retry || task.role != "Sort")
             && !self.s.stream(task.stream).is_some_and(|s| s.archived);
         let width = if control { w - 109. } else { w };
-        if t.hit(a.ui, rect(x, y, width, 39.), &format!("task-{}", task.id)) {
+        let room = listed.map_or(0., |l| l.room);
+        let row = rect(x - room, y, width + room, 39.);
+        if t.hit(a.ui, row, &format!("task-{}", task.id)) {
             if open {
                 self.v.tasks.remove(&task.id);
             } else {
                 self.v.tasks.insert(task.id);
             }
+        }
+        if let Some(l) = listed {
+            right(&p, x - 3., y + 20., &l.number.to_string(), 13., t.subtle);
         }
         let at = pos2(x + 15., y + 20.);
         if task.working() {
@@ -923,24 +945,27 @@ impl Desktop<'_> {
         };
         let summary_x = x + 41. + role_w + 12.;
         let mut end = x + width - 37.;
-        if let Some(cost) = cost {
-            right(&p, end, y + 20., cost, 13., t.subtle);
+        if let Some(l) = listed {
+            right(&p, end, y + 20., &l.cost, 13., t.subtle);
             // Most amounts fit in this, which keeps the times in line.
-            end -= measure(&p, cost, 13., "R").max(44.) + 14.;
+            end -= measure(&p, &l.cost, 13., "R").max(44.) + 14.;
             let at = date::moment(task.at);
             right(&p, end, y + 20., &at, 13., t.subtle);
             end -= measure(&p, &at, 13., "R") + 14.;
         }
-        fit(
-            &p,
-            summary_x,
-            y + 20.,
-            &summary,
-            (end - summary_x).max(0.),
-            14.,
-            "R",
-            if retry { t.danger } else { t.muted },
-        );
+        // With less room than this, even the dots of a shortened one run into what comes next.
+        if end - summary_x > 12. {
+            fit(
+                &p,
+                summary_x,
+                y + 20.,
+                &summary,
+                end - summary_x,
+                14.,
+                "R",
+                if retry { t.danger } else { t.muted },
+            );
+        }
         icon(
             &p,
             if open { Icon::Down } else { Icon::Arrow },
@@ -973,7 +998,7 @@ impl Desktop<'_> {
         if open {
             a.x += 41.;
             a.w -= 41.;
-            if cost.is_none() {
+            if listed.is_none() {
                 a.note(&timestamp(task.at));
             }
             if !task.model.is_empty() {

@@ -1400,7 +1400,7 @@ impl Desktop<'_> {
             for row in &listed {
                 let stream = match *row {
                     Listed::Stream(stream) => stream,
-                    Listed::Group(name, folded, waits) => {
+                    Listed::Group(name, count, folded, waits) => {
                         let at = cy - 4.;
                         zones.push((name, Rect::NOTHING));
                         cover(&mut zones, rect(13., at - 14., w - 26., 28.), area);
@@ -1408,7 +1408,7 @@ impl Desktop<'_> {
                         if matches!(dragged, Some(Dragged::Group(group)) if group == name) {
                             ui.multiply_opacity(0.4);
                         }
-                        if group_heading(ui, t, w, at, name, folded) {
+                        if group_heading(ui, t, w, at, (name, count), folded) {
                             if folded {
                                 self.v.folded.remove(name);
                             } else {
@@ -1754,8 +1754,8 @@ fn group_width(p: &Painter, group: &str) -> f32 {
 /// A row of the sidebar's list of workstreams.
 enum Listed<'a> {
     Stream(&'a domain::Workspace),
-    /// A group's name, whether its workstreams are hidden and whether one of them waits.
-    Group(&'a str, bool, bool),
+    /// A group's name, how many workstreams it has, whether they are hidden and whether one waits.
+    Group(&'a str, usize, bool, bool),
 }
 
 const GROUP_ROW: f32 = 34.;
@@ -1777,7 +1777,7 @@ fn listed<'a>(
         let waits = streams
             .iter()
             .any(|w| waiting.iter().any(|item| item.stream() == w.id));
-        rows.push(Listed::Group(group, hidden, waits));
+        rows.push(Listed::Group(group, streams.len(), hidden, waits));
         let shown = streams
             .into_iter()
             .filter(|w| !hidden || open == Some(w.id));
@@ -1848,9 +1848,16 @@ fn scroll_at_edge(ui: &Ui, area: Rect) {
     ui.ctx().request_repaint();
 }
 
-/// The heading of a group in the sidebar. A click hides its workstreams or shows them again, and
-/// a drag moves the group.
-fn group_heading(ui: &Ui, t: &Theme, w: f32, cy: f32, name: &str, folded: bool) -> bool {
+/// The heading of a group in the sidebar: its name and how many workstreams it has. A click hides
+/// them or shows them again, and a drag moves the group.
+fn group_heading(
+    ui: &Ui,
+    t: &Theme,
+    w: f32,
+    cy: f32,
+    (name, count): (&str, usize),
+    folded: bool,
+) -> bool {
     let p = ui.painter();
     let full = w > 100.;
     let r = rect(13., cy - 14., w - 26., 28.);
@@ -1873,15 +1880,19 @@ fn group_heading(ui: &Ui, t: &Theme, w: f32, cy: f32, name: &str, folded: bool) 
     if full {
         let glyph = if folded { Icon::Arrow } else { Icon::Down };
         icon(p, glyph, pos2(r.left() + 13., cy), 13., t.subtle);
-        fit(p, r.left() + 28., cy, name, w - 98., 13., "M", t.subtle);
+        // A long name is cut, so that the number still shows, clear of the dot.
+        let left = r.left() + 28.;
+        let number = count.to_string();
+        let room = w - 84. - measure(p, &number, 13., "R");
+        fit(p, left, cy, name, room, 13., "M", t.subtle);
+        let end = left + measure(p, name, 13., "M").min(room);
+        label(p, end + 7., cy, &number, 13., "R", t.subtle);
     } else {
         p.hline(r.left() + 8.0..=r.right() - 8., cy, (1., t.line));
     }
-    let tip = if folded {
-        format!("{name} · Show workstreams")
-    } else {
-        format!("{name} · Hide workstreams")
-    };
+    let does = if folded { "Show" } else { "Hide" };
+    let s = if count == 1 { "" } else { "s" };
+    let tip = format!("{name} · {does} {count} workstream{s}");
     row.on_hover_text(tip).clicked()
 }
 

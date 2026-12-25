@@ -77,6 +77,76 @@ fn the_sidebar_shows_each_group_with_its_workstreams() {
     assert!(find(&mut h, "Platform", true).is_none());
 }
 
+/// The number in the heading of a group in the sidebar, and where it is.
+fn number(h: &mut Harness, group: &str) -> (String, Pos2) {
+    let name = at(h, group, true);
+    let labels = h.frame(vec![]);
+    let mut row = labels
+        .into_iter()
+        .filter(|(t, p)| t != group && p.x < SIDE && (p.y - name.y).abs() < 4.);
+    let number = row.next().unwrap_or_else(|| panic!("no number: {group}"));
+    assert!(number.1.x > name.x, "{number:?} at {name}");
+    assert_eq!(row.next(), None);
+    number
+}
+
+#[test]
+fn each_group_shows_how_many_workstreams_it_has() {
+    let mut h = grouped();
+    assert_eq!(number(&mut h, "Payments").0, "2");
+    assert_eq!(number(&mut h, "Platform").0, "1");
+
+    // Hidden workstreams count too, also while the open one still shows.
+    press(&mut h, "Payments", true);
+    assert_eq!(number(&mut h, "Payments").0, "2");
+    h.live.go(Chat(6));
+    assert_eq!(number(&mut h, "Payments").0, "2");
+
+    // Archived ones don't.
+    h.state.streams[2].archived = true;
+    assert_eq!(number(&mut h, "Payments").0, "1");
+}
+
+#[test]
+fn a_long_group_name_leaves_room_for_its_number() {
+    let mut h = grouped();
+    let long = "Payments, refunds and everything else about money";
+    for stream in &mut h.state.streams {
+        stream.group = long.into();
+    }
+    for id in 100..200 {
+        h.state.streams.push(Workspace {
+            id,
+            group: long.into(),
+            ..Default::default()
+        });
+    }
+    let count = h.state.streams.len().to_string();
+    for side in [SIDE_MIN, SIDE] {
+        h.live.side = side;
+        let (text, at) = number(&mut h, long);
+        assert_eq!(text, count);
+        // Clear of the dot for one that waits.
+        assert!(at.x + 12. < side - 29., "{at} in {side}");
+    }
+}
+
+#[test]
+fn the_number_of_a_group_among_the_icons_is_in_its_tip() {
+    let mut h = grouped();
+    let payments = at(&mut h, "Payments", true).y;
+    let platform = at(&mut h, "Platform", true).y;
+    h.live.small = true;
+    for (y, tip) in [
+        (payments, "Payments · Hide 2 workstreams"),
+        (platform, "Platform · Hide 1 workstream"),
+    ] {
+        h.frame(vec![Event::PointerMoved(pos2(34., y))]);
+        let shown = (0..90).any(|_| h.frame(vec![]).iter().any(|(t, _)| t == tip));
+        assert!(shown, "{tip}");
+    }
+}
+
 #[test]
 fn a_workstream_moves_to_a_group_from_its_header() {
     let mut h = grouped();

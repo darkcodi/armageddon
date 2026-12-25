@@ -2,6 +2,7 @@ use super::*;
 use std::time::Instant;
 
 mod answers;
+mod calls;
 mod costs;
 mod failures;
 mod folders;

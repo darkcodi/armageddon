@@ -151,6 +151,7 @@ pub fn generate(only: &str) -> Result<(), Box<dyn std::error::Error>> {
             ("sorting-hat", Chat(0)),
             ("failed-turn", Chat(checkout)),
             ("lead-working", Chat(checkout)),
+            ("mcp-calls", Chat(sdk)),
             ("message-long", Chat(checkout)),
             ("message-long-small", Chat(checkout)),
             ("question", Chat(sdk)),
@@ -795,6 +796,9 @@ pub fn generate(only: &str) -> Result<(), Box<dyn std::error::Error>> {
                 }
                 preview.proposals.push(card);
             }
+            if name == "mcp-calls" {
+                mcp_calls(&mut preview, sdk, &mut app);
+            }
             if name == "permission" {
                 preview.proposals.push(Proposal {
                     id: state.next + 1,
@@ -951,6 +955,48 @@ pub fn generate(only: &str) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     Ok(())
+}
+
+/// Calls of a turn to two MCP servers, with one card and one input open.
+fn mcp_calls(s: &mut State, stream: Id, app: &mut Live) {
+    let id = |s: &mut State| {
+        s.next += 1;
+        s.next
+    };
+    let task = id(s);
+    s.tasks.push(domain::Task {
+        id: task,
+        stream,
+        role: "Lead".into(),
+        status: "Running".into(),
+        ..Default::default()
+    });
+    let mut add = |server: &str, tool: &str, input, ok| {
+        let id = id(s);
+        s.calls.push(domain::Call {
+            id,
+            stream,
+            task,
+            server: server.into(),
+            tool: tool.into(),
+            input: format!("{input:#}"),
+            ok,
+            ..Default::default()
+        });
+        id
+    };
+    let none = || serde_json::json!({});
+    for tool in ["get_team", "list_issues", "get_issue"] {
+        add("linear", tool, none(), Some(true));
+    }
+    add("notes", "search", none(), Some(true));
+    let first = add("linear", "list_issues", none(), Some(true));
+    let fields = serde_json::json!({"id": "PAY-42", "comments": true});
+    let open = add("linear", "get_issue", fields, Some(false));
+    add("linear", "list_comments", none(), Some(true));
+    add("notes", "add", none(), None);
+    app.expanded_cards.insert(first);
+    app.call_inputs.insert(open);
 }
 
 /// The first draft of the demo with a possible match taken in, and an event of another workstream.

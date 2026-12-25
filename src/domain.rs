@@ -921,6 +921,34 @@ impl Task {
         )
     }
 }
+/// A call to one of the person's own MCP servers, for the chat. Other tools have none.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Call {
+    pub id: Id,
+    pub stream: Id,
+    /// The turn that made it.
+    pub task: Id,
+    /// Claude Code's name for it, which only this turn knows.
+    pub key: String,
+    pub server: String,
+    pub tool: String,
+    /// How its input begins.
+    pub input: String,
+    /// The card on which the person decides about it, if they have to.
+    pub permission: Option<Id>,
+    /// Whether it worked, once it has ended.
+    pub ok: Option<bool>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Running,
+    Completed,
+    Failed,
+    Rejected,
+    /// Its turn is over, and it had no result by then.
+    Stopped,
+}
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -1075,6 +1103,8 @@ pub struct State {
     #[serde(skip)]
     pub tasks: Records<Task>,
     #[serde(skip)]
+    pub calls: Records<Call>,
+    #[serde(skip)]
     pub guidelines: Records<Guideline>,
     #[serde(skip)]
     pub log_rules: Records<crate::splunk::Rule>,
@@ -1194,6 +1224,23 @@ impl State {
     pub fn spent(&self, stream: Id) -> f64 {
         let its = self.costs().filter(|(t, _)| t.stream == stream);
         its.fold(0., |sum, (_, cost)| sum + cost)
+    }
+    /// Whether a call waits for the person, whose card for it is above the composer.
+    pub fn held(&self, c: &Call) -> bool {
+        let card = c.permission.filter(|_| c.ok.is_none());
+        card.and_then(|id| self.proposal(id))
+            .is_some_and(Proposal::waiting)
+    }
+    pub fn outcome(&self, c: &Call) -> Outcome {
+        let card = || self.proposal(c.permission?);
+        match c.ok {
+            Some(true) => Outcome::Completed,
+            // The agent gets a refusal as an error.
+            _ if card().is_some_and(|p| p.status == Status::Rejected) => Outcome::Rejected,
+            Some(false) => Outcome::Failed,
+            None if self.tasks.iter().any(|t| t.id == c.task && t.working()) => Outcome::Running,
+            None => Outcome::Stopped,
+        }
     }
     /// Where a turn stands in its chat. A failed one takes the place of the
     /// message about it, below everything that it did before.

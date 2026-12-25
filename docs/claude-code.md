@@ -21,7 +21,7 @@ New profiles set every built-in tool to **Allow**. Each tool has three settings.
 | Edit, Write, Bash | These tools can change files in granted folders. Read-only subagents never get Edit, Write or a writable folder grant. |
 | Bash | Claude Code must provide its OS sandbox. A request to bypass it is denied. Inspect commands before approving them. |
 | WebSearch, WebFetch | Claude Code runs the enabled native tools. Queries, URLs and fetched content may leave your computer. |
-| MCP servers | **Refresh** discovers top-level servers in your Claude profile. Enable trusted servers individually. Project MCP files are excluded. **Ask** reviews tool calls. The server itself can start when the session starts. |
+| MCP servers | **Refresh** discovers top-level servers in your Claude profile. Enable trusted servers individually. Project MCP files are excluded. **Ask** reviews tool calls. The server itself can start when the session starts. The chat shows each call with its outcome and the first 2,000 characters of its input, which the app also saves. It keeps no results. |
 
 A one-time approval applies only to the waiting call. Stopping a turn or restarting the desktop invalidates that approval request. Direct edits take effect immediately. Git push proposals have a separate review that checks the commit again before dispatch.
 

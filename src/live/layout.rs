@@ -96,6 +96,57 @@ impl Page<'_> {
         self.action_at(self.end(), name, glyph, style).0
     }
 
+    /// The line of a card that a click opens or closes: what it is, more about it and how it
+    /// stands. Returns whether it was clicked.
+    pub fn card_line(
+        &mut self,
+        key: impl AsIdSalt,
+        glyph: Icon,
+        heading: &str,
+        detail: &str,
+        (state, color): (&str, Color32),
+        open: bool,
+    ) -> bool {
+        let (x, w, t, p) = (self.x, self.w, self.t, self.ui.painter().clone());
+        let r = rect(x, self.y, w, 44.);
+        let ui = self.ui.new_child(UiBuilder::new().max_rect(r).id_salt(key));
+        let clicked = t.hit(&ui, r.shrink(2.), "expand");
+        let cy = r.center().y;
+        icon(&p, glyph, pos2(x + 22., cy), 18., t.text);
+        let status_w = measure(&p, state, 13., "R");
+        let avail = (w - 92. - status_w).max(40.);
+        let heading_w = measure(&p, heading, 15., "M").min(avail);
+        fit(&p, x + 42., cy, heading, avail, 15., "M", t.text);
+        let detail_x = x + 42. + heading_w + 10.;
+        let detail_w = r.right() - 44. - status_w - detail_x;
+        if !detail.is_empty() && detail_w > 60. {
+            let detail = format!("·  {detail}");
+            fit(&p, detail_x, cy, &detail, detail_w, 13., "R", t.muted);
+        }
+        right(&p, r.right() - 34., cy, state, 13., color);
+        let arrow = if open { Icon::Down } else { Icon::Arrow };
+        icon(&p, arrow, pos2(r.right() - 18., cy), 15., t.subtle);
+        self.y = r.bottom();
+        clicked
+    }
+
+    /// A card with only its line.
+    pub fn closed_card(
+        &mut self,
+        key: impl AsIdSalt,
+        glyph: Icon,
+        heading: &str,
+        detail: &str,
+        state: (&str, Color32),
+    ) -> bool {
+        let (r, t) = (rect(self.x, self.y, self.w, 44.), self.t);
+        let p = self.ui.painter();
+        p.rect(r, RADIUS_LG, t.pop, (1., t.line), StrokeKind::Inside);
+        let clicked = self.card_line(key, glyph, heading, detail, state, false);
+        self.y += 8.;
+        clicked
+    }
+
     /// Which agents a guideline is for.
     pub fn scope(&mut self, scope: &mut GuidelineScope) {
         let (x, p) = (self.x, self.ui.painter().clone());

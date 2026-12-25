@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 mod bridge;
+mod calls;
 mod chat;
 mod comment;
 mod date;
@@ -152,6 +153,8 @@ pub struct Live {
     pinned_cards: BTreeMap<Id, bool>,
     /// Inline approved/completed proposal cards explicitly expanded in a chat thread.
     expanded_cards: BTreeSet<Id>,
+    /// The calls in an open card whose input shows.
+    call_inputs: BTreeSet<Id>,
     /// Last measured height of the pinned tray per chat.
     tray_heights: BTreeMap<Id, f32>,
     /// The turn whose dots stood above the composer last frame.
@@ -238,6 +241,7 @@ impl Live {
             tray_collapsed: BTreeSet::new(),
             pinned_cards: BTreeMap::new(),
             expanded_cards: BTreeSet::new(),
+            call_inputs: BTreeSet::new(),
             tray_heights: BTreeMap::new(),
             working: None,
             told: None,

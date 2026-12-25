@@ -1,5 +1,6 @@
 //! The desktop is both the session host and the executable Claude invokes
 //! for the authenticated stdio relay and PreToolUse check.
+mod calls;
 mod doctor;
 mod hook;
 mod host;
@@ -49,7 +50,14 @@ fn helper_with(
 pub(super) type Operation = Box<dyn FnOnce(&mut State, &Task) -> Result<Value, String> + Send>;
 pub(super) enum Request {
     Call(Operation, oneshot::Sender<Result<Value, String>>),
-    Permit(String, String, oneshot::Sender<bool>),
+    Permit(Permit, oneshot::Sender<bool>),
+}
+
+pub(super) struct Permit {
+    tool: String,
+    body: String,
+    /// Claude Code's name for the call.
+    call: Option<String>,
 }
 
 impl Engine {
@@ -81,7 +89,7 @@ impl Engine {
                 }
                 let _ = tx.send(result);
             }
-            Request::Permit(tool, body, tx) => {
+            Request::Permit(Permit { tool, body, call }, tx) => {
                 if tx.is_closed() {
                     return;
                 }
@@ -101,6 +109,9 @@ impl Engine {
                         body,
                         ..Default::default()
                     });
+                    if let Some(c) = call.and_then(|key| s.call(id, &key)) {
+                        c.permission = Some(proposal);
+                    }
                     Ok(())
                 }) {
                     self.permissions.insert(proposal, tx);

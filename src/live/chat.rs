@@ -3,7 +3,7 @@ use crate::{
     discovery::{Discovery, Purpose},
     event,
 };
-use domain::{Batch, Message, Task};
+use domain::{Batch, Call, Message, Task};
 
 /// Answers to lookups, and what a Lead noted or pinned. Agents read these, so a chat leaves them out.
 const INTERNAL: [&str; 3] = ["Bridge", "Note", "Pin"];
@@ -361,6 +361,7 @@ impl Desktop<'_> {
             Sort(&'a Batch),
             Task(&'a Task),
             Find(&'a Discovery),
+            Calls(Vec<&'a Call>),
         }
         let mut log = Vec::new();
         let mut delegated = BTreeSet::new();
@@ -387,11 +388,21 @@ impl Desktop<'_> {
             }
             log.push((self.s.stands_at(task), Entry::Task(task)));
         }
+        // A call that waits for the person is a card above the composer. Once decided, it is here
+        // in place of that card.
+        let mut decided = BTreeSet::new();
+        for call in self.s.calls.iter().filter(|c| c.stream == id) {
+            if !self.s.held(call) {
+                decided.extend(call.permission);
+                log.push((call.id, Entry::Calls(vec![call])));
+            }
+        }
         // Completed subagents are already expandable in the task row, and a
         // failed turn says why in its own. Their message stays in history as
         // context for subsequent agent turns, like what agents keep for themselves.
         for m in self.s.messages.iter().filter(|m| m.stream == id) {
             if !INTERNAL.contains(&m.author.as_str())
+                && !m.proposal.is_some_and(|id| decided.contains(&id))
                 && !delegated.contains(&(m.author.as_str(), m.text.as_str()))
                 && !(m.author == "System" && failed.contains(&m.text))
             {
@@ -430,6 +441,13 @@ impl Desktop<'_> {
             return;
         }
         log.sort_unstable_by_key(|(key, _)| *key);
+        log.dedup_by(|(_, next), (_, last)| match (last, next) {
+            (Entry::Calls(calls), Entry::Calls(more)) if calls[0].server == more[0].server => {
+                calls.append(more);
+                true
+            }
+            _ => false,
+        });
         let skip = log.len().saturating_sub(self.v.limit);
         if skip > 0 {
             if a.action(
@@ -448,6 +466,13 @@ impl Desktop<'_> {
                 Entry::Sort(b) => self.batch(a, b),
                 Entry::Task(t) => self.task(a, t, None),
                 Entry::Find(d) => self.find_card(a, d),
+                Entry::Calls(calls) => {
+                    a.x += 45.;
+                    a.w -= 45.;
+                    self.calls(a, &calls);
+                    a.x -= 45.;
+                    a.w += 45.;
+                }
             }
         }
         if waiting {

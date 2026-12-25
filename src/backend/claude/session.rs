@@ -439,16 +439,8 @@ fn display_tool_name(
     if let Some(label) = tool_labels.get(name) {
         return label.clone();
     }
-    if let Some((wire_server, tool)) = name
-        .strip_prefix("mcp__")
-        .and_then(|rest| rest.split_once("__"))
-        && !tool.is_empty()
-        && wire_server != agent::model::MCP_SERVER
-        && let Some(configured) = active_mcps
-            .iter()
-            .find(|s| agent::claude::user_mcp::mcp_server_matches(s, wire_server))
-    {
-        return format!("{configured}: {tool}");
+    if let Some((server, tool)) = calls::external(name, active_mcps) {
+        return format!("{server}: {tool}");
     }
     crate::domain::tool_label(name).into_owned()
 }
@@ -467,6 +459,7 @@ async fn drive(
     let mut text = String::new();
     let mut stderr = VecDeque::new();
     let mut pending: HashMap<agent::RequestId, oneshot::Receiver<bool>> = HashMap::new();
+    let mut calls = calls::Calls::new(client, &facts.active_mcps);
     let mut interval = tokio::time::interval(Duration::from_millis(100));
     let progress = |s| {
         let _ = client.tx.try_send(Update::Progress(client.id, s));
@@ -589,12 +582,18 @@ async fn drive(
                 if let Some(a) = answer {
                     handle.answer(&req.request_id, a).await.map_err(err)?;
                 } else {
+                    if let Some(key) = &req.tool_use_id {
+                        calls.begin(key, &req.tool_name, &req.input).await;
+                    }
                     let (tx, rx) = oneshot::channel();
-                    let body = serde_json::to_string_pretty(&req.input).map_err(err)?;
-                    let tool = display_tool_name(&req.tool_name, tool_labels, &facts.active_mcps);
+                    let permit = Permit {
+                        tool: display_tool_name(&req.tool_name, tool_labels, &facts.active_mcps),
+                        body: serde_json::to_string_pretty(&req.input).map_err(err)?,
+                        call: req.tool_use_id,
+                    };
                     client
                         .tx
-                        .try_send(Update::Claude(client.id, Request::Permit(tool, body, tx)))
+                        .try_send(Update::Claude(client.id, Request::Permit(permit, tx)))
                         .map_err(|_| "Permission queue full")?;
                     pending.insert(req.request_id, rx);
                     progress("Waiting for permission".into());
@@ -609,10 +608,20 @@ async fn drive(
             AgentEvent::Text { text: block } => {
                 text = block;
             }
-            AgentEvent::ToolCall { name, .. } => {
+            AgentEvent::ToolCall {
+                id,
+                name,
+                input: args,
+            } => {
+                calls.begin(&id, &name, &args).await;
                 let label = display_tool_name(&name, tool_labels, &facts.active_mcps);
                 progress(format!("Using {label}"));
             }
+            AgentEvent::ToolResult {
+                tool_use_id,
+                is_error,
+                ..
+            } => calls.end(tool_use_id, !is_error).await,
             AgentEvent::Compacted { .. } => progress("Context compacted".into()),
             AgentEvent::Result(r) => {
                 if r.is_error

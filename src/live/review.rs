@@ -409,54 +409,23 @@ impl Desktop<'_> {
     }
 
     fn collapsed_card_with_mode(&mut self, a: &mut Page, q: &Proposal, pinned: bool) {
-        let (x, y, w, t, p) = (a.x, a.y, a.w, a.t, a.ui.painter().clone());
-        let r = rect(x, y, w, 44.);
-        p.rect(r, RADIUS_LG, t.pop, (1., t.line), StrokeKind::Inside);
-        let ui = a.ui.new_child(UiBuilder::new().max_rect(r).id_salt((
-            "proposal-collapsed",
-            q.id,
-            q.revision,
-        )));
-        if t.hit(&ui, r.shrink(2.), "expand") {
+        let (mut state, color) = status(q, a.t);
+        let remaining;
+        if let Status::Countdown(at) = q.status {
+            remaining = format!("Sending in {}s", (at - domain::now()).max(0));
+            state = &remaining;
+            let soon = Duration::from_millis(500);
+            a.ui.ctx().request_repaint_after(soon);
+        }
+        let key = ("proposal-collapsed", q.id, q.revision);
+        if a.closed_card(key, self.glyph(q), title(q), gist(q), (state, color)) {
             if pinned {
                 self.v.pinned_cards.insert(q.id, true);
             } else {
                 self.v.expanded_cards.insert(q.id);
             }
-            ui.ctx().request_repaint();
+            a.ui.ctx().request_repaint();
         }
-        let cy = r.center().y;
-        icon(&p, self.glyph(q), pos2(x + 22., cy), 18., t.text);
-        let (mut state, color) = status(q, t);
-        let remaining;
-        if let Status::Countdown(at) = q.status {
-            remaining = format!("Sending in {}s", (at - domain::now()).max(0));
-            state = &remaining;
-            ui.ctx().request_repaint_after(Duration::from_millis(500));
-        }
-        let status_w = measure(&p, state, 13., "R");
-        let heading = title(q);
-        let avail = (w - 92. - status_w).max(40.);
-        let heading_w = measure(&p, heading, 15., "M").min(avail);
-        fit(&p, x + 42., cy, heading, avail, 15., "M", t.text);
-        let detail = gist(q);
-        let detail_x = x + 42. + heading_w + 10.;
-        let detail_w = r.right() - 44. - status_w - detail_x;
-        if !detail.is_empty() && detail_w > 60. {
-            fit(
-                &p,
-                detail_x,
-                cy,
-                &format!("·  {detail}"),
-                detail_w,
-                13.,
-                "R",
-                t.muted,
-            );
-        }
-        right(&p, r.right() - 34., cy, state, 13., color);
-        icon(&p, Icon::Arrow, pos2(r.right() - 18., cy), 15., t.subtle);
-        a.y = r.bottom() + 8.;
     }
 
     /// Renders an inline proposal card inside a chat thread. Approved and

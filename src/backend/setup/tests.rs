@@ -666,16 +666,17 @@ fn what_never_goes_to_the_sorting_hat_does_not_start_to_after_the_setup() {
         };
         s.scanned(slack, 1, now() - 60, Ok(scan));
     };
-    deliver(&mut s, "mine", "own");
     deliver(&mut s, "looked up", "requested");
     deliver(&mut s, "gone at once", "deleted");
     // This one was waiting already.
     deliver(&mut s, "B", "deleted");
+    // What the person did themselves waits like anything else.
+    deliver(&mut s, "mine", "own");
     assert_eq!(s.events.len(), 8);
     let mut s = restarted(dir.path(), &s);
     held(&mut s);
     go(&mut s, Move::Skip);
-    assert_eq!(sorted(&mut s), ["A", "mention", "edge"]);
+    assert_eq!(sorted(&mut s), ["A", "mention", "edge", "mine"]);
 }
 
 #[test]

@@ -144,6 +144,40 @@ impl State {
         Ok(())
     }
 
+    /// What Armageddon has sent comes back as the person's own activity. It belongs to the
+    /// workstream that sent it, whose Lead knows about it. Waking the Lead for it could go on
+    /// forever where actions need no approval. True if there was any.
+    pub(super) fn settle_sent(&mut self) -> bool {
+        let own = |e: &&Event| e.pending && e.data.target["own"] == true;
+        let settled: Vec<_> = self
+            .events
+            .iter()
+            .filter(own)
+            .filter_map(|e| {
+                let sender = self.proposals.iter().rev().find(|p| {
+                    p.stream != 0
+                        && self.active(p.stream)
+                        && !e.removed_links.contains(&p.stream)
+                        && created(p, e)
+                })?;
+                Some((e.id, sender.stream))
+            })
+            .collect();
+        for &(id, stream) in &settled {
+            if let Some(e) = self.event_mut(id) {
+                e.pending = false;
+                e.revision += 1;
+                e.links = vec![stream];
+            }
+            for p in &mut self.proposals {
+                if matches!(p.change, Change::Route(_)) && p.events.contains(&id) {
+                    stale(p, "Event sorted");
+                }
+            }
+        }
+        !settled.is_empty()
+    }
+
     // Keep the shared proposal and its chat reference in sync. Any change
     // to the evidence requires a fresh review, even when the name is unchanged.
     pub(super) fn update_evidence(&mut self, i: usize, ids: Vec<Id>) {
@@ -708,6 +742,30 @@ impl State {
         }
         Ok(())
     }
+}
+
+/// Whether an event is the result of an action, by the action's receipt. That names a new comment
+/// or message itself. For an approval or another status it only names the item, so the time has to
+/// match as well.
+fn created(p: &Proposal, e: &Event) -> bool {
+    const CLOSE: Time = 60;
+    let wire = &p.payload["wire"];
+    let outcome = &wire["outcome"];
+    let Some(made) = outcome["receipt"]["ref"].as_str() else {
+        return false;
+    };
+    if !matches!(p.change, Change::Action(_)) || wire["bridge"] != e.connection {
+        return false;
+    }
+    let kind = e.data.target["v1"]["kind"].as_str().unwrap_or_default();
+    let written = kind.starts_with("message.")
+        || kind.ends_with(".commented")
+        || kind.ends_with(".mentioned");
+    let at = || outcome["at"].as_str()?.parse::<jiff::Timestamp>().ok();
+    e.data.key == made
+        || !written
+            && e.data.target["object"] == made
+            && at().is_some_and(|at| at.as_second().abs_diff(e.data.at) <= CLOSE as u64)
 }
 
 /// What a proposal for a new workstream keeps of its group.

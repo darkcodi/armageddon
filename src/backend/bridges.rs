@@ -324,7 +324,6 @@ impl State {
                 let live = data.target["requested"] != true && !c.is_history(&data);
                 let first_scan = live
                     && (e.imported || e.data.target["requested"] == true)
-                    && data.target["own"] != true
                     && data.target["deleted"] != true
                     && e.links.is_empty()
                     && e.removed_links.is_empty()
@@ -361,7 +360,6 @@ impl State {
             self.next += 1;
             let pending = self.next > self.intake_cursor.unwrap_or_default()
                 && !c.is_history(&data)
-                && data.target["own"] != true
                 && data.target["deleted"] != true
                 && data.target["requested"] != true;
             self.events.push(Event {

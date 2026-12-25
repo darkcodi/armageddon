@@ -1383,7 +1383,8 @@ impl State {
         }
         self.refresh_deadline();
         current(!self.sorting && self.sort_at.is_some())?;
-        if self.cached_logs(now())? {
+        let settled = self.settle_sent();
+        if self.cached_logs(now())? || settled {
             self.refresh_deadline();
             if self.sort_at.is_none() {
                 return Ok(());

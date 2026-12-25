@@ -380,10 +380,109 @@ fn first_poll_stores_history_but_only_sorts_live_activity_on_each_bridge() {
         assert_eq!(s.events.len(), 3);
         assert_eq!(s.intake_cursor, Some(4));
         s.begin_sort().unwrap();
-        assert_eq!(s.tasks[0].events, [3], "{source:?}");
+        // What the person did themselves is sorted as well.
+        assert_eq!(s.tasks[0].events, [3, 4], "{source:?}");
         s.resort(2, 1).unwrap();
         assert!(s.events[0].pending);
     }
+}
+
+#[test]
+fn what_the_app_sent_joins_its_workstream_and_only_what_the_person_did_is_sorted() {
+    const MR: &str = "gitlab:mr:pay/api!118";
+    let start = 1_797_328_800;
+    let at = jiff::Timestamp::from_second(start).unwrap().to_string();
+    let mut s = seeded();
+    let id = action(&mut s);
+    s.tasks.clear();
+    for e in s.events.iter_mut() {
+        e.pending = false;
+    }
+    let sent = |s: &mut State, made: &str| {
+        let p = s.proposals.iter_mut().find(|p| p.id == id).unwrap();
+        p.status = Status::Sent;
+        p.payload["wire"] = serde_json::json!({"bridge":3,"outcome":{
+            "status":"succeeded","at":at,"receipt":{"ref":made}}});
+    };
+    let arrive = |s: &mut State, key: &str, kind: &str, at: Time| {
+        let data = Delivery {
+            scope: "@mine".into(),
+            key: key.into(),
+            at,
+            target: serde_json::json!({"object":MR,"own":true,"v1":{"kind":kind}}),
+            ..Default::default()
+        };
+        let scan = Scan {
+            account: "Test".into(),
+            deliveries: vec![data],
+            ..Default::default()
+        };
+        s.scanned(3, 1, at, Ok(scan));
+        s.events.iter().last().unwrap().id
+    };
+
+    // A comment is known by its reference, an approval by its merge request and the time.
+    sent(&mut s, "gitlab:note:pay/api!118:1");
+    let comment = arrive(
+        &mut s,
+        "gitlab:note:pay/api!118:1",
+        "change.commented",
+        start,
+    );
+    s.begin_sort().unwrap();
+    sent(&mut s, MR);
+    let approval = arrive(
+        &mut s,
+        "gitlab:note:pay/api!118:2",
+        "change.approved",
+        start + 5,
+    );
+    s.begin_sort().unwrap();
+    for id in [comment, approval] {
+        let e = s.event(id).unwrap();
+        assert_eq!((e.pending, &e.links[..]), (false, &[1][..]));
+    }
+    // Neither its Lead nor the Sorting Hat has anything to do, so no reply can answer itself.
+    assert!(s.tasks.is_empty() && s.sort_at.is_none());
+
+    // The person's own words at that time, and their approval on another day, are news.
+    let words = arrive(
+        &mut s,
+        "gitlab:note:pay/api!118:3",
+        "change.commented",
+        start + 6,
+    );
+    let later = arrive(
+        &mut s,
+        "gitlab:note:pay/api!118:4",
+        "change.approved",
+        start + 86_400,
+    );
+    // So is what they took out of the workstream and sent back.
+    let e = s.event(approval).unwrap();
+    let (event, revision) = (e.id, e.revision);
+    s.command(Command::Link {
+        event,
+        revision,
+        remove: Some(1),
+        add: None,
+    })
+    .unwrap();
+    s.resort(event, s.event(event).unwrap().revision).unwrap();
+    s.begin_sort().unwrap();
+    let sort = s.tasks.iter().find(|t| t.role == "Sort").unwrap().clone();
+    assert_eq!(sort.events, [approval, words, later]);
+
+    // The Sorting Hat links the approval, and the Lead hears of it.
+    let decisions = sort.events.iter().map(|&id| Routing {
+        event_revision: s.event(id).unwrap().revision,
+        ..route(id, if id == later { &[2] } else { &[] })
+    });
+    let decisions = decisions.collect();
+    s.apply_routing(&sort, decisions).unwrap();
+    assert_eq!(s.event(later).unwrap().links, [2]);
+    let mut leads = s.tasks.iter().filter(|t| t.role == "Lead");
+    assert!(leads.any(|t| t.stream == 2 && t.events == [later]));
 }
 
 #[test]

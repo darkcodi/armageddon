@@ -774,7 +774,8 @@ Cancels a request: the person, or the daemon, no longer wants its answer. No bod
 
 **The user's own activity.** A bridge SHOULD also report the user's own messages and actions in
 watched scopes, with `actor.is_me: true`. This lets the daemon tell that the user already
-answered, and close loops.
+answered, and close loops. The app sorts it into workstreams like any other activity, except for
+the results of its own actions (§12.5), which belong to the workstream that sent them.
 
 ### 10.2 Deduplication
 

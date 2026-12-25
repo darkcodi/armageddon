@@ -169,29 +169,3 @@ fn an_item_without_a_title_goes_by_its_text() {
         ]
     );
 }
-
-/// All of them have the name of the search.
-#[test]
-fn the_lines_that_a_search_found_are_shown_by_their_text() {
-    let lines = ["Timeout", "Refused"].map(|text| {
-        json!({"kind":"query.result","subject":format!("splunk:event:{text}"),
-            "title":"Errors","subject_title":"Errors","body":text})
-    });
-    let answer = json!({"events":lines}).to_string();
-    assert_eq!(digest(&answer), "Timeout\nRefused");
-}
-
-#[test]
-fn an_answer_of_any_shape_has_a_short_beginning() {
-    let deep = json!({"events":[1, null, "x", {"actor":7,"body":[],"subject":{}}],"result":[[]]});
-    let odd = json!({"result":{"title":5,"files":{"path":"a"},"rows":[null, 1]}});
-    for v in [json!(null), json!([]), json!({"result":{}}), deep, odd] {
-        let text = v.to_string();
-        assert!(!digest(&text).is_empty(), "{text}");
-        let long = format!("{text}{}", " ".repeat(100_000));
-        assert!(digest(&long).len() < 1000, "{text}");
-    }
-    assert_eq!(digest(""), "");
-    let word = "x".repeat(100_000);
-    assert!(digest(&word).len() < 1000);
-}

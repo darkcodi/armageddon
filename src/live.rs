@@ -156,13 +156,6 @@ pub struct Live {
     tray_heights: BTreeMap<Id, f32>,
     /// The turn whose dots stood above the composer last frame.
     working: Option<Id>,
-    /// How each answer to a lookup begins. While all of it is open, whether its chat was at its
-    /// end before.
-    answers: BTreeMap<Id, (String, Option<bool>)>,
-    /// The top of an answer that has just been closed, in a chat that goes back to its end.
-    closed: Option<f32>,
-    /// Whether the page was last at its end.
-    at_end: bool,
     /// The failed turn that the notice is about, and whether its row could be read.
     told: Option<(Id, bool)>,
     limit: usize,
@@ -247,9 +240,6 @@ impl Live {
             expanded_cards: BTreeSet::new(),
             tray_heights: BTreeMap::new(),
             working: None,
-            answers: BTreeMap::new(),
-            closed: None,
-            at_end: false,
             told: None,
             limit: 100,
             selected: BTreeSet::new(),
@@ -633,12 +623,6 @@ impl Desktop<'_> {
                     Guideline(id) => self.guideline(a, id),
                 }
                 a.ui.set_min_height((a.y - origin + 28.).max(1.));
-                if let Some(top) = self.v.closed.take() {
-                    // As far as the answer stays in view.
-                    let rest = Rect::from_min_max(pos2(x, top), a.ui.min_rect().max);
-                    let still = style::ScrollAnimation::none();
-                    a.ui.scroll_to_rect_animation(rest, None, still);
-                }
                 origin
             });
         if let Some(id) = failed {
@@ -654,8 +638,6 @@ impl Desktop<'_> {
                 ui.ctx().request_repaint();
             }
         }
-        let below = scroll.content_size.y - scroll.inner_rect.height();
-        self.v.at_end = scroll.state.clamped_offset().y >= below;
         if chat
             && self.v.screen == screen
             && let Chat(id) = screen

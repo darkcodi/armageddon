@@ -70,7 +70,7 @@ fn chat_text_from_the_person_and_the_agent_can_be_selected_and_copied() {
     for (id, author, text) in [
         (8, "You", "Why did checkout time out?"),
         (9, "Lead", "The retry loop waited too long."),
-        (10, "Bridge", "Deploy finished."),
+        (10, "System", "Deploy finished."),
     ] {
         s.messages.push(Message {
             id,

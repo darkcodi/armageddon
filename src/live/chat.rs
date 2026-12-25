@@ -5,6 +5,9 @@ use crate::{
 };
 use domain::{Batch, Message, Task};
 
+/// Answers to lookups, and what a Lead noted or pinned. Agents read these, so a chat leaves them out.
+const INTERNAL: [&str; 3] = ["Bridge", "Note", "Pin"];
+
 fn draft<'a>(v: &'a mut Live, s: &State, id: Id) -> &'a mut Composer {
     v.composers.entry(id).or_insert_with(|| Composer {
         text: s.drafts.get(&id).cloned().unwrap_or_default(),
@@ -386,9 +389,10 @@ impl Desktop<'_> {
         }
         // Completed subagents are already expandable in the task row, and a
         // failed turn says why in its own. Their message stays in history as
-        // context for subsequent agent turns.
+        // context for subsequent agent turns, like what agents keep for themselves.
         for m in self.s.messages.iter().filter(|m| m.stream == id) {
-            if !delegated.contains(&(m.author.as_str(), m.text.as_str()))
+            if !INTERNAL.contains(&m.author.as_str())
+                && !delegated.contains(&(m.author.as_str(), m.text.as_str()))
                 && !(m.author == "System" && failed.contains(&m.text))
             {
                 log.push((m.id, Entry::Msg(m)));
@@ -575,36 +579,6 @@ impl Desktop<'_> {
             a.y = r.bottom() + 5.;
             self.evidence(a, &m.events);
         } else {
-            let (mut text, mut end) = (&m.text, a.end());
-            if m.author == "Bridge" {
-                let answer = self.v.answers.entry(m.id);
-                let (brief, open) = answer.or_insert_with(|| (event::digest(text), None));
-                if brief != text {
-                    let r = rect(x - 8., y - 4., w + 16., BTN_MD);
-                    if t.hit(a.ui, r, &format!("answer-{}", m.id)) {
-                        if let Some(at_end) = open.take() {
-                            self.v.closed = at_end.then_some(y);
-                        } else {
-                            *open = Some(self.v.at_end);
-                            if self.v.at_end {
-                                // A chat stays there. Leave it, to begin at the start of the text.
-                                let still = style::ScrollAnimation::none();
-                                a.ui.scroll_with_delta_animation(vec2(0., 1.), still);
-                            }
-                        }
-                    }
-                    let glyph = if open.is_some() {
-                        Icon::Down
-                    } else {
-                        Icon::Arrow
-                    };
-                    icon(&p, glyph, pos2(end - 8., y + 14.), 16., t.subtle);
-                    end -= 24.;
-                    if open.is_none() {
-                        text = brief;
-                    }
-                }
-            }
             let at = pos2(x + 15., y + 14.);
             if m.stream == 0 {
                 sorting_hat(&p, at, 2.25, t.dark);
@@ -617,11 +591,11 @@ impl Desktop<'_> {
                 &m.author
             };
             fit(&p, x + 45., y + 14., name, w - 218., 16., "B", t.text);
-            right(&p, end, y + 14., &timestamp(m.at), 13., t.subtle);
+            right(&p, a.end(), y + 14., &timestamp(m.at), 13., t.subtle);
             a.y = if matches!(m.author.as_str(), "Hat" | "Lead" | "Question" | "Subagent") {
-                markdown(&*a.ui, t, x + 45., y + 37., w - 45., text, 16., t.text)
+                markdown(&*a.ui, t, x + 45., y + 37., w - 45., &m.text, 16., t.text)
             } else {
-                linked(&p, t, text, w - 45., 16., t.text).paint(
+                linked(&p, t, &m.text, w - 45., 16., t.text).paint(
                     &*a.ui,
                     pos2(x + 45., y + 37.),
                     t.text,

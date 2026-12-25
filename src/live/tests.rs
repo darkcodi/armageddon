@@ -203,6 +203,64 @@ fn first_run_create_waits_for_confirmation_and_preserves_errors() {
     assert!(h.live.first.is_empty());
 }
 
+fn say(s: &mut State, author: &str, text: &str) {
+    let id = s.messages.last().map_or(20, |m| m.id + 1);
+    s.messages.push(Message {
+        id,
+        stream: 5,
+        author: author.into(),
+        text: text.into(),
+        ..Default::default()
+    });
+}
+
+#[test]
+fn a_chat_leaves_out_what_agents_keep_for_themselves() {
+    let mut s = state();
+    let shown = ["You", "Lead", "Question", "Subagent", "System"];
+    for author in shown {
+        say(&mut s, author, &format!("Said by {author}"));
+    }
+    // More than a chat shows at once. They don't push the others behind "Show earlier activity".
+    for _ in 0..50 {
+        for author in ["Bridge", "Note", "Pin"] {
+            say(&mut s, author, &format!("Kept by {author}"));
+        }
+    }
+    let mut h = Harness::new(s);
+    h.live.go(Chat(5));
+    h.frame(vec![]);
+    let drawn = h.frame(vec![]);
+    let has = |text: &str| drawn.iter().any(|(t, _)| t == text);
+    for author in shown {
+        assert!(has(&format!("Said by {author}")), "{author}: {drawn:?}");
+    }
+    for author in ["Bridge", "Note", "Pin"] {
+        assert!(
+            !has(author) && !has(&format!("Kept by {author}")),
+            "{author}"
+        );
+    }
+    assert!(!has("Show earlier activity"));
+}
+
+#[test]
+fn a_chat_follows_new_messages() {
+    let mut h = Harness::new(state());
+    h.live.go(Chat(5));
+    for n in 0..60 {
+        let text = format!("Reply {n}");
+        say(&mut h.state, "Lead", &text);
+        for _ in 0..3 {
+            h.frame(vec![]);
+        }
+        let drawn = h.frame(vec![]);
+        let (_, at) = drawn.iter().find(|(t, _)| *t == text).expect(&text);
+        // The message field covers the last 140 of the window.
+        assert!((0. ..h.size.y - 140.).contains(&at.y), "{text} is at {at}");
+    }
+}
+
 #[test]
 fn shared_proposal_edit_and_queue_keep_revision_and_result() {
     let mut s = state();

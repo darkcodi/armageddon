@@ -89,7 +89,7 @@ fn a_link_in_a_chat_shows_its_label_and_opens() {
 
 #[test]
 fn an_address_opens_whoever_wrote_it() {
-    for author in ["Lead", "Hat", "You", "Bridge"] {
+    for author in ["Lead", "Hat", "You", "System"] {
         let mut h = chat(author, &format!("See {MR}."));
         assert_eq!(h.opens(MR, 12), [MR], "{author}");
         assert!(h.opens("See", 1).is_empty(), "{author}");

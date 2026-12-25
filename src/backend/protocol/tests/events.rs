@@ -362,66 +362,6 @@ fn an_answer_says_who_wrote_each_comment_on_which_line() {
     rt.block_on(server.stop(Duration::from_millis(100)));
 }
 
-/// How the chat begins an answer of the real bridges.
-#[test]
-fn the_chat_says_what_a_search_found_and_a_discussion_is_about_only_once() {
-    let rt = runtime().unwrap();
-    let begin = |app: &mut Engine, rx: &Receiver<Update>, event, read| {
-        let task = answers::ask(app, rx, event, read, Some("Lead"));
-        crate::event::digest(&app.state.input(&task).answers[0].text)
-    };
-
-    let dir = tempfile::tempdir().unwrap();
-    let url = rt.block_on(splunk::fake_splunk(Default::default()));
-    let (mut app, rx, server) = start(
-        dir.path(),
-        &rt,
-        splunk_bridge::SplunkBridge::new(),
-        json!({"base_url":url,"queries":[{"name":"gw-errors","query":splunk::GW_ERRORS}]}),
-        json!({"token":splunk::SPLUNK_TOKEN}),
-    );
-    pump(&mut app, &rx, |s| !s.events.is_empty());
-    let line = app.state.events[0].data.key.clone();
-    let event = linked(&mut app, &rx, &line);
-    let lines = [
-        r#"{"level":"ERROR","msg":"too early"}"#,
-        r#"{"level":"ERROR","msg":"kvserver timeout"}"#,
-        r#"{"level":"ERROR","msg":"withdrawal stuck","source":"gw/src/withdrawals.rs:130"}"#,
-        r#"{"level":"ERROR","msg":"node proxy 502"}"#,
-    ];
-    let found = begin(&mut app, &rx, event, ("search", splunk::GW_ERRORS));
-    assert_eq!(found, lines.join("\n"));
-    rt.block_on(server.stop(Duration::from_millis(100)));
-
-    let dir = tempfile::tempdir().unwrap();
-    let url = rt.block_on(sentry::fake_sentry(Default::default()));
-    let (mut app, rx, server) = start(
-        dir.path(),
-        &rt,
-        sentry_bridge::SentryBridge::new(),
-        json!({"base_url":url,"organization":"acme","projects":["payments-api"],
-            "request_budget_per_min":600}),
-        json!({"token":sentry::SENTRY_TOKEN}),
-    );
-    let event = linked(&mut app, &rx, "sentry:activity:4002:9004");
-    let discussion = begin(&mut app, &rx, event, ("thread", ""));
-    let lines: Vec<_> = discussion.lines().collect();
-    assert_eq!(
-        lines,
-        [
-            "PAYMENTS-API-0F KeyError: 'amount'",
-            "Dana Kim  ·  Seen once, watching",
-            "You  ·  Resolved",
-            "Dana Kim  ·  Assigned to zward",
-            "Regressed in api@1.4.2",
-            "… 1 more",
-        ]
-    );
-    let found = begin(&mut app, &rx, event, ("search", "TimeoutError"));
-    assert_eq!(found, "PAYMENTS-API-1A TimeoutError: read timed out");
-    rt.block_on(server.stop(Duration::from_millis(100)));
-}
-
 /// The card on which the person decides about something that happened to an item.
 #[test]
 fn a_card_names_the_item_that_a_short_title_leaves_out() {

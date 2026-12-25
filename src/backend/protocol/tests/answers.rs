@@ -1,6 +1,5 @@
 //! What a lookup brings back, from the bridge to the agent that asked.
 use super::*;
-use crate::event;
 
 const SHA: &str = "a41c9e2f0b6d4c1e9a7f3b5d2c8e6a4f1b0d9c7e";
 const LIMIT: usize = 256 * 1024;
@@ -585,9 +584,6 @@ fn an_answer_with_less_than_the_bridge_counted_gives_no_wrong_reason() {
         let note = "The bridge counted more entries than are here. A lookup can't bring more of this. Say what you have not seen.";
         assert_eq!(answer["note"], note);
     }
-    assert_eq!(event::digest(&none.to_string()), "Nothing arrived");
-    let empty = json!({"events":[]}).to_string();
-    assert_eq!(event::digest(&empty), "Nothing found");
 }
 
 /// A bridge of one's own may send any number of events, and need not count them.

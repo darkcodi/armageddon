@@ -160,8 +160,7 @@ pub fn generate(only: &str) -> Result<(), Box<dyn std::error::Error>> {
             ("proposals", Queue),
             ("linked-events", Events(Some(checkout))),
             ("reference", Attach(checkout)),
-            ("answer", Chat(sdk)),
-            ("answer-events", Events(Some(sdk))),
+            ("discussion", Events(Some(sdk))),
             ("agents", Agents(checkout)),
             ("waiting-agents", Agents(checkout)),
             ("events", Events(None)),
@@ -335,7 +334,7 @@ pub fn generate(only: &str) -> Result<(), Box<dyn std::error::Error>> {
                 preview.connections.iter_mut().for_each(offline);
                 preview.troubled = preview.connections.iter().map(|c| c.id).collect();
             }
-            if name.starts_with("answer") {
+            if name == "discussion" {
                 app.expanded = Some(discussion(&mut preview, sdk));
             }
             if name == "bridge-list" || screen == Bridge(0) {
@@ -1175,8 +1174,7 @@ fn needs_you(s: &mut State, stream: Id, reply: Id) {
     }
 }
 
-/// A merge request as the GitLab bridge reports it, and the answer to a lookup of its
-/// discussion. Returns the remark that this was about.
+/// A merge request and its discussion as the GitLab bridge reports them. Returns the last remark.
 fn discussion(s: &mut State, stream: Id) -> Id {
     use serde_json::json;
     let at = domain::now();
@@ -1211,7 +1209,7 @@ fn discussion(s: &mut State, stream: Id) -> Id {
         "",
         "",
     );
-    let mut ids = vec![];
+    let mut last = 0;
     for (who, text) in [
         ("Dana Kim", "Can you look at this before the release?"),
         (
@@ -1227,24 +1225,9 @@ fn discussion(s: &mut State, stream: Id) -> Id {
         ("Sam Patel", "Works on staging."),
         ("Priya Nair", "nit: call it `budget`"),
     ] {
-        ids.push(add(item, item, who, text));
+        last = add(item, item, who, text);
     }
-    let id = ids.last().copied().unwrap_or_default();
-    let events: Vec<_> = ids.iter().filter_map(|id| s.event(*id)).collect();
-    let rows = crate::event::views(&events, 4096, 65536, true);
-    s.next += 1;
-    let answer = domain::Message {
-        id: s.next,
-        stream,
-        at,
-        author: "Bridge".into(),
-        text: json!({"events":rows}).to_string(),
-        events: vec![id],
-        proposal: None,
-        ask: None,
-    };
-    s.messages.push(answer);
-    id
+    last
 }
 
 fn paint(

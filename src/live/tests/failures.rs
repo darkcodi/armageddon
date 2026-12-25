@@ -20,7 +20,7 @@ impl std::fmt::Debug for Texts {
 }
 
 impl Texts {
-    fn count(&self, part: &str) -> usize {
+    pub(super) fn count(&self, part: &str) -> usize {
         self.0
             .iter()
             .filter(|(text, _)| text.contains(part))
@@ -39,7 +39,7 @@ impl Texts {
 }
 
 /// What is in view, frame by frame until the window has nothing more to redraw.
-fn frames(h: &mut Harness, mut events: Vec<Event>) -> Vec<Texts> {
+pub(super) fn frames(h: &mut Harness, mut events: Vec<Event>) -> Vec<Texts> {
     let mut frames = vec![];
     loop {
         assert!(frames.len() < 200, "the window never comes to rest");

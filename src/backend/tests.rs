@@ -1240,6 +1240,40 @@ fn unresolved_write_blocks_rewording_across_events_for_one_object() {
 }
 
 #[test]
+fn a_turn_knows_its_own_answer_among_the_same_words() {
+    let mut s = seeded();
+    // The second is asked for before the first has answered.
+    let turns = ["First", "Second"].map(|text| s.queue(1, "Lead", text.into(), vec![]).id);
+    let answers = turns.map(|id| {
+        let output = AgentOutput {
+            text: "No change.".into(),
+            ..Default::default()
+        };
+        s.complete(
+            id,
+            Ok(agents::Turn {
+                output,
+                allowed: Default::default(),
+                patch: None,
+            }),
+        );
+        let m = s.messages.last().unwrap();
+        assert_eq!((&*m.author, &*m.text), ("Lead", "No change."));
+        m.id
+    });
+    assert!(answers[0] > turns[1]);
+    let known = |s: &State| {
+        let of = |id| s.last_message(s.tasks.iter().find(|t| t.id == id).unwrap());
+        turns.map(of)
+    };
+    assert_eq!(known(&s), answers.map(Some));
+    // One that was saved without it is found by what it says, and a silent one has none.
+    s.tasks.iter_mut().for_each(|t| t.ended = None);
+    assert_eq!(known(&s)[0], Some(answers[0]));
+    s.tasks.iter_mut().for_each(|t| t.result.clear());
+    assert_eq!(known(&s), [None, None]);
+}
+#[test]
 fn queued_input_includes_late_answers_without_future_questions() {
     let mut s = seeded();
     for question in ["One", "Two", "Three"] {

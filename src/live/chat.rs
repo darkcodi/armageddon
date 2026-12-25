@@ -18,12 +18,34 @@ fn draft<'a>(v: &'a mut Live, s: &State, id: Id) -> &'a mut Composer {
 
 /// What a turn's row shows only in the list of agents.
 struct Listed {
-    /// Counts from the oldest turn, so it stays the same when more come in.
     number: usize,
     /// The room for the numbers, left of the row's own content.
     room: f32,
     /// Empty if it isn't known.
     cost: String,
+}
+
+/// The number of a turn, beside a name whose middle is at the same height. Returns whether it was
+/// clicked.
+fn number_link(a: &Page, at: Pos2, number: usize, turn: Id) -> bool {
+    let (t, p, text) = (a.t, a.ui.painter(), number.to_string());
+    let width = measure(p, &text, 13., "R");
+    let r = rect(at.x - 6., at.y - 12., width + 12., 24.);
+    let hit =
+        a.ui.interact(r, a.ui.scope_id().with(("turn", turn)), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text("Open in Agents");
+    let over = hit.hovered() || hit.has_focus();
+    if over {
+        p.rect_filled(r, RADIUS_SM, t.hover);
+    }
+    if hit.has_focus() {
+        p.rect_stroke(r, RADIUS_SM, (1.5, t.orange), StrokeKind::Inside);
+    }
+    // Smaller than the name, it stands on the same line a little lower.
+    let color = if over { t.text } else { t.subtle };
+    label(p, at.x, at.y + 1., &text, 13., "R", color);
+    hit.clicked()
 }
 
 impl Desktop<'_> {
@@ -469,10 +491,19 @@ impl Desktop<'_> {
             }
             a.y += 60.;
         }
+        // The turn that each answer of the Lead comes from, with its number among the agents.
+        let mut turns = BTreeMap::new();
+        for (i, turn) in self.s.turns(id).into_iter().enumerate() {
+            if turn.role == "Lead"
+                && let Some(last) = self.s.last_message(turn)
+            {
+                turns.entry(last).or_insert((i + 1, turn.id));
+            }
+        }
         for (_, entry) in log.into_iter().skip(skip) {
             match entry {
                 Entry::Msg(m) if asking.contains(&m.id) => {}
-                Entry::Msg(m) => self.message(a, m),
+                Entry::Msg(m) => self.message(a, m, turns.get(&m.id).copied()),
                 Entry::Sort(b) => self.batch(a, b),
                 Entry::Task(t) => self.task(a, t, None),
                 Entry::Find(d) => self.find_card(a, d),
@@ -539,7 +570,8 @@ impl Desktop<'_> {
         a.w += 45.;
     }
 
-    fn message(&mut self, a: &mut Page, m: &Message) {
+    /// `turn` is the one that this answers for, with its number among the agents.
+    fn message(&mut self, a: &mut Page, m: &Message, turn: Option<(usize, Id)>) {
         let (x, w, y, t, p) = (a.x, a.w, a.y, a.t, a.ui.painter().clone());
         if let Some(id) = m.proposal {
             if let Some(q) = self.s.proposal(id) {
@@ -626,6 +658,14 @@ impl Desktop<'_> {
                 &m.author
             };
             fit(&p, x + 45., y + 14., name, w - 218., 16., "B", t.text);
+            if let Some((number, turn)) = turn.filter(|_| m.author == "Lead") {
+                let left = x + 45. + measure(&p, name, 16., "B") + 8.;
+                if number_link(a, pos2(left, y + 14.), number, turn) {
+                    self.v.tasks.insert(turn);
+                    self.v.go(Agents(m.stream));
+                    self.v.expanded = Some(turn);
+                }
+            }
             right(&p, a.end(), y + 14., &timestamp(m.at), 13., t.subtle);
             a.y = if matches!(m.author.as_str(), "Hat" | "Lead" | "Question" | "Subagent") {
                 markdown(&*a.ui, t, x + 45., y + 37., w - 45., &m.text, 16., t.text)
@@ -877,10 +917,7 @@ impl Desktop<'_> {
         );
         let costs = self.s.costs().filter(|(t, _)| t.stream == id);
         let costs: BTreeMap<Id, f64> = costs.map(|(t, cost)| (t.id, cost)).collect();
-        let tasks = self.s.tasks.iter();
-        let tasks: Vec<_> = tasks
-            .filter(|t| t.stream == id && t.review.is_none())
-            .collect();
+        let tasks = self.s.turns(id);
         if tasks.is_empty() {
             a.note("No tasks yet.");
         }
@@ -899,6 +936,15 @@ impl Desktop<'_> {
         }
         a.x -= room;
         a.w += room;
+    }
+
+    /// Scrolls to a turn that was opened from another page. It can be anywhere in the list.
+    fn reveal(&mut self, a: &Page, task: Id, r: Rect) {
+        if self.v.expanded == Some(task) {
+            self.v.expanded = None;
+            let still = style::ScrollAnimation::none();
+            a.ui.scroll_to_rect_animation(r, Some(Align::Center), still);
+        }
     }
 
     /// In the list of agents a row also has its number, when it was triggered and what it cost.
@@ -922,6 +968,9 @@ impl Desktop<'_> {
         }
         if let Some(l) = listed {
             right(&p, x - 3., y + 20., &l.number.to_string(), 13., t.subtle);
+            if !self.s.can_follow_up(task) {
+                self.reveal(a, task.id, row);
+            }
         }
         let at = pos2(x + 15., y + 20.);
         if task.working() {
@@ -1065,15 +1114,7 @@ impl Desktop<'_> {
                     (self.send)(Command::Continue(task.id, std::mem::take(body)));
                 }
                 a.y += 52.;
-                if self.v.expanded == Some(task.id) {
-                    // Opened from Proposals. The task can be anywhere in this list.
-                    self.v.expanded = None;
-                    a.ui.scroll_to_rect_animation(
-                        rect(a.x, top, a.w, a.y - top),
-                        Some(Align::Center),
-                        style::ScrollAnimation::none(),
-                    );
-                }
+                self.reveal(a, task.id, rect(a.x, top, a.w, a.y - top));
             }
             self.evidence(a, &task.events);
             a.x = x;

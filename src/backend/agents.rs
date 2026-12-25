@@ -414,6 +414,10 @@ impl State {
         }
         if !output.text.is_empty() {
             self.message(t.stream, &t.role, output.text.clone(), vec![], None);
+            let answer = self.messages.last().map(|m| m.id);
+            if let Some(row) = self.tasks.iter_mut().find(|row| row.id == t.id) {
+                row.ended = answer;
+            }
         }
         if t.role == "Hat" {
             if let Some(session) = output.lead_session.clone() {

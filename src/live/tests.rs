@@ -24,6 +24,7 @@ mod shape;
 mod sidebar;
 mod start;
 mod targets;
+mod turns;
 mod unread;
 pub(crate) mod window;
 

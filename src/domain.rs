@@ -890,7 +890,7 @@ pub struct Task {
     /// What this turn has told its agent, from when it has begun.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub told: Vec<Told>,
-    /// The message that says how it failed, which is where it ended.
+    /// The message that it ended with: its answer, or how it failed.
     #[serde(default)]
     pub ended: Option<Id>,
     #[serde(default)]
@@ -1242,21 +1242,42 @@ impl State {
             None => Outcome::Stopped,
         }
     }
+    /// What the list of agents shows for a workstream. Each is known by its place in it, counted
+    /// from the oldest, which stays the same when more come in.
+    pub fn turns(&self, stream: Id) -> Vec<&Task> {
+        let tasks = self.tasks.iter();
+        tasks
+            .filter(|t| t.stream == stream && t.review.is_none())
+            .collect()
+    }
+    /// The message that a turn ended with: its answer, or how it failed.
+    pub fn last_message(&self, t: &Task) -> Option<Id> {
+        if t.ended.is_some() {
+            return t.ended;
+        }
+        // Earlier builds saved the same message, but not which one it is.
+        let failure;
+        let (author, text) = match t.status.as_str() {
+            "Failed" => {
+                failure = t.failure();
+                ("System", &failure)
+            }
+            "Completed" if !t.result.is_empty() => (t.role.as_str(), &t.result),
+            _ => return None,
+        };
+        let after = self.messages.partition_point(|m| m.id <= t.id);
+        let mut later = self.messages.iter().skip(after);
+        later
+            .find(|m| m.stream == t.stream && m.author == author && m.text == *text)
+            .map(|m| m.id)
+    }
     /// Where a turn stands in its chat. A failed one takes the place of the
     /// message about it, below everything that it did before.
     pub fn stands_at(&self, t: &Task) -> Id {
         if t.status != "Failed" {
             return t.id;
         }
-        t.ended.unwrap_or_else(|| {
-            // Earlier builds saved the same message, but not which one it is.
-            let text = t.failure();
-            let after = self.messages.partition_point(|m| m.id <= t.id);
-            let mut later = self.messages.iter().skip(after);
-            later
-                .find(|m| m.stream == t.stream && m.author == "System" && m.text == text)
-                .map_or(t.id, |m| m.id)
-        })
+        self.last_message(t).unwrap_or(t.id)
     }
     /// The bridge of a lookup or action.
     pub fn carrier(&self, p: &Proposal) -> Option<Id> {

@@ -310,6 +310,10 @@ pub struct Workspace {
     pub files: Vec<String>,
     #[serde(default)]
     pub lead_session: Option<LeadSession>,
+    /// A session that got its last turn before this no longer has the notes as they are: the
+    /// person has changed one, or Claude Code has compacted the session.
+    #[serde(default)]
+    pub notes_from: Id,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LeadSession {
@@ -329,6 +333,12 @@ pub struct Message {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ask: Option<Ask>,
 }
+/// The author of what an agent notes in its workstream, for later turns.
+pub const NOTE: &str = "Note";
+/// How many of the latest notes an agent gets at once.
+pub const NOTES: usize = 50;
+/// How long a note can be, for the agents and the person.
+pub const NOTE_CHARS: usize = 4000;
 /// What a question has besides its text.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Ask {
@@ -1308,6 +1318,12 @@ impl State {
             .collect()
     }
 
+    /// What agents have noted in a workstream, the first note first.
+    pub fn notes(&self, stream: Id) -> impl DoubleEndedIterator<Item = &Message> {
+        let messages = self.messages.iter();
+        messages.filter(move |m| m.stream == stream && m.author == NOTE)
+    }
+
     /// The questions of a workstream's Lead that wait for the person, the first one first.
     pub fn questions(&self, stream: Id) -> Vec<&Message> {
         let waiting = self.waiting().into_iter().rev();
@@ -1476,6 +1492,8 @@ pub enum Command {
         event: Id,
         revision: u64,
     },
+    /// Replace the text of a note that an agent saved, or delete the note.
+    Note(Id, Option<String>),
     /// Link each of these events, at these revisions, to one workstream, all or none of them.
     LinkAll {
         events: Vec<(Id, u64)>,
@@ -1568,6 +1586,9 @@ pub struct AgentInput {
     pub older: usize,
     #[serde(skip)]
     pub proposals: Vec<Proposal>,
+    /// All notes of its workstream.
+    #[serde(skip)]
+    pub notes: Vec<Message>,
     /// What its workstream still asks the person, for a Lead.
     #[serde(skip)]
     pub questions: Vec<serde_json::Value>,

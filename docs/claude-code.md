@@ -41,6 +41,8 @@ Before an analysis, Armageddon runs `claude auth status --json` to see whether y
 
 Ask the Lead to delegate a named task with read-only or editing access. Subagents have independent Claude sessions. Reply to a question or continue a saved task from **Agents**. The Lead receives the outcomes when the group finishes. A delayed bridge response returns to its requesting agent. It can hold 100 entries and about 240 KiB, and tells the agent when something had to be left out.
 
+Agents save notes for their later turns. **Notes** in the title bar of a workstream lists them, and you can change or delete each one. The next turn of the Lead gets your version, but a change doesn't wake it. A Lead also gets the latest notes, up to 50 or 16 KB, when its session is new or was compacted. In other turns it gets the new ones and the number of the rest.
+
 Each question waits until it is answered itself. Clicking a choice answers that question and no other. A message to the Lead closes none: the Lead gets the open questions with every turn, and closes or replaces those that your message or a new event has settled. That includes the questions of its subagents. The chat says why a question was withdrawn. The cross next to a question dismisses it without an answer. The Lead learns of that in its next turn.
 
 Send `/compact` by itself in a saved Lead or subagent session to compact the transcript manually. Claude Code also compacts automatically.

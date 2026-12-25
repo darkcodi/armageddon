@@ -20,6 +20,7 @@ mod journey;
 mod lab;
 mod leftovers;
 mod lookups;
+mod notes;
 mod notices;
 mod replies;
 mod told;

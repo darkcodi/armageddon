@@ -118,6 +118,37 @@ pub(in crate::backend) fn run(
         }
     })
 }
+/// The room for the notes of a workstream in one turn, in bytes. The longest note fits.
+const NOTES_ROOM: usize = 16 * 1024;
+
+/// Adds the notes of a workstream: the latest ones if the session doesn't have them as they are,
+/// and how many are left out. New ones are in the history otherwise.
+fn notes(data: &mut Value, input: &AgentInput, all: bool) {
+    let is_note = |m: &Value| m["author"] == NOTE;
+    let mut given = 0;
+    if let Some(history) = data["history"].as_array_mut() {
+        if all {
+            history.retain(|m| !is_note(m));
+        }
+        given = history.iter().filter(|m| is_note(m)).count();
+    }
+    if all {
+        let mut room = NOTES_ROOM;
+        let latest = input.notes.iter().rev().take(NOTES).take_while(|m| {
+            let fits = m.text.len() <= room;
+            room = room.saturating_sub(m.text.len());
+            fits
+        });
+        let mut rows: Vec<_> = latest.map(|m| json!({"at":m.at,"text":m.text})).collect();
+        rows.reverse();
+        given = rows.len();
+        data["notes"] = json!(rows);
+    }
+    let others = input.notes.len().saturating_sub(given);
+    if others > 0 {
+        data["other_notes"] = json!(others);
+    }
+}
 fn payload(
     input: &AgentInput,
     w: Option<&Workspace>,
@@ -166,6 +197,11 @@ fn payload(
         data["enabled_mcps"] = json!(spec.active_mcps);
         data["pins"] = json!(w.pins);
         data["promises"] = json!(w.promises);
+        notes(
+            &mut data,
+            input,
+            prior.is_none_or(|s| s.through < w.notes_from),
+        );
     } else if input.review.is_null() {
         data["workstream"] = json!(host::ws(input.stream));
         data["enabled_tools"] = json!(spec.effective_tools().tools_arg());
@@ -299,7 +335,7 @@ async fn once(
             agent::subagent::SYSTEM_PROMPT
         };
         format!(
-            "{system}\n\n{}\nReply in natural language. Use the Armageddon MCP tools for all proposals, questions and delegation. The bridge tools you are given are all that is allowed, for any item of those bridges. In their params or payload, name the target with either event (the number of an event) or item (a reference such as jira:issue:PAY-42, which events have as their subject), and put the text or query in body. If the state of an item isn't known yet, look it up before you propose anything for it. Look at the changes of a merge request before you propose an approval or a comment on a line. sources take the reference of an event. The data lists only the newest linked events. older_linked_events counts the others, and events_search finds them. Use absolute file paths. Never push or contact a provider via Bash.",
+            "{system}\n\n{}\nReply in natural language. Use the Armageddon MCP tools for all proposals, questions and delegation. The bridge tools you are given are all that is allowed, for any item of those bridges. In their params or payload, name the target with either event (the number of an event) or item (a reference such as jira:issue:PAY-42, which events have as their subject), and put the text or query in body. If the state of an item isn't known yet, look it up before you propose anything for it. Look at the changes of a merge request before you propose an approval or a comment on a line. sources take the reference of an event. The data lists only the newest linked events. older_linked_events counts the others, and events_search finds them. notes are the notes of this workstream as they are now. The person can change and delete them, so forget any earlier version. other_notes counts those that the data leaves out, and workstream_get reads the latest {NOTES}. Use absolute file paths. Never push or contact a provider via Bash.",
             crate::event::ABOUT
         )
     };
@@ -622,7 +658,14 @@ async fn drive(
                 is_error,
                 ..
             } => calls.end(tool_use_id, !is_error).await,
-            AgentEvent::Compacted { .. } => progress("Context compacted".into()),
+            AgentEvent::Compacted { .. } => {
+                progress("Context compacted".into());
+                let renew = |s: &mut State, t: &Task| {
+                    s.renew_notes(t.stream);
+                    Ok(Value::Null)
+                };
+                client.call(renew).await?;
+            }
             AgentEvent::Result(r) => {
                 if r.is_error
                     && !initialized
@@ -780,6 +823,35 @@ async fn classify(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_turn_has_room_for_the_latest_notes() {
+        let given = |count: usize, text: String| {
+            let saved = (0..count).map(|n| Message {
+                id: n as Id,
+                at: n as Time,
+                author: NOTE.into(),
+                text: text.clone(),
+                ..Default::default()
+            });
+            let input = AgentInput {
+                notes: saved.collect(),
+                ..Default::default()
+            };
+            let mut data = json!({"history":[{"author":NOTE},{"author":"You"}]});
+            notes(&mut data, &input, true);
+            assert_eq!(data["history"], json!([{"author":"You"}]));
+            let rows = data["notes"].as_array().unwrap();
+            assert!(rows.iter().all(|row| row["text"] == text));
+            // The first one that is given, and how many are left out before it.
+            (rows[0]["at"].clone(), data["other_notes"].clone())
+        };
+        assert_eq!(given(3, "Short".into()), (json!(0), Value::Null));
+        assert_eq!(given(60, "Short".into()), (json!(10), json!(10)));
+        assert_eq!(given(20, "x".repeat(NOTE_CHARS)), (json!(16), json!(16)));
+        // The longest one that there can be is never left out.
+        assert_eq!(given(2, "🚀".repeat(NOTE_CHARS)), (json!(1), json!(1)));
+    }
 
     #[test]
     fn missing_legacy_permissions_disable_even_baseline_write_tools() {

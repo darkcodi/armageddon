@@ -8,6 +8,7 @@ mod failures;
 mod folders;
 mod groups;
 mod names;
+mod notes;
 mod notices;
 mod notifications;
 mod offline;

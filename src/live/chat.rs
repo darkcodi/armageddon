@@ -6,7 +6,7 @@ use crate::{
 use domain::{Batch, Call, Message, Task};
 
 /// Answers to lookups, and what a Lead noted or pinned. Agents read these, so a chat leaves them out.
-const INTERNAL: [&str; 3] = ["Bridge", "Note", "Pin"];
+const INTERNAL: [&str; 3] = ["Bridge", domain::NOTE, "Pin"];
 
 fn draft<'a>(v: &'a mut Live, s: &State, id: Id) -> &'a mut Composer {
     v.composers.entry(id).or_insert_with(|| Composer {

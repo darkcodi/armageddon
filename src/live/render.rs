@@ -163,6 +163,10 @@ pub fn generate(only: &str) -> Result<(), Box<dyn std::error::Error>> {
             ("reference", Attach(checkout)),
             ("discussion", Events(Some(sdk))),
             ("agents", Agents(checkout)),
+            ("notes", Notes(sdk)),
+            ("notes-edit", Notes(sdk)),
+            ("notes-delete", Notes(sdk)),
+            ("notes-small", Notes(sdk)),
             ("waiting-agents", Agents(checkout)),
             ("events", Events(None)),
             ("events-bridge", Events(None)),
@@ -308,6 +312,15 @@ pub fn generate(only: &str) -> Result<(), Box<dyn std::error::Error>> {
                 ],
                 _ => vec![],
             };
+            if matches!(name, "notes-edit" | "notes-delete") {
+                let note = preview.notes(sdk).nth(1).ok_or("Missing demo note")?;
+                app.note = Some(notes::NoteEdit {
+                    id: note.id,
+                    text: (name == "notes-edit").then(|| note.text.clone()),
+                    begun: false,
+                    sent: false,
+                });
+            }
             app.small = name == "waiting-narrow" || name == "groups-narrow";
             app.side = match name {
                 "sidebar-wide" => SIDE_MAX,

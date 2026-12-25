@@ -415,12 +415,12 @@ impl ToolHost for Host {
             current(a.workstream==ws(t.stream))?;
             let w=s.stream(t.stream).ok_or("Missing workstream")?;
             Ok(json!({"id":a.workstream,"title":w.name,"group":w.group,"folders":w.folders,"pins":w.pins,"promises":w.promises,
-             "notes":s.messages.iter().rev().filter(|m|m.stream==t.stream&&m.author=="Note").take(50).map(|m|&m.text).collect::<Vec<_>>()}))
+             "notes":s.notes(t.stream).rev().take(NOTES).map(|m|&m.text).collect::<Vec<_>>()}))
         })
     }
     write_tool!(workstream_note, WorkstreamNote, NoteAdded, |s, t, a| {
         current(a.workstream == ws(t.stream))?;
-        s.message(t.stream, "Note", a.text, vec![], None);
+        s.message(t.stream, NOTE, a.text, vec![], None);
         Ok(Value::Null)
     });
     write_tool!(pin_set, PinSet, Pinned, |s, t, a| {

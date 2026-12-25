@@ -215,6 +215,7 @@ impl State {
             log_groups,
             events,
             history,
+            notes: self.notes(t.stream).cloned().collect(),
             capabilities,
             declarations,
             guidelines: self

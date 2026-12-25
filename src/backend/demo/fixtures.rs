@@ -338,6 +338,20 @@ fn conversations(s: &mut State, start: Time) -> Result<(), &'static str> {
             .and_then(|&id| s.event(id))
             .ok_or("Missing demo wake event")?
             .received;
+        let notes: &[&str] = match stream {
+            CHECKOUT => &[
+                "Post updates in #payments, not #incidents. Nadia asked for that after the last spike.",
+            ],
+            SDK => &[
+                "**Release rule:** nothing is published until the person confirms. A green pipeline isn’t enough.",
+                "The billing job is the reference for upgrades:\n\n- 237 invoices for April in Priya’s sandbox\n- compare the IDs, not only the count\n- the default page size stays at 100",
+                "Supported range for 2.4 is Python 3.9 through 3.13.",
+            ],
+            _ => &[],
+        };
+        for note in notes {
+            message(s, stream, at, NOTE, note, vec![]);
+        }
         message(s, stream, at, "Wake", "", events);
         let (request, tasks, answer): (&str, &[(SubagentCapability, &str, &str)], &str) =
             match stream {

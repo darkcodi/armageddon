@@ -486,6 +486,35 @@ impl State {
         }
         Ok(())
     }
+    /// Replaces the text of a note, or deletes it. The next turn of each agent gets the notes as
+    /// they are then, and no agent is woken for it.
+    fn change_note(&mut self, id: Id, text: Option<String>) -> Result<(), String> {
+        let mut messages = self.messages.iter();
+        let at = messages.position(|m| m.id == id && m.author == NOTE);
+        let at = at.ok_or("This note is gone.")?;
+        let stream = self.messages[at].stream;
+        if self.stream(stream).is_none_or(|w| w.archived) {
+            return Err("No active workstream".into());
+        }
+        if let Some(text) = text {
+            let text = text.trim();
+            if text.is_empty() || text.contains('\0') || text.chars().count() > NOTE_CHARS {
+                return Err(format!("Enter a note of up to {NOTE_CHARS} characters."));
+            }
+            self.messages[at].text = text.into();
+        } else {
+            self.messages.remove(at);
+        }
+        self.renew_notes(stream);
+        Ok(())
+    }
+    /// Has each session of a workstream get all notes with its next turn.
+    pub(super) fn renew_notes(&mut self, stream: Id) {
+        let from = self.id();
+        if let Some(w) = self.streams.iter_mut().find(|w| w.id == stream) {
+            w.notes_from = from;
+        }
+    }
     fn relink(
         &mut self,
         event: Id,
@@ -731,6 +760,7 @@ impl State {
                 stream,
             } => self.merge(id, revision, stream)?,
             Resort { event, revision } => self.resort(event, revision)?,
+            Note(id, text) => self.change_note(id, text)?,
             Guideline {
                 id,
                 revision,

@@ -253,9 +253,9 @@ fn header_count_badges_have_breathing_room_after_labels() {
             _ => None,
         })
         .collect();
-    assert_eq!(badge_rects.len(), 2, "expected Events and Agents badges");
+    assert_eq!(badge_rects.len(), 3, "expected a badge for each page");
 
-    for label_text in ["Events", "Agents"] {
+    for label_text in ["Events", "Agents", "Notes"] {
         let label_right = output
             .shapes
             .iter()

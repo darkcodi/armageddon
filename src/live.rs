@@ -19,6 +19,7 @@ mod date;
 mod discover;
 mod events;
 mod layout;
+mod notes;
 mod question;
 pub(crate) mod render;
 mod review;
@@ -50,6 +51,8 @@ enum Screen {
     Workspace(Id),
     Chat(Id),
     Agents(Id),
+    /// What agents noted in a workstream.
+    Notes(Id),
     Attach(Id),
     Wake(Id, Id),
     Events(Option<Id>),
@@ -81,9 +84,13 @@ impl Screen {
 
     fn thread(self) -> Option<Id> {
         match self {
-            Chat(id) | Attach(id) | Agents(id) | Events(Some(id)) | Wake(id, _) | Workspace(id) => {
-                Some(id)
-            }
+            Chat(id)
+            | Attach(id)
+            | Agents(id)
+            | Notes(id)
+            | Events(Some(id))
+            | Wake(id, _)
+            | Workspace(id) => Some(id),
             _ => None,
         }
     }
@@ -180,6 +187,7 @@ pub struct Live {
     /// The review that was closed from here last.
     left: Option<Id>,
     naming: Option<Naming>,
+    note: Option<notes::NoteEdit>,
 }
 
 /// The name of a workstream while its title is a field.
@@ -257,6 +265,7 @@ impl Live {
             wizard: Default::default(),
             left: None,
             naming: None,
+            note: None,
         }
     }
 
@@ -302,6 +311,7 @@ impl Live {
         self.expanded = None;
         self.limit = 100;
         self.confirm = false;
+        self.note = None;
         self.selected.clear();
         self.anchor = None;
         self.from = None;
@@ -358,6 +368,7 @@ impl Live {
         self.sync_finding(s);
         self.sync_setup(s);
         self.sync_name(s);
+        self.sync_note(s);
         let Some(pending) = self.pending.take() else {
             return;
         };
@@ -611,6 +622,7 @@ impl Desktop<'_> {
                     Workspace(id) => self.workspace(a, id),
                     Chat(id) => self.thread(a, id),
                     Agents(id) => self.agents(a, id),
+                    Notes(id) => self.notes(a, id),
                     Attach(id) => self.attach(a, id),
                     Events(id) => self.events(a, id, None),
                     Wake(id, msg) => self.events(a, Some(id), Some(msg)),
@@ -794,7 +806,8 @@ impl Desktop<'_> {
                     }
                 }
                 end -= 46.;
-                for (next, glyph, name, count) in [
+                let pages = [
+                    (Notes(id), Icon::Notes, "Notes", self.s.notes(id).count()),
                     (
                         Agents(id),
                         Icon::Agents,
@@ -811,13 +824,21 @@ impl Desktop<'_> {
                             .filter(|e| e.links.contains(&id))
                             .count(),
                     ),
-                ] {
+                ];
+                let badge =
+                    |count: usize| (measure(p, &count.to_string(), 12., "M") + 10.).max(20.);
+                let named = |name| measure(p, name, 14., "M") + 8.;
+                let all = pages
+                    .iter()
+                    .map(|(_, _, name, count)| 46. + named(name) + badge(*count));
+                // In a narrow window the workstream's own name needs the room.
+                let short = end - all.sum::<f32>() - x < 240.;
+                for (next, glyph, name, count) in pages {
                     let text = count.to_string();
-                    let name_w = measure(p, name, 14., "M");
-                    let size = (measure(p, &text, 12., "M") + 10.).max(20.);
-                    let badge_gap = 8.;
+                    let size = badge(count);
                     let right_pad = 8.;
-                    let button_w = 32. + name_w + badge_gap + size + right_pad;
+                    let name_w = if short { 0. } else { named(name) };
+                    let button_w = 32. + name_w + size + right_pad;
                     let r = rect(end - button_w, 16., button_w, BTN_MD);
                     if t.hit(ui, r, glyph.key()) {
                         self.v.go(if screen == next { Chat(id) } else { next });
@@ -826,7 +847,12 @@ impl Desktop<'_> {
                         p.rect_filled(r, RADIUS_MD, t.side);
                     }
                     icon(p, glyph, pos2(r.left() + 17., 34.), 17., t.muted);
-                    label(p, r.left() + 32., 34., name, 14., "M", t.ink);
+                    if short {
+                        ui.interact(r, ui.scope_id().with((glyph.key(), "tip")), Sense::hover())
+                            .on_hover_text(name);
+                    } else {
+                        label(p, r.left() + 32., 34., name, 14., "M", t.ink);
+                    }
                     let badge_left = r.right() - right_pad - size;
                     p.rect_filled(rect(badge_left, 24., size, 20.), RADIUS_SM, t.hover);
                     p.text(

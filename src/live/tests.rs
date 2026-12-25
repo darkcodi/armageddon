@@ -16,6 +16,7 @@ mod imports;
 mod links;
 mod markdown;
 mod names;
+mod notes;
 pub(crate) mod notices;
 mod questions;
 mod resize;

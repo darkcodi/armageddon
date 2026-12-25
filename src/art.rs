@@ -34,6 +34,7 @@ pub enum Icon {
     Sun,
     Moon,
     Edit,
+    Delete,
     Plug,
     Code,
     Search,
@@ -42,6 +43,7 @@ pub enum Icon {
     Question,
     Archive,
     Guideline,
+    Notes,
     /// A group of workstreams.
     Folder,
     Slack,
@@ -88,6 +90,7 @@ impl Icon {
             Self::Sun => "sun",
             Self::Moon => "moon",
             Self::Edit => "edit",
+            Self::Delete => "delete",
             Self::Plug => "plug",
             Self::Code => "code",
             Self::Search => "search",
@@ -95,6 +98,7 @@ impl Icon {
             Self::Question => "question",
             Self::Archive => "Archive",
             Self::Guideline => "Guideline",
+            Self::Notes => "notes",
             Self::Folder => "folder",
             Self::Slack => "Slack",
             Self::Sentry => "Sentry",
@@ -273,6 +277,13 @@ pub fn icon(p: &Painter, glyph: Icon, at: Pos2, size: f32, c: Color32) {
             ]);
             path(&[(14., 6.), (18., 10.)]);
         }
+        Icon::Delete => {
+            path(&[(4., 6.), (20., 6.)]);
+            path(&[(9., 6.), (9., 3.), (15., 3.), (15., 6.)]);
+            path(&[(6., 6.), (7., 21.), (17., 21.), (18., 6.)]);
+            path(&[(10., 10.), (10., 17.)]);
+            path(&[(14., 10.), (14., 17.)]);
+        }
         Icon::Plug => {
             path(&[(8., 2.), (8., 8.)]);
             path(&[(16., 2.), (16., 8.)]);
@@ -334,6 +345,18 @@ pub fn icon(p: &Painter, glyph: Icon, at: Pos2, size: f32, c: Color32) {
             path(&[(8., 8.), (16., 8.)]);
             path(&[(8., 12.), (16., 12.)]);
             path(&[(8., 16.), (13., 16.)]);
+        }
+        Icon::Notes => {
+            path(&[
+                (14., 20.),
+                (4., 20.),
+                (4., 4.),
+                (20., 4.),
+                (20., 14.),
+                (14., 20.),
+                (14., 14.),
+                (20., 14.),
+            ]);
         }
         Icon::Slack => {
             let mut v = vec2(1., 0.);
